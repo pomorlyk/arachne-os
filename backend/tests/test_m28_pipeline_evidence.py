@@ -1,3 +1,4 @@
+from hashlib import sha256
 from types import SimpleNamespace
 
 import pytest
@@ -40,6 +41,7 @@ def test_template_is_unvalidated_candidate_unmounted(composer):
         'BALL_DATA_SHIPPING_RULE_DOC',
         'BALL_SKILL_ORDER_CHECKLIST',
     ]
+    assert all(stage['execution_status'] == 'TEMPLATE_CALCULATION' for stage in result['stage_breakdown'])
     assert all('content' not in source and 'code_excerpt' not in source for source in result['source_balls'])
 
 
@@ -145,6 +147,16 @@ def test_pipeline_api_requires_independent_review_and_persists(tmp_path):
         rt = restored.app.state.runtime
         report = next(r for r in rt.arena.list_reports() if r.proposal_id == data['proposal_id'])
         assert report.promoted and report.validation_status == 'INDEPENDENTLY_REVIEWED'
+        _, manager_headers = login(restored, 'manager')
+        history = restored.get('/api/v1/pipelines/history', headers=manager_headers).json()
+        restored_record, = history['composed_pipelines']
+        assert restored_record['pipeline_id'] == data['pipeline_id']
+        assert restored_record['receipt_version'] == 1
+        replay = restored.post('/api/v1/pipelines/execute', json={
+            'pipeline_id': data['pipeline_id'], 'sandbox_preview': True,
+        }, headers=manager_headers)
+        assert replay.status_code == 200
+        assert replay.json()['execution_evidence']['source_hash'] == data['source_hash']
 
 
 def test_dynamic_chain_2_to_5_balls_executes_embedded_skill_in_sandbox(tmp_path):
@@ -186,4 +198,160 @@ def test_dynamic_chain_2_to_5_balls_executes_embedded_skill_in_sandbox(tmp_path)
     assert res4['evidence_provenance']['source_code_executed'] is True
     assert len(res4['stage_breakdown']) == 4
     assert [s['source_ball_id'] for s in res4['stage_breakdown']] == ['B_DATA_1', 'B_SKILL_1', 'B_AUTH_1', 'B_DATA_2']
-    assert res4['final_output']['aggregated_metric'] == 100.0
+    assert res4['final_output']['aggregated_metric'] is None
+    assert res4['sandbox_verification']['sample_output']['result'] is None
+    assert res4['final_output']['executed_skill_count'] == 1
+    assert res4['stage_breakdown'][0]['execution_status'] == 'REFERENCE_ONLY'
+    receipt, = res4['evidence_provenance']['source_skill_receipts']
+    assert receipt['inputs'] == {'order_amount': 2000.0}
+    assert receipt['outputs']['result'] == 100.0
+    assert receipt['execution_status'] == 'EXECUTED'
+
+
+@pytest.mark.parametrize('mode', ['error', 'raise', 'nonfinite'])
+def test_preview_records_failed_hook_and_skips_dependent_stage(composer, mode):
+    scripts = {
+        'B_FIRST': '''
+def execute_skill(payload):
+    return {"status": "ok", "result": 5, "named_output": payload["quantity"] + 1}
+''',
+        'B_SECOND': '''
+def execute_skill(payload):
+    assert "result" not in payload
+    mode = payload.get("mode")
+    if mode == "raise":
+        raise ValueError("skill error")
+    if mode == "nonfinite":
+        return {"result": float("nan")}
+    if mode == "error":
+        return {"status": "ERROR", "error": "tool rejected"}
+    return {"result": payload["named_output"] + 1}
+''',
+        'B_THIRD': 'def execute_skill(payload):\n    return {"result": 30}\n',
+    }
+    for ball_id, script in scripts.items():
+        path = composer.sandbox_dir / f'{ball_id}.py'
+        path.write_text(script, encoding='utf-8')
+        composer._state.particles.register_ball(CapabilityBall(
+            ball_id=ball_id, ball_type='SKILL', title=ball_id, content='',
+            executable_code_path=path.name,
+        ))
+    composed = composer.compose_and_verify_pipeline(
+        source_skill_ball_ids=list(scripts), test_payload={'quantity': 2},
+        target_slot_id='SLOT_TEST',
+    )
+    preview = composer.execute_pipeline(
+        pipeline_id=composed['pipeline_id'], sandbox_preview=True,
+        payload={'quantity': 3, 'mode': mode},
+    )
+    assert preview['ok'] is False
+    assert preview['status'] == 'SANDBOX_FAILED'
+    assert preview['final_output'] == {}
+    assert preview['execution_evidence']['process_passed'] is True
+    assert preview['execution_evidence']['implementation'] == 'COMPOSED_SANDBOX_CHAIN'
+    assert preview['error']
+    stages = preview['stage_breakdown']
+    assert [stage['execution_status'] for stage in stages] == ['EXECUTED', 'FAILED', 'SKIPPED']
+    assert stages[0]['inputs'] == {'quantity': 3, 'mode': mode}
+    assert stages[1]['inputs'] == {'quantity': 3, 'mode': mode, 'named_output': 4}
+    assert stages[2]['inputs'] == {}
+    assert [receipt['source_ball_id'] for receipt in preview['execution_evidence']['source_skill_receipts']] == list(scripts)[:2]
+    assert composer.get_history()['executions'][0] == preview
+
+
+def test_legacy_dynamic_history_and_replay_expose_only_outer_result(composer):
+    result = composer.compose_and_verify_pipeline(
+        source_skill_ball_ids=['BALL_DATA_BULK_DISCOUNT_MATRIX', 'BALL_DATA_SHIPPING_RULE_DOC'],
+        target_slot_id='SLOT_TEST',
+    )
+    record, = composer._composed_pipelines
+    record.pop('receipt_version')
+    record['evidence_provenance']['source_code_executed'] = True
+    record['final_output']['aggregated_metric'] = 50
+    script = '''
+def execute_skill(payload):
+    val = payload["quantity"] * 5
+    return {"status": "ok", "pipeline_mode": "DYNAMIC_CHAIN", "result": val,
+            "stage_breakdown": [{"execution_status": "EXECUTED", "outputs": {"result": val}}],
+            "final_output": {"aggregated_metric": val, "executed_skill_count": 1}}
+'''
+    path = composer.sandbox_dir / record['script_filename']
+    path.write_text(script, encoding='utf-8')
+    record['source_hash'] = sha256(path.read_bytes()).hexdigest()
+    historical, = composer.get_history()['composed_pipelines']
+    assert historical['receipt_status'] == 'LEGACY_UNVERIFIED'
+    assert historical['evidence_provenance']['source_code_executed'] is None
+    assert historical['final_output'].get('aggregated_metric') is None
+    replay = composer.execute_pipeline(
+        pipeline_id=result['pipeline_id'], sandbox_preview=True, payload={'quantity': 4},
+    )
+    assert replay['pipeline_id'] == result['pipeline_id']
+    assert replay['status'] == 'SANDBOX_ONLY'
+    assert replay['receipt_status'] == 'LEGACY_UNVERIFIED'
+    assert replay['execution_evidence']['process_passed'] is True
+    assert replay['execution_evidence']['source_skill_receipts'] == []
+    assert replay['execution_evidence']['source_code_executed'] is None
+    assert replay['stage_breakdown'][0]['execution_status'] == 'LEGACY_UNVERIFIED'
+    assert replay['stage_breakdown'][0]['outputs']['result'] == 20
+    assert replay['final_output']['aggregated_metric'] is None
+    assert replay['raw_output']['result'] is None
+    assert composer.get_history()['executions'][0] == replay
+    path.write_text(script + '\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='source changed'):
+        composer.execute_pipeline(pipeline_id=result['pipeline_id'], sandbox_preview=True)
+
+
+def test_preview_requires_expected_receipts_but_allows_reference_only(composer, monkeypatch):
+    references = ['BALL_DATA_BULK_DISCOUNT_MATRIX', 'BALL_DATA_SHIPPING_RULE_DOC']
+    ref_only = composer.compose_and_verify_pipeline(source_skill_ball_ids=references, target_slot_id='SLOT_TEST')
+    path = composer.sandbox_dir / 'skill_current_receipt.py'
+    path.write_text('def execute_skill(payload):\n    return {"result": 5}\n', encoding='utf-8')
+    composer._state.particles.register_ball(CapabilityBall(
+        ball_id='B_CURRENT_RECEIPT', ball_type='SKILL', title='current receipt', content='',
+        executable_code_path=path.name,
+    ))
+    with_hook = composer.compose_and_verify_pipeline(
+        source_skill_ball_ids=[references[0], 'B_CURRENT_RECEIPT'], target_slot_id='SLOT_TEST',
+    )
+    monkeypatch.setattr('swarm.skill_pipeline_composer.run_skill_in_isolated_subprocess', lambda **kwargs: [
+        {'ok': True, 'output': {'status': 'ok', 'source_skill_receipts': []}},
+    ])
+    missing = composer.execute_pipeline(pipeline_id=with_hook['pipeline_id'], sandbox_preview=True)
+    assert missing['status'] == 'SANDBOX_FAILED'
+    assert missing['error'] == 'Missing expected source skill receipts'
+    references_result = composer.execute_pipeline(pipeline_id=ref_only['pipeline_id'], sandbox_preview=True)
+    assert references_result['status'] == 'SANDBOX_ONLY'
+    assert references_result['execution_evidence']['source_skill_receipts'] == []
+
+
+def test_preset_hook_failure_is_not_reported_as_template_success(composer):
+    path = composer.sandbox_dir / 'skill_preset_hook.py'
+    path.write_text(
+        'def execute_skill(payload):\n'
+        '    if payload.get("reject"):\n'
+        '        return {"status": "rejected"}\n'
+        '    return {"result": 20}\n',
+        encoding='utf-8',
+    )
+    composer._state.particles.register_ball(CapabilityBall(
+        ball_id='B_PRESET_HOOK', ball_type='SKILL', title='preset hook', content='',
+        executable_code_path=path.name,
+    ))
+    arguments = {
+        'preset_id': 'pipe_end_to_end_order_profit',
+        'source_skill_ball_ids': ['B_PRESET_HOOK', 'BALL_DATA_SHIPPING_RULE_DOC'],
+        'target_slot_id': 'SLOT_TEST',
+    }
+    with pytest.raises(RuntimeError, match='B_PRESET_HOOK: rejected'):
+        composer.compose_and_verify_pipeline(**arguments, test_payload={'reject': True})
+    assert composer.get_history()['composed_count'] == 0
+    result = composer.compose_and_verify_pipeline(**arguments)
+    preview = composer.execute_pipeline(
+        pipeline_id=result['pipeline_id'], sandbox_preview=True, payload={'reject': True},
+    )
+    assert preview['status'] == 'SANDBOX_FAILED'
+    assert preview['execution_evidence']['implementation'] == 'PRESET_TEMPLATE'
+    assert preview['final_output'] == {}
+    receipt, = preview['execution_evidence']['source_skill_receipts']
+    assert receipt['execution_status'] == 'FAILED'
+    assert receipt['inputs'] == {'reject': True}

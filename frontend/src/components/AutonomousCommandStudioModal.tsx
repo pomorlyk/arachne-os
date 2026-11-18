@@ -170,10 +170,20 @@ export interface PipelineStageExecution {
   ball_id: string;
   ball_title: string;
   stage_input: Record<string, unknown>;
-  stage_output: Record<string, unknown>;
+  stage_output?: Record<string, unknown>;
+  execution_status?: string;
+  error?: string;
   executed_ok?: boolean;
   latency_ms?: number;
   [key: string]: unknown;
+}
+
+interface PipelineSourceSkillReceipt {
+  source_ball_id: string;
+  execution_status: "EXECUTED" | "FAILED";
+  inputs: Record<string, unknown>;
+  outputs: Record<string, unknown>;
+  error: string;
 }
 
 export interface SkillPipelineComposeResponse {
@@ -204,7 +214,12 @@ export interface SkillPipelineComposeResponse {
 export interface SkillPipelineExecuteResponse {
   status?: string;
   sandbox_preview?: boolean;
-  execution_evidence?: { business_execution_completed?: boolean; [key: string]: unknown };
+  receipt_status?: string;
+  execution_evidence?: {
+    business_execution_completed?: boolean;
+    source_skill_receipts?: PipelineSourceSkillReceipt[];
+    [key: string]: unknown;
+  };
   execution_id?: string;
   pipeline_id?: string;
   master_ball_id?: string;
@@ -548,25 +563,109 @@ export async function apiExecuteSkillPipeline(params: {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(params),
   });
   const raw = await res.json();
+  if (!res.ok) throw new Error(typeof raw.detail === "string" ? raw.detail : "流水线沙箱预演请求失败。");
   const breakdown = Array.isArray(raw.stage_breakdown) ? raw.stage_breakdown : [];
+  const evidence = raw.execution_evidence;
+  const legacy = raw.receipt_version !== 1 || raw.receipt_status === "LEGACY_UNVERIFIED"
+    || evidence?.receipt_status === "LEGACY_UNVERIFIED";
   return {
     ...raw,
     execution_id: typeof raw.execution_id === "string" ? raw.execution_id : undefined,
     pipeline_id: raw.pipeline_id,
     master_ball_id: raw.master_ball_id,
-    executed_ok: raw.ok === true || raw.executed_ok === true,
+    executed_ok: typeof raw.ok === "boolean" ? raw.ok : raw.executed_ok === true,
+    receipt_status: legacy ? "LEGACY_UNVERIFIED" : raw.receipt_status,
+    execution_evidence: evidence && {
+      ...evidence,
+      source_skill_receipts: !legacy && Array.isArray(evidence.source_skill_receipts)
+        ? evidence.source_skill_receipts : [],
+    },
     stages: breakdown.map((stage: Record<string, unknown>, index: number) => ({
       ...stage,
       stage_index: Number(stage.stage_index ?? stage.stage ?? index + 1),
       ball_id: typeof stage.source_ball_id === "string" ? stage.source_ball_id : "",
       ball_title: String(stage.stage_name ?? stage.ball_title ?? `流水线阶段 ${index + 1}`),
       stage_input: stage.inputs && typeof stage.inputs === "object" ? stage.inputs : {},
-      stage_output: stage.outputs && typeof stage.outputs === "object" ? stage.outputs : stage,
-      executed_ok: typeof stage.executed_ok === "boolean" ? stage.executed_ok : undefined,
+      stage_output: stage.outputs && typeof stage.outputs === "object" ? stage.outputs : undefined,
+      execution_status: legacy ? "LEGACY_UNVERIFIED"
+        : typeof stage.execution_status === "string" ? stage.execution_status : undefined,
+      error: typeof stage.error === "string" ? stage.error : undefined,
+      executed_ok: undefined,
     })),
     final_output: raw.final_output && typeof raw.final_output === "object" ? raw.final_output : {},
     total_latency_ms: typeof raw.total_latency_ms === "number" ? raw.total_latency_ms : undefined,
   };
+}
+
+export function PipelinePreviewStages({ result, formatBallRef }: {
+  result: SkillPipelineExecuteResponse;
+  formatBallRef: (raw: string, index: number) => string;
+}) {
+  const legacy = result.receipt_status === "LEGACY_UNVERIFIED";
+  const receipts = legacy ? [] : result.execution_evidence?.source_skill_receipts ?? [];
+  const stageLabels = new Map([
+    ["TEMPLATE_CALCULATION", "模板算术"],
+    ["LEGACY_UNVERIFIED", "旧记录 · 未核验"],
+    ["REFERENCE_ONLY", "仅引用"],
+    ["SKIPPED", "已跳过"],
+  ]);
+
+  return (
+    <>
+      {legacy && <p className="text-xs text-[#fdd663]">旧版预演记录缺少逐技能执行回执。</p>}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        {result.stages.map((stage, index) => {
+          const status = legacy ? "LEGACY_UNVERIFIED" : stage.execution_status ?? "";
+          const receipt = receipts.find(item =>
+            item.source_ball_id === stage.ball_id && item.execution_status === status
+          );
+          const badge = receipt?.execution_status === "EXECUTED" ? "来源技能已执行"
+            : receipt?.execution_status === "FAILED" ? "来源技能执行失败"
+              : stageLabels.get(status) ?? "阶段证据未提供";
+
+          return (
+            <div key={index} className="p-3 rounded-lg bg-[#131314] border border-[#2d2e30] space-y-2 text-[11px]">
+              <div className="flex items-center justify-between">
+                <span className="px-2 py-0.5 rounded bg-[#a8c7fa]/20 text-[#a8c7fa] font-bold text-[10px]">
+                  阶段 #{stage.stage_index}
+                </span>
+                <span className="text-[10px] text-[#bdc1c6]">{badge}</span>
+              </div>
+              <div className="font-semibold text-[#e3e3e3] text-xs">
+                {formatBallRef(stage.ball_title || stage.ball_id, index)}
+              </div>
+              {stage.error && <p className="text-[#f28b82] break-words">{stage.error}</p>}
+              {stage.stage_output && (
+                <div className="p-2 rounded bg-[#0d0e10] border border-[#2d2e30] font-mono">
+                  <div className="text-[10px] text-[#9aa0a6] mb-0.5 font-sans">阶段返回数据</div>
+                  <pre className="text-[10px] text-[#bdc1c6] overflow-x-auto whitespace-pre-wrap">
+                    {JSON.stringify(stage.stage_output, null, 2)}
+                  </pre>
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+      {receipts.length > 0 && (
+        <details className="p-3 rounded-lg border border-[#2d2e30] text-xs">
+          <summary className="cursor-pointer">来源技能执行回执（{receipts.length} 项）</summary>
+          <ul className="mt-2 space-y-2">
+            {receipts.map(receipt => (
+              <li key={receipt.source_ball_id} className="p-2 rounded bg-[#131314]">
+                <code>{receipt.source_ball_id}</code>{" · "}
+                {receipt.execution_status === "EXECUTED" ? "已执行" : "执行失败"}
+                {receipt.error && <p className="text-[#f28b82] break-words">{receipt.error}</p>}
+                <pre className="mt-1 text-[10px] text-[#bdc1c6] overflow-x-auto whitespace-pre-wrap">
+                  {JSON.stringify({ 输入: receipt.inputs, 输出: receipt.outputs }, null, 2)}
+                </pre>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </>
+  );
 }
 
 function formatCny(amount: number | undefined | null): string {
@@ -996,7 +1095,11 @@ export const AutonomousCommandStudioModal: React.FC<
           sandbox_preview: true,
         });
         setPipelineExecResult(execRes);
-        onToast(execRes.executed_ok ? "隔离沙箱预演已完成。" : "隔离沙箱预演未通过，请查看返回结果。", execRes.executed_ok ? "ok" : "err");
+        if (execRes.receipt_status === "LEGACY_UNVERIFIED") {
+          onToast("已收到旧版预演记录，逐技能执行尚未核验。");
+        } else {
+          onToast(execRes.executed_ok ? "隔离沙箱预演已完成。" : "隔离沙箱预演未通过，请查看返回结果。", execRes.executed_ok ? "ok" : "err");
+        }
       } catch (err: unknown) {
         onToast(
           err instanceof Error ? err.message : "复合流水线沙箱求解失败",
@@ -2169,12 +2272,16 @@ export const AutonomousCommandStudioModal: React.FC<
                             </span>
                             <span
                               className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
-                                pipelineExecResult.executed_ok
+                                pipelineExecResult.receipt_status === "LEGACY_UNVERIFIED"
+                                  ? "bg-[#fdd663]/15 text-[#fdd663] border border-[#fdd663]/30"
+                                  : pipelineExecResult.executed_ok
                                   ? "bg-[#81c995]/15 text-[#81c995] border border-[#81c995]/30"
                                   : "bg-[#f28b82]/15 text-[#f28b82] border border-[#f28b82]/30"
                               }`}
                             >
-                              {pipelineExecResult.executed_ok
+                              {pipelineExecResult.receipt_status === "LEGACY_UNVERIFIED"
+                                ? "旧记录 · 未核验"
+                                : pipelineExecResult.executed_ok
                                 ? "沙盘预演通过"
                                 : "沙盘预演未通过"}
                             </span>
@@ -2188,41 +2295,7 @@ export const AutonomousCommandStudioModal: React.FC<
                           </span>
                         </div>
 
-                        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                          {(pipelineExecResult.stages ?? []).map((st, idx) => (
-                            <div
-                              key={idx}
-                              className="p-3 rounded-lg bg-[#131314] border border-[#2d2e30] space-y-2 text-[11px]"
-                            >
-                              <div className="flex items-center justify-between">
-                                <span className="px-2 py-0.5 rounded bg-[#a8c7fa]/20 text-[#a8c7fa] font-bold text-[10px]">
-                                  阶段 #{st.stage_index ?? idx + 1}
-                                </span>
-                                <span className="text-[10px] text-[#81c995]">
-                                  {st.executed_ok === true
-                                    ? "阶段执行完成"
-                                    : st.executed_ok === false
-                                      ? "阶段异常"
-                                      : "已完成预演"}
-                                </span>
-                              </div>
-                              <div className="font-semibold text-[#e3e3e3] text-xs">
-                                {formatBallRef(
-                                  st.ball_title || st.ball_id,
-                                  idx
-                                )}
-                              </div>
-                              <div className="p-2 rounded bg-[#0d0e10] border border-[#2d2e30] font-mono">
-                                <div className="text-[10px] text-[#9aa0a6] mb-0.5 font-sans">
-                                  本阶段计算输出:
-                                </div>
-                                <pre className="text-[10px] text-[#81c995] overflow-x-auto whitespace-pre-wrap">
-                                  {JSON.stringify(st.stage_output, null, 2)}
-                                </pre>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
+                        <PipelinePreviewStages result={pipelineExecResult} formatBallRef={formatBallRef} />
 
                         {/* Final Combined Output */}
                         <div className="p-3.5 rounded-lg bg-[#0d0e10] border border-[#81c995]/40 space-y-1.5 font-mono">

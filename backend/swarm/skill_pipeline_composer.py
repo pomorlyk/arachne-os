@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Optional
 import uuid
@@ -277,8 +278,8 @@ class SkillPipelineComposer:
                 "domain_tags": list(ball.domain_tags),
                 "executable_code_path": ball.executable_code_path,
                 "content_hash": hashlib.sha256(ball.model_dump_json().encode()).hexdigest(),
-                "used_as": "SANDOX_COMPOSED_EXEC" if source_code_text else "REFERENCE_ONLY",
-                "code_executed": bool(source_code_text),
+                "used_as": "REFERENCE_ONLY",
+                "code_executed": False,
                 "_source_code": source_code_text,
             })
         return info_list
@@ -296,16 +297,7 @@ class SkillPipelineComposer:
             if not raw_code:
                 continue
             fn_name = f"_embedded_skill_{idx}"
-            cleaned_lines = []
-            for line in raw_code.splitlines():
-                stripped = line.strip()
-                if stripped.startswith(("import ", "from ")):
-                    # 沙箱脚本顶部已安全导入 math/json，过滤重复 import，且禁止额外非白名单导入
-                    if stripped in ("import math", "import json"):
-                        continue
-                    continue
-                cleaned_lines.append(line)
-            body = "\n".join(cleaned_lines)
+            body = raw_code
             if not _re.search(r"\bdef\s+execute_skill\s*\(", body):
                 continue
             body = _re.sub(
@@ -328,14 +320,6 @@ class SkillPipelineComposer:
         while len(stage_ball_ids) < 3:
             stage_ball_ids.append(stage_ball_ids[-1] if stage_ball_ids else "STAGE_BALL")
         embedded_code, hooked_skills = self._compile_embedded_skill_helpers(source_balls)
-        hook_calls_code = "\n".join(
-            f'''    try:
-        _sub_res_{idx} = {fn_name}(dict(payload))
-        _embedded_results[{json.dumps(bid)}] = _sub_res_{idx}
-    except Exception as _exc:
-        _embedded_results[{json.dumps(bid)}] = {{"status": "handled_fallback", "error": str(_exc)}}'''
-            for idx, bid, fn_name in hooked_skills
-        )
         dynamic_stages_meta = [
             {
                 "stage_index": i + 1,
@@ -343,7 +327,6 @@ class SkillPipelineComposer:
                 "stage_name": sb["title"],
                 "source_ball_id": sb["ball_id"],
                 "ball_type": sb["ball_type"],
-                "has_embedded_skill": bool(sb.get("_source_code")),
             }
             for i, sb in enumerate(source_balls)
         ]
@@ -351,8 +334,10 @@ class SkillPipelineComposer:
             f"{json.dumps(bid)}: {fn_name}" for _idx, bid, fn_name in hooked_skills
         )
 
-        # 严格符合 sandbox_ast_guard：仅导入 math，严禁任何双下划线属性与禁止内置函数
-        return f'''import math
+        return f'''{embedded_code}
+
+import json
+import math
 
 PIPELINE_DOMAIN_MODE = {json.dumps(domain_mode)}
 PIPELINE_TITLE = {json.dumps(pipeline_title, ensure_ascii=False)}
@@ -360,15 +345,35 @@ STAGE_SOURCE_BALLS = {repr(stage_ball_ids)}
 SOURCE_REFERENCE_BALLS = {repr([sb["ball_id"] for sb in source_balls])}
 DYNAMIC_STAGE_SPECS = {repr(dynamic_stages_meta)}
 
-{embedded_code}
-
 EMBEDDED_SKILL_HOOKS = {{{hook_map_entries}}}
 
 
-def _run_embedded_hooks(payload: dict) -> dict:
-    _embedded_results = {{}}
-{hook_calls_code if hook_calls_code else "    pass"}
-    return _embedded_results
+def _invoke_pipeline_hook(ball_id, fn, payload):
+    serialized_input = json.dumps(payload, allow_nan=False)
+    output = {{}}
+    error = ""
+    try:
+        result = fn(json.loads(serialized_input))
+        if not isinstance(result, dict):
+            raise ValueError("Skill output must be an object")
+        output = json.loads(json.dumps(result, allow_nan=False))
+        status = output.get("status")
+        if output.get("ok") is False or output.get("error") or (
+            isinstance(status, str)
+            and status.strip().lower() in (
+                "error", "failed", "failure", "rejected", "blocked", "denied", "handled_fallback",
+            )
+        ):
+            error = str(output.get("error") or status or "Skill returned an error")
+    except Exception as exc:
+        error = str(exc) or "Skill raised an exception"
+    return {{
+        "source_ball_id": ball_id,
+        "execution_status": "FAILED" if error else "EXECUTED",
+        "inputs": json.loads(serialized_input),
+        "outputs": output,
+        "error": error,
+    }}
 
 
 def _number(payload, key, default, alias=None):
@@ -723,46 +728,39 @@ def _run_contract_rebate_pipeline(payload: dict) -> dict:
 def _run_dynamic_chain_pipeline(payload: dict) -> dict:
     current = dict(payload)
     stage_breakdown = []
-    numeric_total = 0.0
+    receipts = []
+    failed = False
     for spec in DYNAMIC_STAGE_SPECS:
         bid = spec["source_ball_id"]
         fn = EMBEDDED_SKILL_HOOKS.get(bid)
-        if fn is not None:
-            try:
-                stage_out = fn(dict(current))
-            except Exception as exc:
-                stage_out = {{"status": "error", "error": str(exc)}}
-            if isinstance(stage_out, dict):
-                val = stage_out.get("result")
-                if isinstance(val, (int, float)):
-                    numeric_total += float(val)
-                current.update({{k: v for k, v in stage_out.items() if k not in ("status",)}})
-            else:
-                stage_out = {{"result": stage_out}}
+        stage = {{**spec, "inputs": {{}}, "outputs": {{}}, "error": ""}}
+        if fn is None:
+            stage["execution_status"] = "REFERENCE_ONLY"
+            stage["outputs"] = {{"reference_ball_id": bid, "ball_type": spec["ball_type"]}}
+        elif failed:
+            stage["execution_status"] = "SKIPPED"
+            stage["error"] = "A previous source skill failed"
         else:
-            stage_out = {{
-                "reference_ball_id": bid,
-                "ball_type": spec["ball_type"],
-                "context_applied": True,
-            }}
-        stage_breakdown.append({{
-            "stage_index": spec["stage_index"],
-            "stage_id": spec["stage_id"],
-            "stage_name": spec["stage_name"],
-            "source_ball_id": bid,
-            "inputs": dict(payload),
-            "outputs": stage_out,
-        }})
+            receipt = _invoke_pipeline_hook(bid, fn, current)
+            receipts.append(receipt)
+            stage.update(receipt)
+            failed = receipt["execution_status"] == "FAILED"
+            if not failed:
+                current.update({{k: v for k, v in receipt["outputs"].items()
+                                if k not in ("status", "result", "ok", "error")}})
+        stage_breakdown.append(stage)
     final_output = {{
         "stage_count": len(stage_breakdown),
-        "executed_skill_count": len(EMBEDDED_SKILL_HOOKS),
-        "aggregated_metric": round(numeric_total, 2),
+        "executed_skill_count": len(receipts),
+        "successful_skill_count": sum(r["execution_status"] == "EXECUTED" for r in receipts),
+        "aggregated_metric": None,
         "stage_results": [s["outputs"] for s in stage_breakdown],
     }}
     return {{
-        "status": "ok",
+        "status": "error" if failed else "ok",
         "pipeline_mode": "DYNAMIC_CHAIN",
-        "result": round(numeric_total, 2),
+        "result": None,
+        "source_skill_receipts": receipts,
         "stage_breakdown": stage_breakdown,
         "final_output": final_output,
     }}
@@ -774,17 +772,81 @@ def execute_skill(payload: dict) -> dict:
     mode = PIPELINE_DOMAIN_MODE
     if mode == "DYNAMIC_CHAIN":
         return _run_dynamic_chain_pipeline(payload)
-    embedded_outputs = _run_embedded_hooks(payload)
+    receipts = [_invoke_pipeline_hook(bid, fn, payload) for bid, fn in EMBEDDED_SKILL_HOOKS.items()]
     if mode == "SUPPLY_REPLENISH":
         res = _run_supply_replenish_pipeline(payload)
     elif mode == "CONTRACT_REBATE":
         res = _run_contract_rebate_pipeline(payload)
     else:
         res = _run_order_profit_pipeline(payload)
-    if embedded_outputs:
-        res["embedded_skill_outputs"] = embedded_outputs
+    for stage in res["stage_breakdown"]:
+        stage["execution_status"] = "TEMPLATE_CALCULATION"
+    res["source_skill_receipts"] = receipts
+    if receipts:
+        res["embedded_skill_outputs"] = {{
+            receipt["source_ball_id"]: receipt["outputs"] for receipt in receipts
+        }}
+        if any(receipt["execution_status"] == "FAILED" for receipt in receipts):
+            res.update(status="error", result=None)
     return res
 '''
+
+    def _run_pipeline_preview(
+        self, script_path: Path, payload: dict[str, Any], source_ids: list[str], *, legacy: bool = False
+    ) -> tuple[bool, bool, dict[str, Any], list[dict[str, Any]], str]:
+        try:
+            results = run_skill_in_isolated_subprocess(
+                script_path=script_path,
+                sandbox_dir=self.sandbox_dir,
+                input_payloads=[payload],
+                timeout_seconds=3.0,
+            )
+        except (RuntimeError, TimeoutError, ValueError, OSError) as exc:
+            return False, False, {}, [], str(exc)
+        item = results[0] if results else {}
+        if item.get("ok") is not True:
+            return False, False, {}, [], item.get("error") or "Missing sandbox result"
+        output = item.get("output")
+        if not isinstance(output, dict):
+            return True, False, {}, [], "Pipeline output must be an object"
+        try:
+            json.dumps(output, allow_nan=False)
+        except (TypeError, ValueError):
+            return True, False, {}, [], "Pipeline output must be finite JSON"
+        if legacy:
+            ok = output.get("status") == "ok"
+            return True, ok, output, [], "" if ok else "Pipeline returned a failed status"
+        receipts = output.get("source_skill_receipts")
+        if not isinstance(receipts, list):
+            return True, False, {}, [], "Invalid source skill receipts"
+        seen = set()
+        for receipt in receipts:
+            if not isinstance(receipt, dict):
+                return True, False, {}, [], "Invalid source skill receipt"
+            ball_id = receipt.get("source_ball_id")
+            if (
+                not isinstance(ball_id, str) or ball_id not in source_ids or ball_id in seen
+                or receipt.get("execution_status") not in ("EXECUTED", "FAILED")
+                or not isinstance(receipt.get("inputs"), dict)
+                or not isinstance(receipt.get("outputs"), dict)
+                or not isinstance(receipt.get("error"), str)
+            ):
+                return True, False, {}, [], "Invalid source skill receipt"
+            seen.add(ball_id)
+        failed = next((r for r in receipts if r["execution_status"] == "FAILED"), None)
+        if failed is not None:
+            return True, False, output, receipts, f'{failed["source_ball_id"]}: {failed["error"]}'
+        if seen != set(source_ids):
+            return True, False, output, receipts, "Missing expected source skill receipts"
+        if output.get("status") != "ok":
+            return True, False, output, receipts, "Pipeline returned a failed status"
+        return True, True, output, receipts, ""
+
+    @staticmethod
+    def _implementation_kind(domain_mode: str, receipts: list[dict[str, Any]]) -> str:
+        if domain_mode != "DYNAMIC_CHAIN":
+            return "PRESET_TEMPLATE"
+        return "COMPOSED_SANDBOX_CHAIN" if receipts else "REFERENCE_ONLY"
 
     def _resolve_target_slot_id(
         self, target_slot_id: Optional[str], domain_mode: str = "ORDER_PROFIT"
@@ -877,15 +939,6 @@ def execute_skill(payload: dict) -> dict:
             if creator.role_view not in ("manager", "boss"):
                 raise ValueError("A management creator identity is required")
         self._validate_payload(effective_test_payload)
-        source_code_executed = any(bool(sb.get("code_executed")) for sb in source_balls_info)
-        implementation_kind = "COMPOSED_SANDBOX_CHAIN" if source_code_executed else "PRESET_TEMPLATE"
-        bridge_summary = (
-            f"已将 {len(resolved_source_ids)} 颗源能力球（含 {sum(bool(sb.get('code_executed')) for sb in source_balls_info)} 个真实 Python SKILL 算子）联立编译为复合沙箱技能链。"
-            if source_code_executed
-            else "Preset template arithmetic; source balls are referenced per stage."
-        )
-        token_telemetry = {"llm_calls": 0, "estimated_tokens": 0, "total_latency_ms": 0, "mode": implementation_kind}
-
         pipeline_id = f"PIPE_{uuid.uuid4().hex[:8].upper()}"
         short_id = pipeline_id.replace("PIPE_", "")
         proposal_id = f"PROP_{short_id}"
@@ -896,32 +949,38 @@ def execute_skill(payload: dict) -> dict:
             pipeline_title=clean_title,
             source_balls=source_balls_info,
         )
-        public_source_balls_info = [
-            {k: v for k, v in sb.items() if k != "_source_code"}
-            for sb in source_balls_info
-        ]
         sandbox_ast_guard(code)
 
         script_filename = f"skill_{proposal_id.lower()}.py"
         script_path = self.sandbox_dir / script_filename
         script_path.write_text(code, encoding="utf-8")
 
-        run_results = run_skill_in_isolated_subprocess(
-            script_path=script_path,
-            sandbox_dir=self.sandbox_dir,
-            input_payloads=[effective_test_payload],
-            timeout_seconds=3.0,
+        process_passed, ok, sample_output, receipts, error = self._run_pipeline_preview(
+            script_path, effective_test_payload,
+            [source["ball_id"] for source in source_balls_info if source["_source_code"]],
         )
-        passed = bool(run_results and run_results[0].get("ok") is True)
-        if not passed:
-            raise RuntimeError(
-                f"Composite pipeline skill failed cleanroom verification: {run_results}"
-            )
+        if not ok:
+            script_path.unlink(missing_ok=True)
+            raise RuntimeError(f"Composite pipeline skill failed cleanroom preview: {error}")
 
-        sample_output: dict[str, Any] = run_results[0].get("output") or {}
+        executed_ids = {receipt["source_ball_id"] for receipt in receipts}
+        public_source_balls_info = [
+            {**{k: v for k, v in sb.items() if k != "_source_code"},
+             "used_as": "SANDOX_COMPOSED_EXEC" if sb["ball_id"] in executed_ids else "REFERENCE_ONLY",
+             "code_executed": sb["ball_id"] in executed_ids}
+            for sb in source_balls_info
+        ]
+        implementation_kind = self._implementation_kind(domain_mode, receipts)
+        if receipts:
+            bridge_summary = f"沙箱预览记录了 {len(receipts)} 个源技能调用。"
+        elif domain_mode == "DYNAMIC_CHAIN":
+            bridge_summary = "沙箱预览列出了源能力球引用。"
+        else:
+            bridge_summary = "Preset template arithmetic with source references."
+        token_telemetry = {"llm_calls": 0, "estimated_tokens": 0, "total_latency_ms": 0, "mode": implementation_kind}
         sandbox_verification = {
             "passed": False,
-            "process_passed": True,
+            "process_passed": process_passed,
             "semantic_status": "UNVALIDATED",
             "ast_passed": True,
             "isolation_mode": "python -I",
@@ -985,7 +1044,8 @@ def execute_skill(payload: dict) -> dict:
                         "source_skill_ball_ids": resolved_source_ids,
                         "target_slot_id": resolved_slot_id,
                         "domain_mode": domain_mode,
-                        "sandbox_process_passed": True,
+                        "sandbox_process_passed": process_passed,
+                        "source_skill_call_count": len(receipts),
                         "validation_status": "UNVALIDATED",
                         "implementation": implementation_kind,
                     },
@@ -999,10 +1059,12 @@ def execute_skill(payload: dict) -> dict:
             "preset_id": effective_preset_id,
             "candidate_status": "CANDIDATE",
             "validation_status": "UNVALIDATED",
+            "receipt_version": 1,
             "promoted": False,
             "evidence_provenance": {
                 "implementation": implementation_kind,
-                "source_code_executed": source_code_executed,
+                "source_code_executed": bool(receipts),
+                "source_skill_receipts": receipts,
                 "independent_business_validation": False,
                 "source_references": public_source_balls_info,
             },
@@ -1084,20 +1146,21 @@ def execute_skill(payload: dict) -> dict:
         else:
             raise KeyError("Unknown composed pipeline; provide a known pipeline_id, ball_id or explicit preset_id")
 
+        domain_mode = target_record["domain_mode"]
+        legacy = target_record.get("receipt_version") != 1
         effective_payload = dict(
             payload if payload is not None else target_record["sandbox_verification"]["test_payload"]
         )
         self._validate_payload(effective_payload)
         if hashlib.sha256(script_path.read_bytes()).hexdigest() != target_record["source_hash"]:
             raise ValueError("Pipeline source changed since composition")
-        run_res = run_skill_in_isolated_subprocess(
-            script_path=script_path,
-            sandbox_dir=self.sandbox_dir,
-            input_payloads=[effective_payload],
-            timeout_seconds=3.0,
+        process_passed, ok, out_dict, receipts, error = self._run_pipeline_preview(
+            script_path, effective_payload,
+            [source["ball_id"] for source in target_record.get("source_balls", []) if source.get("code_executed")],
+            legacy=legacy,
         )
-        ok = bool(run_res and run_res[0].get("ok") is True)
-        out_dict: dict[str, Any] = (run_res[0].get("output") or {}) if run_res else {}
+        if legacy:
+            self._mark_legacy_output(out_dict, dynamic=domain_mode == "DYNAMIC_CHAIN")
 
         exec_id = f"PEXEC_{uuid.uuid4().hex[:8].upper()}"
         exec_record = {
@@ -1107,18 +1170,29 @@ def execute_skill(payload: dict) -> dict:
             "ball_id": resolved_ball_id,
             "status": "SANDBOX_ONLY" if ok else "SANDBOX_FAILED",
             "validation_status": "UNVALIDATED",
+            "receipt_version": None if legacy else 1,
             "execution_evidence": {
                 "business_execution_completed": False,
-                "process_passed": ok,
-                "implementation": "PRESET_TEMPLATE",
+                "process_passed": process_passed,
+                "implementation": (
+                    "LEGACY_UNVERIFIED" if legacy and domain_mode == "DYNAMIC_CHAIN"
+                    else self._implementation_kind(domain_mode, receipts)
+                ),
+                "source_hash": target_record["source_hash"],
+                "source_code_executed": None if legacy else bool(receipts),
+                "source_skill_receipts": receipts,
             },
             "ok": ok,
+            "error": error,
             "input_payload": effective_payload,
             "stage_breakdown": out_dict.get("stage_breakdown", []),
-            "final_output": out_dict.get("final_output", out_dict),
+            "final_output": out_dict.get("final_output", {}) if ok else {},
             "raw_output": out_dict,
             "executed_at": utc_now_iso(),
         }
+        if legacy:
+            exec_record["receipt_status"] = "LEGACY_UNVERIFIED"
+            exec_record["execution_evidence"]["receipt_status"] = "LEGACY_UNVERIFIED"
         self._execution_history.append(exec_record)
 
         if self._state is not None and hasattr(self._state, "vault"):
@@ -1134,6 +1208,9 @@ def execute_skill(payload: dict) -> dict:
                     "pipeline_id": resolved_pipeline_id,
                     "master_ball_id": resolved_ball_id,
                     "ok": ok,
+                    "process_passed": process_passed,
+                    "source_skill_call_count": len(receipts),
+                    **({"receipt_status": "LEGACY_UNVERIFIED"} if legacy else {}),
                 },
             )
 
@@ -1175,10 +1252,51 @@ def execute_skill(payload: dict) -> dict:
                     if current_ball is not None:
                         record["master_ball"] = current_ball.model_dump()
                     record["evidence_provenance"]["publication_review"] = review.evidence_provenance.get("publication_review")
+        pipelines = [self._history_record(record) for record in reversed(self._composed_pipelines)]
+        executions = [self._history_record(record) for record in reversed(self._execution_history)]
         return {
             "composed_count": len(self._composed_pipelines),
             "execution_count": len(self._execution_history),
-            "pipelines": list(reversed(self._composed_pipelines)),
-            "composed_pipelines": list(reversed(self._composed_pipelines)),
-            "executions": list(reversed(self._execution_history)),
+            "pipelines": pipelines,
+            "composed_pipelines": pipelines,
+            "executions": executions,
         }
+
+    @staticmethod
+    def _mark_legacy_output(output: dict[str, Any], *, dynamic: bool) -> None:
+        output.pop("source_skill_receipts", None)
+        for stage in output.get("stage_breakdown", []):
+            stage["execution_status"] = "LEGACY_UNVERIFIED"
+        if dynamic:
+            final_output = output.get("final_output", {})
+            for field in ("aggregated_metric", "executed_skill_count", "successful_skill_count"):
+                if field in final_output:
+                    final_output[field] = None
+            if "result" in output:
+                output["result"] = None
+
+    @staticmethod
+    def _history_record(record: dict[str, Any]) -> dict[str, Any]:
+        if record.get("receipt_version") == 1 or record.get("receipt_status") == "LEGACY_UNVERIFIED":
+            return record
+        historical = deepcopy(record)
+        historical["receipt_status"] = "LEGACY_UNVERIFIED"
+        for key in ("evidence_provenance", "execution_evidence"):
+            if key in historical:
+                evidence = historical[key]
+                evidence["source_code_executed"] = None
+                evidence["source_skill_receipts"] = []
+                for source in evidence.get("source_references", []):
+                    source.update(code_executed=None, used_as="LEGACY_UNVERIFIED")
+        for source in historical.get("source_balls", []):
+            source.update(code_executed=None, used_as="LEGACY_UNVERIFIED")
+
+        sample = historical.get("sandbox_verification", {}).get("sample_output", {})
+        raw_output = historical.get("raw_output", {})
+        dynamic = historical.get("domain_mode") == "DYNAMIC_CHAIN" or raw_output.get("pipeline_mode") == "DYNAMIC_CHAIN"
+        for output in (historical, sample, raw_output):
+            SkillPipelineComposer._mark_legacy_output(output, dynamic=dynamic)
+        if "execution_evidence" in historical:
+            historical["status"] = "LEGACY_PREVIEW_UNVERIFIED"
+            historical["ok"] = None
+        return historical

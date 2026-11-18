@@ -267,6 +267,49 @@ test("pipeline preview is explicit sandbox-only execution and never upgrades bus
   assert.deepEqual(result.final_output,{value:4});
 });
 
+test("pipeline preview separates verified source receipts, template arithmetic, references and legacy output", async () => {
+  api.setStoredAuthToken("preview-manager");
+  const stage = (source_ball_id, execution_status) => ({
+    source_ball_id, execution_status, outputs: { value: 0 },
+  });
+  const receipts = [
+    { ...stage("CALC", "EXECUTED"), inputs: { value: 2 }, error: "" },
+    { ...stage("ERROR", "FAILED"), inputs: {}, error: "Missing stock" },
+  ];
+  const body = {
+    receipt_version: 1, ok: false, executed_ok: true,
+    execution_evidence: { source_skill_receipts: receipts },
+    stage_breakdown: [
+      stage("CALC", "EXECUTED"), stage("ERROR", "FAILED"), stage("REF", "REFERENCE_ONLY"),
+      stage("LATER", "SKIPPED"), stage(null, "TEMPLATE_CALCULATION"), stage("MISSING", "EXECUTED"),
+    ],
+  };
+  const request = { pipeline_id: "PIPE", payload: {}, sandbox_preview: true };
+  const render = result => api.renderToStaticMarkup(api.createElement(api.PipelinePreviewStages, {
+    result, formatBallRef: title => title,
+  }));
+  globalThis.fetch = async () => json(body);
+  const result = await api.apiExecuteSkillPipeline(request);
+  assert.equal(result.executed_ok, false);
+  const html = render(result);
+  for (const label of [
+    "来源技能已执行", "来源技能执行失败", "仅引用", "已跳过", "模板算术", "阶段证据未提供",
+    "来源技能执行回执（2 项）", "Missing stock",
+  ]) assert.ok(html.includes(label), label);
+  assert.equal((html.match(/来源技能已执行/g) ?? []).length, 1);
+
+  globalThis.fetch = async () => json({
+    ok: true, execution_evidence: body.execution_evidence,
+    stage_breakdown: [{ ...stage("CALC", "EXECUTED"), executed_ok: true }],
+  });
+  const oldResult = await api.apiExecuteSkillPipeline(request);
+  assert.equal(oldResult.executed_ok, true);
+  assert.equal(oldResult.stages[0].executed_ok, undefined);
+  const oldHtml = render(oldResult);
+  assert.match(oldHtml, /旧记录 · 未核验/);
+  assert.doesNotMatch(oldHtml, /来源技能已执行|来源技能执行回执（/);
+});
+
 test("unspecified pipeline model or implicit execute never sends a default business request", async () => {
   let calls = 0;
   globalThis.fetch = async () => { calls++; return json({}); };
