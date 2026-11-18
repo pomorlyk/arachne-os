@@ -325,11 +325,17 @@ def test_3d_replaceability_difflib_soft_ceiling_and_cave_distillation(
         assert soft_slot.replaceability_breakdown["soft_skill_capped"] is True
 
         # 3. SLOT_CAVE_* 长记忆蒸馏产出 CANDIDATE DATA 球并经领导审批激活挂载
+        def login(user_id):
+            response = client.post("/api/v1/auth/login", json={"username": user_id, "password": "123456"})
+            assert response.status_code == 200, response.text
+            return {"Authorization": f"Bearer {response.json()['token']}"}
+
         rt.auth_custody.sync_accounts_from_containers()
         leader_uid = rt.auth_custody.account_directory[emp_uid]["supervisor_id"]
+        leader = login(leader_uid)
         before_slot_balls = set(rt.containers.get_slot(emp_sid).ball_ids)
         distill_res = client.post(
-            "/api/v1/memory/distill",
+            "/api/v1/memory/distill", headers=leader,
             json={
                 "slot_id": emp_sid,
                 "actor_user_id": leader_uid,
@@ -345,13 +351,14 @@ def test_3d_replaceability_difflib_soft_ceiling_and_cave_distillation(
         assert cand_list[0]["status"] == "CANDIDATE"
         assert cand_id not in before_slot_balls
 
-        pending_res = client.get(f"/api/v1/memory/candidate-balls?slot_id={emp_sid}")
+        pending_res = client.get(f"/api/v1/memory/candidate-balls?slot_id={emp_sid}", headers=leader)
         assert pending_res.status_code == 200
         assert pending_res.json()["pending_count"] >= 1
 
         # employee 试图自审挂载应返回 403
         deny_res = client.post(
             f"/api/v1/memory/candidate-balls/{cand_id}/decide",
+            headers=login(emp_uid),
             json={"approve": True, "role_view": "employee"},
         )
         assert deny_res.status_code == 403
@@ -364,6 +371,7 @@ def test_3d_replaceability_difflib_soft_ceiling_and_cave_distillation(
         )
         approve_res = client.post(
             f"/api/v1/memory/candidate-balls/{cand_id}/decide",
+            headers=login(boss_uid),
             json={
                 "approve": True,
                 "role_view": "leader",

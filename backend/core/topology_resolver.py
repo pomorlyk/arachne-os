@@ -363,31 +363,32 @@ def resolve_active_redline_and_floor(
     return (str(chosen.ball_id), best_floor, kws)
 
 
-def resolve_primary_catalog_item(particles: Any) -> str:
+def resolve_primary_catalog_item(particles: Any, *, fallback: str = "核心标准交付物") -> str:
     balls = _list_balls(particles)
     data_balls = [
         b for b in balls
         if getattr(b, "ball_type", "") == "DATA" and getattr(b, "status", "ACTIVE") == "ACTIVE"
-    ] or [b for b in balls if getattr(b, "ball_type", "") == "DATA"]
+    ]
+
+    # In a priced row the product is the label before the colon. A phrase such
+    # as "公开目录单价 ¥1,280" belongs to the price column.
+    for b in data_balls:
+        for row in re.split(r"[；;\n]", str(getattr(b, "content", "") or "")):
+            priced_item = re.match(
+                r"\s*(?:\d+[)）.、]\s*)?([^：:，,。]{2,60}?)[：:]\s*"
+                r"[^，,。\d¥￥]{0,20}[¥￥]\s*\d", row,
+            )
+            if priced_item:
+                return priced_item.group(1).strip()
 
     for b in data_balls:
         content = str(getattr(b, "content", "") or "")
-        m = re.search(r"(?:主营|产品|服务|交付物|SKU|目录)[：:\s]*([^，,。\n；;]{2,20})", content)
+        m = re.search(r"(?:主营|产品|服务|交付物|SKU|目录)\s*[：:]\s*([^，,。\n；;]{2,20})", content)
         if m:
             candidate = m.group(1).strip()
             if candidate:
                 return candidate
-        title = str(getattr(b, "title", "") or "").strip()
-        if title and "红线" not in title:
-            return title
-
-    skill_balls = [b for b in balls if getattr(b, "ball_type", "") == "SKILL"]
-    if skill_balls:
-        title = str(getattr(skill_balls[0], "title", "") or "").strip()
-        if title:
-            return title
-
-    return "核心标准交付物"
+    return fallback
 
 
 def resolve_slot_by_role_keywords(

@@ -192,3 +192,172 @@ async def test_self_consistent_fabricated_price_and_tax_not_recorded(tmp_path, m
     finally:
         await pulse.drain_background_tasks()
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_operator_comment_cannot_supply_missing_customer_evidence(tmp_path, monkeypatch):
+    spider, store, _, pulse = await _build_m3_fixture(tmp_path)
+    async def model(**kwargs):
+        return ExplorerDecision(reply_to_user='已整理草稿', structured_order_draft=dict(DRAFT))
+    monkeypatch.setattr(spider._llm, 'analyze_explorer_turn', model)
+    try:
+        source = '王总确认下单A款椅子10把'
+        result = await spider.process_inbound_turn('emp_chen', 'COPILOT', '我估计单价100元', [source])
+        assert result['ticket'].status == 'PENDING_CONTEXT'
+        assert not spider._verified_orders_by_user
+        valid = await spider.process_inbound_turn('emp_chen', 'COPILOT', '帮我录入',
+                                                  [source + '，单价100元'])
+        payload = valid['ticket'].sanitized_payload
+        assert valid['ticket'].status == 'COMPLETED'
+        assert payload['clean_text'] == payload['order_draft']['clean_notes'] == source + '，单价100元'
+        assert payload['claim_decision']['kind'] == 'draft_recorded'
+    finally:
+        await pulse.drain_background_tasks()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_request_effect_cannot_be_downgraded_by_model(tmp_path, monkeypatch):
+    spider, store, _, pulse = await _build_m3_fixture(tmp_path)
+    async def model(**kwargs):
+        return ExplorerDecision(reply_to_user='这是流程说明。')
+    monkeypatch.setattr(spider._llm, 'analyze_explorer_turn', model)
+    try:
+        result = await spider.process_inbound_turn(
+            'emp_chen', 'COPILOT', '请为设备安排库存登记', requested_effect='business_execution',
+            subject_ref='DEV-204',
+        )
+        payload = result['ticket'].sanitized_payload
+        assert result['ticket'].status == 'PENDING_CONTEXT'
+        assert payload['requested_effect'] == 'business_execution'
+        assert payload['subject_ref'] == 'DEV-204'
+        assert '执行回执' in payload['gaps']
+        assert result['evidence_followup']['subject_ref'] == 'DEV-204'
+
+        result = await spider.process_inbound_turn('emp_chen', 'COPILOT', '', ['王总 A款椅子10把 单价100元'])
+        assert result['ticket'].status == 'PENDING_CONTEXT'
+        assert '可核验的结构化订单草稿' in result['ticket'].sanitized_payload['gaps']
+        assert not spider._verified_orders_by_user
+    finally:
+        await pulse.drain_background_tasks()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_conflicting_explicit_subject_cannot_start_approval(tmp_path, monkeypatch):
+    spider, store, _, pulse = await _build_m3_fixture(tmp_path)
+    async def model(**kwargs):
+        return ExplorerDecision(reply_to_user='需要审批', high_voltage_triggered=True,
+                                high_voltage_category='PRICE_OVERRIDE')
+    monkeypatch.setattr(spider._llm, 'analyze_explorer_turn', model)
+    try:
+        result = await spider.process_inbound_turn(
+            'emp_chen', 'COPILOT', '设备编号 EQ-002 订单原价100元，申请7折',
+            requested_effect='business_execution', subject_ref='EQ-001',
+        )
+        assert result['ticket'].status == 'PENDING_CONTEXT'
+        assert result['spawned_card'] is None
+        assert '唯一且一致的事项标识' in result['ticket'].sanitized_payload['gaps']
+        assert result['evidence_followup']['subject_ref'] is None
+    finally:
+        await pulse.drain_background_tasks()
+        await store.close()
+
+
+def test_monetary_tokens_survive_l1_and_unrepresented_terms_hold_draft():
+    from core.llm_gateway import sanitize_l1_text
+    draft = {**DRAFT, 'unit_price': 350, 'total_amount': 3500}
+    source = sanitize_l1_text('', ['王总 A款椅子10把 单价350元 总价3,500元']).clean_text
+    assert '3,500' in source and not order_gaps(source, draft, True)
+    for suffix in ('另享九折', '另收运费20元', '币种美元'):
+        assert order_gaps(source + '，' + suffix, draft, True)
+    for quantity in ('2.10把', '-10把', '1,010把'):
+        assert order_gaps(source.replace('10把', quantity), draft, True)
+
+
+@pytest.mark.asyncio
+async def test_grouped_amount_reaches_approval_without_truncation(tmp_path):
+    spider, store, _, pulse = await _build_m3_fixture(tmp_path)
+    try:
+        valid = await spider.process_inbound_turn('emp_chen', 'COPILOT', '王总订单原价3,500元，申请7折')
+        assert valid['ticket'].status == 'PENDING_LEADER_APPROVAL'
+        assert valid['spawned_card'].minimized_payload['requested_amount'] == 2450
+        assert '3,500' in valid['ticket'].sanitized_payload['clean_request']
+        invalid = await spider.process_inbound_turn('emp_chen', 'COPILOT', '申请赔偿3,50元')
+        assert invalid['ticket'].status == 'PENDING_CONTEXT' and invalid['spawned_card'] is None
+    finally:
+        await pulse.drain_background_tasks()
+        await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('request_text', [
+    '请正式签署这份补充协议，接受免责条款，合同金额50000元',
+    '请对合同金额50000元申请7折并执行扣款',
+])
+async def test_explicit_external_effect_cannot_be_delegated_to_an_internal_form(tmp_path, request_text):
+    spider, store, _, pulse = await _build_m3_fixture(tmp_path)
+    try:
+        result = await spider.process_inbound_turn('emp_chen', 'COPILOT', request_text,
+                                                  requested_effect='business_execution', subject_ref='CONTRACT-011')
+        assert result['ticket'].status == 'PENDING_CONTEXT'
+        assert result['spawned_card'] is None
+        assert '执行回执' in result['ticket'].sanitized_payload['gaps']
+    finally:
+        await pulse.drain_background_tasks()
+        await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stage', ['LEGAL_REVIEW', 'LEADER_APPROVAL', 'FINANCE_INVOICE'])
+async def test_inflight_review_only_records_stage_for_external_request(tmp_path, stage):
+    from core.claim_gate import decide_claim
+    spider, store, _, pulse = await _build_m3_fixture(tmp_path)
+    try:
+        content = ('请走法务审查，补充协议包含免责条款' if stage == 'LEGAL_REVIEW'
+                   else '请为王总订单原价100元申请7折')
+        normal = await spider.process_inbound_turn('emp_chen', 'COPILOT', content)
+        card = normal['spawned_card']
+        if stage == 'FINANCE_INVOICE':
+            approved = await spider.handle_human_tool_submission(
+                'leader_li', card.card_id, {'decision':'APPROVE', 'approved_amount':70, 'comment':'核对通过'})
+            card = approved['next_card']
+        assert card.card_kind == stage
+        ticket = await store.get_ticket(card.ticket_id)
+        ticket.sanitized_payload.update(requested_effect='business_execution', subject_ref='CONTRACT-011')
+        await store.upsert_ticket(ticket)
+        actor_id = spider._containers.get_slot(card.target_slot_id).occupant_id
+        output = {
+            'LEGAL_REVIEW': {'decision':'APPROVE', 'comment':'已审核', 'legal_seal_no':'LEG-A1'},
+            'LEADER_APPROVAL': {'decision':'APPROVE', 'approved_amount':70, 'comment':'核对通过'},
+            'FINANCE_INVOICE': {'invoice_number':'12345678', 'billed_amount':70, 'attachment_ref':'receipt.pdf'},
+        }[stage]
+        for _ in range(2):
+            result = await spider.handle_human_tool_submission(actor_id, card.card_id, output)
+            assert result['accepted'] and result['next_card'] is None
+            assert result['ticket'].status == 'PENDING_CONTEXT'
+            payload = result['ticket'].sanitized_payload
+            assert payload['stage_receipt']['card_kind'] == stage and 'claim_decision' not in payload
+        closed = result['ticket'].model_copy(deep=True)
+        closed.status = 'COMPLETED'
+        closed.sanitized_payload['claim_decision'] = decide_claim(
+            'business_execution', subject_id=closed.ticket_id, version=1,
+            evidence={'authorization':'auth:review', 'receipt':'receipt:review'},
+        ).as_dict()
+        with pytest.raises(ValueError, match='bound executor'):
+            await store.upsert_ticket(closed)
+    finally:
+        await pulse.drain_background_tasks()
+        await store.close()
+
+
+@pytest.mark.parametrize(('field', 'value'), [
+    ('attachment_ref', None), ('attachment_ref', 123), ('attachment_ref', []), ('invoice_number', 12345678),
+])
+def test_receipt_identifiers_must_be_strings(field, value):
+    from core.human_tool import HumanBlackBoxManager
+    manager = HumanBlackBoxManager()
+    card = manager.dispatch_card('T1', 'CONTRACT_FINANCE_TAX_DISK', 'FINANCE_INVOICE', {'amount':100})
+    output = {'invoice_number':'12345678', 'billed_amount':100, 'attachment_ref':'receipt.pdf', field:value}
+    valid, errors, _ = manager.submit_and_validate(card.card_id, output)
+    assert not valid and errors and card.status == 'PENDING'

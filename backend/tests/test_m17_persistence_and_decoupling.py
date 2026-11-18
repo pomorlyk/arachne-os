@@ -113,15 +113,20 @@ def test_restart_persistence_across_app_recreation(tmp_path: Path) -> None:
         minted_ball_id = evo_data["minted_ball_id"]
         assert minted_ball_id
 
+        boss_login = client1.post(
+            "/api/v1/auth/login", json={"username": boss_user_id, "password": "123456"}
+        )
+        assert boss_login.status_code == 200, boss_login.text
         pub_res = client1.post(
             f"/api/v1/evolution/candidates/{evo_data['proposal_id']}/publish",
+            headers={"Authorization": f"Bearer {boss_login.json()['token']}"},
             json={
                 "reviewer_id": boss_user_id,
                 "approved_source_hash": evo_data["source_hash"],
                 "independent_samples": [
-                    {"input_payload": {"weight_kg": 2.0, "order_amount": 0}, "expected_output": 10.0},
-                    {"input_payload": {"weight_kg": 6.0, "order_amount": 320}, "expected_output": 22.0},
-                    {"input_payload": {"weight_kg": 6.0, "order_amount": 600}, "expected_output": 0.0},
+                    {"input_payload": {"weight_kg": 2.5, "order_amount": 101}, "expected_output": 10.0},
+                    {"input_payload": {"weight_kg": 5.5, "order_amount": 499.99}, "expected_output": 22.0},
+                    {"input_payload": {"weight_kg": 8.5, "order_amount": 500.01}, "expected_output": 0.0},
                 ],
             },
         )

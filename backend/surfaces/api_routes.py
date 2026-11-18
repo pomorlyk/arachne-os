@@ -9,7 +9,7 @@ from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from config import ArachneSettings
 from core.auth_custody import AuthAndCustodyService
@@ -26,7 +26,7 @@ from core.runtime_state import (
     export_runtime_state,
     restore_runtime_state,
 )
-from core.security import get_authenticated_account, require_roles, require_self_or_roles
+from core.security import get_authenticated_account, require_bearer_account, require_roles, require_self_or_roles
 from core.schemas import (
     ChatScopeType,
     EmployeeOverviewResponse,
@@ -55,6 +55,7 @@ from swarm.cave_explorer import CaveExplorationEngine
 from swarm.cross_dept_router import CrossDepartmentRouter
 from swarm.day_simulator import CompanyDaySimulator
 from swarm.edge_audit_relay import EdgeAuditRelay
+from swarm.evidence_followup import SUBJECT_REF
 from swarm.evolution_arena import EvolutionArena
 from swarm.pulse_bus import PulseBus
 from swarm.scoring_engine import ScoringEngine
@@ -229,6 +230,12 @@ async def _build_arachne_runtime(settings: ArachneSettings, writer_lease: Runtim
         shadow_hook=scoring.on_shadow_trial_completed,
         penalty_hook=scoring.on_boundary_probe_penalized,
     )
+    auth_custody = AuthAndCustodyService(
+        vault=vault,
+        particles=particles,
+        containers=containers,
+        settings=settings,
+    )
     arena = EvolutionArena(
         settings=settings,
         vault=vault,
@@ -237,6 +244,7 @@ async def _build_arachne_runtime(settings: ArachneSettings, writer_lease: Runtim
         llm_gateway=llm_gateway,
         scoring=scoring,
         pulse_bus=pulse_bus,
+        auth_custody=auth_custody,
     )
     board = BoardOfDirectors(
         settings=settings,
@@ -250,12 +258,6 @@ async def _build_arachne_runtime(settings: ArachneSettings, writer_lease: Runtim
     )
     wecom = create_wecom_gateway(settings)
     cross_dept = CrossDepartmentRouter(vault, hot_store, particles, containers, pulse_bus)
-    auth_custody = AuthAndCustodyService(
-        vault=vault,
-        particles=particles,
-        containers=containers,
-        settings=settings,
-    )
     connectors = ExternalConnectorRegistry(settings)
 
     rt = ArachneRuntime(
@@ -366,10 +368,23 @@ async def _build_arachne_runtime(settings: ArachneSettings, writer_lease: Runtim
                         else "COPILOT"
                     )
                 )
+                # WeCom has no execution checkbox. Only a standalone command header
+                # from the mapped sender expresses the same explicit intent.
+                lines = content.splitlines()
+                header = lines[0].split() if lines else []
+                requested_effect = None
+                subject_ref = None
+                if header[:1] == ["/execute"]:
+                    content = "\n".join(lines[1:]).strip()
+                    if len(header) > 2 or (len(header) == 2 and not SUBJECT_REF.fullmatch(header[1])) or not content:
+                        return "请在首行填写 /execute 或 /execute 事项编号，并在下一行填写申请内容。"
+                    requested_effect = "business_execution"
+                    subject_ref = header[1] if len(header) == 2 else None
                 result = await _process_chat_message(rt, ChatMessageRequest(
                     sender_id=mapped, role_view=profile.role_view,
                     facade_bot=effective_facade,
                     content=content, chat_type=chat_type,
+                    requested_effect=requested_effect, subject_ref=subject_ref,
                 ))
                 reply_text = str(result["message"]["content"])
                 delivery = (result.get("spawned_card") or {}).get("delivery")
@@ -411,6 +426,16 @@ class ChatMessageRequest(BaseModel):
     chat_type: ChatScopeType = "SINGLE"
     content: str = ""
     raw_wechat_forward: list[str] = Field(default_factory=list)
+    requested_effect: Literal["business_execution"] | None = None
+    subject_ref: str | None = Field(default=None, pattern="^" + SUBJECT_REF.pattern.removesuffix(r"\Z") + "$")
+
+    @model_validator(mode="after")
+    def validate_execution_request(self):
+        if self.subject_ref is not None and self.requested_effect is None:
+            raise ValueError("事项编号需要与执行申请一起提交")
+        if self.requested_effect and not (self.content.strip() or any(line.strip() for line in self.raw_wechat_forward)):
+            raise ValueError("执行申请需要业务内容")
+        return self
 
 
 class HumanToolSubmitRequest(BaseModel):
@@ -680,7 +705,7 @@ async def _process_chat_message(rt: ArachneRuntime, req: ChatMessageRequest) -> 
         kw in req.content
         for kw in ("做成自动工具", "做成工具", "每次手工算", "自动算工具", "生成技能球")
     )
-    if is_artisan_intent and not req.raw_wechat_forward:
+    if is_artisan_intent and not req.raw_wechat_forward and not req.requested_effect:
         report = await rt.arena.propose_and_evaluate(
             proposer_id=effective_sender_id,
             natural_instruction=req.content,
@@ -710,16 +735,20 @@ async def _process_chat_message(rt: ArachneRuntime, req: ChatMessageRequest) -> 
 
     # 智能合一路由 2：若用户在统一输入框直接粘贴多行微信文本，自动触发 L1 公私剥离与 PII 脱敏导单
     effective_forward = list(req.raw_wechat_forward) if req.raw_wechat_forward else []
-    if not effective_forward and "\n" in req.content.strip():
+    turn_content = req.content
+    if not effective_forward and not req.requested_effect and "\n" in req.content.strip():
         effective_forward = [
             line.strip() for line in req.content.splitlines() if line.strip()
         ]
+        turn_content = ""
 
     turn_res = await rt.spider.process_inbound_turn(
         sender_id=effective_sender_id,
         facade_bot=req.facade_bot,
-        content=req.content,
+        content=turn_content,
         raw_wechat_forward=effective_forward or None,
+        requested_effect=req.requested_effect,
+        subject_ref=req.subject_ref,
     )
     display_in = (
         req.content
@@ -871,14 +900,13 @@ async def propose_skill_evolution(
 @router.post("/api/v1/evolution/candidates/{proposal_id}/publish")
 async def publish_skill_candidate(proposal_id: str, req: PublishSkillRequest, request: Request) -> dict[str, Any]:
     rt = _rt(request)
-    actor = require_roles(request, "manager", "boss")
-    reviewer_id = actor.user_id if actor is not None else req.reviewer_id
-    if not reviewer_id:
-        raise HTTPException(status_code=422, detail="需要明确的审核人")
-    if actor is not None and req.reviewer_id and req.reviewer_id != actor.user_id:
+    actor = require_bearer_account(request)
+    if actor.role_view not in {"manager", "boss"}:
+        raise HTTPException(status_code=403, detail="当前登录账号无权执行此操作")
+    if req.reviewer_id and req.reviewer_id != actor.user_id:
         raise HTTPException(status_code=403, detail="审核人必须为当前登录账号")
     result = await rt.arena.publish_candidate(
-        proposal_id, reviewer_id,
+        proposal_id, actor.user_id,
         approved_source_hash=req.approved_source_hash,
         independent_samples=req.independent_samples,
     )

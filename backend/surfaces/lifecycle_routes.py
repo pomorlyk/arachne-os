@@ -4,6 +4,7 @@ from typing import Any, Literal, Optional
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
+from core.security import require_bearer_account
 from core.topology_resolver import resolve_frontline_user_and_slot
 from swarm.capability_lifecycle import CapabilityLifecycleEngine
 
@@ -157,7 +158,12 @@ async def restore_archived_module(
     payload: RestoreModulePayload, request: Request
 ) -> dict[str, Any]:
     rt, eng = _get_engine(request)
-    actor_uid = payload.actor_user_id or _default_exec_uid(rt)
+    ball = rt.particles.get_ball(payload.ball_id)
+    if ball is not None and ball.status == "CANDIDATE":
+        actor = require_bearer_account(request)
+        actor_uid = actor.user_id
+    else:
+        actor_uid = payload.actor_user_id or _default_exec_uid(rt)
     try:
         res = await eng.restore_module(
             actor_user_id=actor_uid,

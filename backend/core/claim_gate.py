@@ -18,6 +18,8 @@ class ClaimKind(str, Enum):
     RESPONSE = "response_prepared"
     DRAFT = "draft_recorded"
     EXECUTION = "business_execution"
+    LEGAL_REVIEW = "legal_review_recorded"
+    INVOICE_RECEIPT = "invoice_receipt_recorded"
     PUBLICATION = "rule_publication"
     SIMULATION = "simulation_completed"
     VERIFICATION = "evidence_reviewed"
@@ -29,6 +31,8 @@ _REQUIRED = {
     ClaimKind.RESPONSE: ("response",),
     ClaimKind.DRAFT: ("source", "validation"),
     ClaimKind.EXECUTION: ("authorization", "receipt"),
+    ClaimKind.LEGAL_REVIEW: ("authorization", "receipt"),
+    ClaimKind.INVOICE_RECEIPT: ("authorization", "receipt"),
     ClaimKind.PUBLICATION: ("source", "review", "artifact"),
     ClaimKind.SIMULATION: ("scenario",),
     ClaimKind.VERIFICATION: ("source", "review"),
@@ -82,6 +86,25 @@ def decide_claim(kind: str, *, subject_id: str, version: str | int,
     return ClaimDecision(kind_enum, subject_id, str(version), tuple(refs), tuple(missing))
 
 
+def card_receipt_claim(ticket: WorkTicket, receipt: Mapping[str, str]) -> ClaimDecision:
+    """A form can attest only to the outcome its contract actually collects."""
+    if not isinstance(receipt, dict) or receipt.get("ticket_id") != ticket.ticket_id:
+        raise ValueError("Card receipt belongs to a different ticket")
+    if not all(isinstance(receipt.get(k), str) and receipt[k] for k in (
+        "card_id", "contract_id", "authorization_ref", "output_ref",
+    )):
+        raise ValueError("Card receipt is incomplete")
+    if receipt.get("card_kind") == "LEGAL_REVIEW" and receipt.get("status") == "APPROVED":
+        kind = ClaimKind.LEGAL_REVIEW
+    elif (receipt.get("card_kind") == "FINANCE_INVOICE" and receipt.get("status") == "COMPLETED"
+          and receipt.get("relay_verdict") == "PASS"):
+        kind = ClaimKind.INVOICE_RECEIPT
+    else:
+        raise ValueError("Card contract cannot certify this outcome")
+    return decide_claim(kind, subject_id=ticket.ticket_id, version=1,
+                        evidence={"authorization": receipt["authorization_ref"], "receipt": digest_ref(receipt)})
+
+
 def require_ticket_claim(ticket: WorkTicket) -> None:
     """Reject unscoped or inconsistent new terminal writes; restore reads stay compatible."""
     if ticket.status != "COMPLETED":
@@ -95,6 +118,14 @@ def require_ticket_claim(ticket: WorkTicket) -> None:
             or stored != decision.as_dict()):
         raise ValueError("Ticket evidence decision is incomplete or inconsistent")
     payload = ticket.sanitized_payload
+    # The chat execution request has no typed external action or bound actuator.
+    # Neither a generic reference nor a validated internal form proves that effect.
+    if payload.get("requested_effect") == ClaimKind.EXECUTION.value:
+        raise ValueError("This execution request has no bound executor for its external effect")
+    if decision.kind in (ClaimKind.LEGAL_REVIEW, ClaimKind.INVOICE_RECEIPT):
+        if (payload.get("completion_scope") != decision.kind.value
+                or card_receipt_claim(ticket, payload.get("card_receipt")).as_dict() != stored):
+            raise ValueError("Claim must match the recorded card outcome")
     if (decision.kind == ClaimKind.SIMULATION) != (payload.get("simulation") is True):
         raise ValueError("Simulation and production claims cannot be interchanged")
     if decision.kind == ClaimKind.SIMULATION and stored["evidence"]["scenario"] != payload.get("request_fingerprint"):
@@ -108,7 +139,11 @@ def require_ticket_claim(ticket: WorkTicket) -> None:
             raise ValueError("Draft evidence does not match the recorded source and artifact")
     if decision.kind == ClaimKind.RESPONSE and payload.get("completion_scope") != ClaimKind.RESPONSE.value:
         raise ValueError("A prepared response can only close a response task")
-    if (ticket.high_voltage_category != "NONE" or payload.get("workflow_kind") == "CROSS_DEPT") and decision.kind not in (ClaimKind.EXECUTION, ClaimKind.SIMULATION):
+    if payload.get("workflow_kind") == "CROSS_DEPT" and decision.kind not in (ClaimKind.EXECUTION, ClaimKind.SIMULATION):
         raise ValueError("Business work requires evidence for its execution")
+    if ticket.high_voltage_category != "NONE" and decision.kind != ClaimKind.SIMULATION:
+        scoped_kind = ClaimKind.LEGAL_REVIEW if ticket.high_voltage_category == "LEGAL_COMMITMENT" else ClaimKind.INVOICE_RECEIPT
+        if decision.kind != scoped_kind:
+            raise ValueError("Approval workflow cannot certify a broader business effect")
     if ("evidence_followup" in payload) != (decision.kind == ClaimKind.VERIFICATION):
         raise ValueError("Evidence review belongs to its own follow-up ticket")

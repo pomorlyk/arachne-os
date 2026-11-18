@@ -194,9 +194,13 @@ class HumanBlackBoxManager:
             raise WorkflowConflictError("已完成的黑盒任务卡不允许修改；请创建独立的更正流程")
         errors: list[str] = []
 
+        def text_field(name: str) -> str:
+            value = submitted_output.get(name)
+            return value.strip() if isinstance(value, str) else ""
+
         if card.card_kind == "LEADER_APPROVAL":
-            decision = str(submitted_output.get("decision", "")).upper()
-            comment = str(submitted_output.get("comment", "")).strip()
+            decision = text_field("decision").upper()
+            comment = text_field("comment")
             if decision not in ("APPROVE", "REJECT"):
                 errors.append("审批决策必须为 APPROVE（批准）或 REJECT（驳回）")
             if not comment:
@@ -219,12 +223,12 @@ class HumanBlackBoxManager:
             return True, [], card
 
         if card.card_kind == "LEGAL_REVIEW":
-            decision = str(submitted_output.get("decision", "")).upper()
-            seal_no = str(submitted_output.get("legal_seal_no", "")).strip()
-            comment = str(submitted_output.get("comment", "")).strip()
+            decision = text_field("decision").upper()
+            seal_no = text_field("legal_seal_no")
+            comment = text_field("comment")
             if decision not in ("APPROVE", "REJECT"):
                 errors.append("法务审查决策必须为 APPROVE 或 REJECT")
-            if not seal_no.startswith("LEG-"):
+            if not seal_no.startswith("LEG-") or not seal_no[4:].strip():
                 errors.append("法务电子会签章编号（legal_seal_no）必须以 LEG- 开头")
             if not comment:
                 errors.append("法务审查批注意见（comment）不能为空")
@@ -238,7 +242,7 @@ class HumanBlackBoxManager:
             return True, [], card
 
         # 财务税控盘黑盒输出强校验 (CONTRACT_FINANCE_TAX_DISK)
-        inv_no = str(submitted_output.get("invoice_number", "")).strip()
+        inv_no = text_field("invoice_number")
         if not _INVOICE_NO_RE.match(inv_no):
             errors.append(
                 f"发票号格式非法（收到 '{inv_no}'）：必须为 20 位全数字数电发票号或 8 位全数字增值税发票号"
@@ -256,7 +260,7 @@ class HumanBlackBoxManager:
         except ValueError:
             errors.append("实开与核准开票金额必须为正的有限数字")
 
-        attachment_ref = str(submitted_output.get("attachment_ref", "")).strip()
+        attachment_ref = text_field("attachment_ref")
         if not attachment_ref:
             errors.append("必须附带税控盘电子回执/PDF文件标识（attachment_ref）")
 

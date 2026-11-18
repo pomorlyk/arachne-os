@@ -338,12 +338,15 @@ def test_r2_issue_05_memory_distiller_anti_self_review_and_rbac(tmp_path: Path) 
         assert mgr_decide.status_code == 200, mgr_decide.text
         assert mgr_decide.json()["ball"]["status"] == "ACTIVE"
 
-    # Demo mode payload actor_user_id RBAC check & default occupant proposer check
+    # Demo mode still requires an authenticated management identity.
     demo_app = _make_demo_app(tmp_path, "mem_demo")
     with TestClient(demo_app) as client:
+        employee = _login(client, "emp_chen", "123456")
+        leader = _login(client, "leader_li", "123456")
         assert (
             client.post(
                 "/api/v1/memory/distill",
+                headers=employee,
                 json={"slot_id": "SLOT_FOLLOWUP_01", "actor_user_id": "emp_chen"},
             ).status_code
             == 403
@@ -351,6 +354,7 @@ def test_r2_issue_05_memory_distiller_anti_self_review_and_rbac(tmp_path: Path) 
         assert (
             client.post(
                 "/api/v1/memory/zero-loss-handover",
+                headers=employee,
                 json={"slot_id": "SLOT_FOLLOWUP_01", "actor_user_id": "emp_chen"},
             ).status_code
             == 403
@@ -358,6 +362,7 @@ def test_r2_issue_05_memory_distiller_anti_self_review_and_rbac(tmp_path: Path) 
         # Default distill on SLOT_LEADER_01 attributes proposer to occupant leader_li
         d_res = client.post(
             "/api/v1/memory/distill",
+            headers=leader,
             json={"slot_id": "SLOT_LEADER_01", "actor_user_id": "leader_li", "mint_candidate_ball": True},
         )
         assert d_res.status_code == 200
@@ -366,6 +371,7 @@ def test_r2_issue_05_memory_distiller_anti_self_review_and_rbac(tmp_path: Path) 
         assert (
             client.post(
                 f"/api/v1/memory/candidate-balls/{leader_cand['ball_id']}/decide",
+                headers=leader,
                 json={"approve": True, "reviewer_user_id": "leader_li", "role_view": "leader"},
             ).status_code
             == 403

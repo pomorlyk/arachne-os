@@ -9,6 +9,7 @@ from typing import Any, Iterable
 
 from core.claim_gate import decide_claim, digest_ref
 from core.schemas import WorkTicket, utc_now_iso
+from swarm.readonly_verifier import allowed_source_kinds, check_workspace_evidence, independent_documents
 
 
 FOLLOWUP_KEY = "evidence_followup"
@@ -68,8 +69,24 @@ def _reviewer_for_parent(containers, directory, parent):
     return local[0] if len(local) == 1 else None
 
 
-def _followup_id(parent_ticket_id: str, gap_code: str, subject_ref: str | None) -> str:
-    return "FUP_" + digest_ref([parent_ticket_id, gap_code, subject_ref])[7:39].upper()
+def _parent_revision(parent: WorkTicket) -> str:
+    # Exclude only this workflow's own bookkeeping so new business inputs
+    # participate in revision checks without adding company-specific fields.
+    facts = {
+        key: value for key, value in parent.sanitized_payload.items()
+        if key not in {"verification_run", "verification_run_binding", "evidence_followup_progress"}
+    }
+    return digest_ref([
+        parent.ticket_id, parent.created_at, parent.slot_id, parent.initiator_id,
+        parent.high_voltage_category, parent.high_voltage_reason, facts,
+    ])
+
+
+def _followup_id(parent_ticket_id, gap_code, subject_ref, revision=None) -> str:
+    identity = [parent_ticket_id, gap_code, subject_ref]
+    if revision is not None:  # IDs already issued by older runtimes remain valid.
+        identity.append(revision)
+    return "FUP_" + digest_ref(identity)[7:39].upper()
 
 
 def _details(ticket: WorkTicket) -> dict[str, Any]:
@@ -82,13 +99,22 @@ def _is_followup(ticket: WorkTicket) -> bool:
     if not all(isinstance(detail.get(key), str) for key in ("parent_ticket_id", "gap_code")):
         return False
     return ticket.ticket_id == _followup_id(
-        detail["parent_ticket_id"], detail["gap_code"], detail.get("subject_ref")
+        detail["parent_ticket_id"], detail["gap_code"], detail.get("subject_ref"), detail.get("parent_revision")
     )
 
 
-def followup_view(ticket: WorkTicket) -> dict[str, Any]:
+def _current_request(detail, parent):
+    bound = detail.get("parent_revision") or detail.get("reviewed_parent_revision")
+    return bound is None or bound == _parent_revision(parent)
+
+
+def followup_view(ticket: WorkTicket, parent: WorkTicket | None = None) -> dict[str, Any]:
     detail = _details(ticket)
-    if detail.get("superseded_by"):
+    accepted_kinds = allowed_source_kinds(detail.get("gap_code"))
+    if parent is not None and not _current_request(detail, parent):
+        status = "STALE"
+        next_action = "原工单依据已变更。请按更新后的事实重新派发补查。"
+    elif detail.get("superseded_by"):
         status = "SUPERSEDED"
         next_action = "事项标识已由发起人补充。请查看关联补查工单。"
     elif ticket.status == "COMPLETED":
@@ -96,16 +122,21 @@ def followup_view(ticket: WorkTicket) -> dict[str, Any]:
         next_action = "已登记独立来源。请按原工单的证据和授权要求继续复核。"
     elif detail.get("subject_ref"):
         status = ticket.status
-        next_action = "由受派复核岗位提交有权限查看、与本事项标识一致的独立台账或订单来源。"
+        next_action = (
+            "由受派复核岗位提交有权限查看、与本事项标识一致的独立订单工单。"
+            if "DATA_BALL" not in accepted_kinds else
+            "由受派复核岗位提交有权限查看、与本事项标识一致的独立记录。"
+        )
     else:
         status = ticket.status
-        next_action = "请补充可与原事项关联的订单号或台账条目标识。当前证据补查继续挂起。"
+        next_action = "请补充可与原事项关联的记录标识。当前证据补查继续挂起。"
     return {
         "followup_id": ticket.ticket_id,
         "parent_ticket_id": detail.get("parent_ticket_id"),
         "gap_code": detail.get("gap_code"),
         "subject_ref": detail.get("subject_ref"),
         "assigned_slot_id": ticket.assigned_approver_slot,
+        "allowed_source_kinds": list(accepted_kinds),
         "status": status,
         "next_action": next_action,
         "result": detail.get("result"),
@@ -125,39 +156,42 @@ async def schedule_evidence_followup(
         return None
     stable_ref = (subject_ref or "").strip()
     stable_ref = stable_ref if SUBJECT_REF.fullmatch(stable_ref) else None
-    child_id = _followup_id(parent.ticket_id, gap_code, stable_ref)
-    existing = await hot_store.get_ticket(child_id)
-    if existing is not None and _is_followup(existing):
-        return followup_view(existing)
     if await hot_store.get_ticket(parent.ticket_id) != parent:
         return None
+    revision = _parent_revision(parent)
+    child_id = _followup_id(parent.ticket_id, gap_code, stable_ref, revision)
+    existing = await hot_store.get_ticket(child_id)
+    if existing is not None:
+        return followup_view(existing, parent) if _is_followup(existing) else None
     excluded_source_refs = tuple(excluded_source_refs)
-    if parent.sanitized_payload.get("verification_run_binding") != child_id:
-        from swarm.readonly_verifier import check_workspace_evidence
-
-        run = await check_workspace_evidence(
-            hot_store, containers, vault, parent, gap_code=gap_code,
-            subject_ref=stable_ref, excluded_source_refs=excluded_source_refs,
-            excluded_source_hashes=tuple(_details(supplements).get("excluded_source_hashes", ())) if supplements else (),
-        )
-        if supplements is not None:
-            run["subject_origin"] = "REQUESTER_SUPPLEMENT"
-        parent.sanitized_payload["verification_run"] = run
-        parent.sanitized_payload["verification_run_binding"] = child_id
-        await hot_store.upsert_ticket(parent)
+    # Until a child exists, access, source matches and exclusions may change between attempts.
+    run = await check_workspace_evidence(
+        hot_store, containers, vault, parent, gap_code=gap_code,
+        subject_ref=stable_ref, parent_revision=revision, excluded_source_refs=excluded_source_refs,
+        excluded_source_hashes=tuple(_details(supplements).get("excluded_source_hashes", ())) if supplements else (),
+    )
+    if supplements is not None:
+        run["subject_origin"] = "REQUESTER_SUPPLEMENT"
     reviewer = _reviewer_for_parent(containers, account_directory, parent)
-    if reviewer is None:
-        return None
-    nodes = await hot_store.list_nodes()
-    node = next((
-        node for node in nodes
-        if node.node_id == containers.resolve_node_id_for_slot(reviewer.slot_id)
-        and node.slot_id == reviewer.slot_id and node.exploration_state == "LIT"
-        and node.status in {"ACTIVE", "DEHYDRATED"}
-    ), None)
+    node = None
+    if reviewer is not None:
+        target_node_id = containers.resolve_node_id_for_slot(reviewer.slot_id)
+        node = next((
+            node for node in await hot_store.list_nodes()
+            if node.node_id == target_node_id and node.slot_id == reviewer.slot_id
+            and node.exploration_state == "LIT" and node.status in {"ACTIVE", "DEHYDRATED"}
+        ), None)
+    if node is None:
+        run["assignment"] = "REVIEWER_UNAVAILABLE" if reviewer is None else "REVIEW_NODE_UNAVAILABLE"
+    else:
+        run["assignment"] = "ASSIGNED"
+    parent.sanitized_payload["verification_run"] = run
+    parent.sanitized_payload["verification_run_binding"] = child_id
+    await hot_store.upsert_ticket(parent)
     if node is None:
         return None
     detail = {
+        "parent_revision": revision,
         "parent_ticket_id": parent.ticket_id,
         "gap_code": gap_code,
         "subject_ref": stable_ref,
@@ -185,7 +219,7 @@ async def schedule_evidence_followup(
         subtree_root_id=node.subtree_root_id,
         actor_slot_id=parent.slot_id,
         payload={
-            "followup_id": child_id, "parent_ticket_id": parent.ticket_id,
+            "followup_id": child_id, "parent_ticket_id": parent.ticket_id, "parent_revision": revision,
             "gap_code": gap_code, "assigned_slot_id": reviewer.slot_id,
             "supplements_followup_id": detail.get("supplements_followup_id"),
         },
@@ -218,13 +252,17 @@ async def supplement_subject(rt, child, parent, account, subject_ref: str) -> di
     detail = _details(child)
     if child.status != "OPEN" or detail.get("subject_ref") or not SUBJECT_REF.fullmatch(subject_ref):
         raise EvidenceConflict("该工单无法接受此补充事项标识")
-    replacement_id = _followup_id(parent.ticket_id, detail["gap_code"], subject_ref)
+    if not _current_request(detail, parent):
+        raise EvidenceConflict("原工单依据已变更，请重新派发补查")
     if detail.get("superseded_by"):
-        if detail["superseded_by"] != replacement_id:
-            raise EvidenceConflict("原工单已补充其他事项标识")
-        replacement = await rt.hot_store.get_ticket(replacement_id)
+        replacement = await rt.hot_store.get_ticket(detail["superseded_by"])
         if replacement is not None and _is_followup(replacement):
-            return followup_view(replacement)
+            replacement_details = _details(replacement)
+            if (replacement_details.get("subject_ref") != subject_ref
+                    or replacement_details.get("supplements_followup_id") != child.ticket_id
+                    or not _current_request(replacement_details, parent)):
+                raise EvidenceConflict("原工单已补充其他事项标识或依据已变更")
+            return followup_view(replacement, parent)
         raise EvidenceConflict("补充工单已被恢复操作移除，请重新提交原请求")
     replacement_view = await schedule_evidence_followup(
         hot_store=rt.hot_store, containers=rt.containers, vault=rt.vault, parent=parent,
@@ -233,20 +271,10 @@ async def supplement_subject(rt, child, parent, account, subject_ref: str) -> di
     )
     if replacement_view is None:
         raise EvidenceConflict("当前没有可派发补查的授权复核岗位")
-    detail["superseded_by"] = replacement_id
+    detail["superseded_by"] = replacement_view["followup_id"]
     child.updated_at = utc_now_iso()
     await rt.hot_store.upsert_ticket(child)
     return replacement_view
-
-
-def _source_ref_tokens(record, attestation) -> set[str]:
-    hashes = {record.record_hash}
-    for key in ("content_sha256", "document_hash"):
-        value = attestation.get(key)
-        if value:
-            hashes.add(value.removeprefix("sha256:"))
-    refs = {attestation["ball_id"], *hashes, *("sha256:" + value for value in hashes)}
-    return {digest_ref(ref) for ref in refs}
 
 
 def _recorded_data_proof(vault, child, parent, ball) -> EvidenceReceipt | None:
@@ -255,32 +283,13 @@ def _recorded_data_proof(vault, child, parent, ball) -> EvidenceReceipt | None:
         return None
     subject_hash = digest_ref(detail["subject_ref"])
     content_hash = sha256(ball.content.encode()).hexdigest()
-    excluded = set(detail.get("excluded_source_hashes", []))
-    candidate = None
-    for record in reversed(vault.read_records()):
-        if record.event_kind == "WORKSPACE_EPOCH_STARTED":
-            break
-        if record.event_kind != "ENTERPRISE_DOCUMENT_INGESTED":
-            continue
-        attestation = record.payload.get("evidence_data_source")
-        if not isinstance(attestation, dict) or not attestation.get("ball_id"):
-            continue
-        if (
-            record.payload.get("actor_user_id") == parent.initiator_id
-            or _source_ref_tokens(record, attestation).intersection(excluded)
-        ):
-            if attestation.get("content_sha256") == content_hash:
-                return None
-            continue
-        if (
-            attestation.get("ball_id") == ball.ball_id
-            and attestation.get("version") == ball.version
-            and attestation.get("content_sha256") == content_hash
-            and subject_hash in attestation.get("subject_ref_hashes", [])
-            and record.payload.get("actor_user_id")
-        ):
-            candidate = EvidenceReceipt("DATA_BALL", digest_ref([record.record_hash, ball.ball_id, content_hash]))
-    return candidate
+    records = reversed(vault.read_records())
+    eligible = independent_documents(records, parent.initiator_id, set(detail.get("excluded_source_hashes", [])))
+    for record, att in eligible:
+        if (att["ball_id"] == ball.ball_id and att.get("version") == ball.version
+                and att["content_sha256"] == content_hash and subject_hash in att.get("subject_ref_hashes", [])):
+            return EvidenceReceipt("DATA_BALL", digest_ref([record.record_hash, ball.ball_id, content_hash]))
+    return None
 
 
 async def _imported_data_receipt(rt, child, parent, account, source_ref) -> EvidenceReceipt | None:
@@ -344,6 +353,8 @@ async def resolve_evidence_followup(
     if not assigned_reviewer(rt, child, parent, account):
         raise PermissionError("仅受派复核岗位的当前人员可以登记补查来源")
     detail = _details(child)
+    if not _current_request(detail, parent):
+        raise EvidenceConflict("原工单依据已变更，请重新派发补查")
     submission_hash = digest_ref([source_kind, source_ref])
     if child.status == "COMPLETED":
         if detail.get("submission_hash") == submission_hash:
@@ -353,14 +364,12 @@ async def resolve_evidence_followup(
         raise EvidenceConflict("该补查事项需要先建立可核验的原事项标识")
     if digest_ref(source_ref) in detail.get("excluded_source_hashes", []):
         raise EvidenceConflict("原请求已引用该来源。请提供独立来源。")
+    if source_kind not in allowed_source_kinds(detail["gap_code"]):
+        raise EvidenceConflict("此来源类型无法证明原事项")
     if source_kind == "DATA_BALL":
-        if detail["gap_code"] in {"ORDER_PROVENANCE", "ORDER_EVIDENCE"}:
-            raise EvidenceConflict("原事项需要可核验的订单来源")
         proof = await _imported_data_receipt(rt, child, parent, account, source_ref)
-    elif source_kind == "VERIFIED_ORDER_TICKET":
-        proof = await _verified_order_receipt(rt, child, parent, account, source_ref)
     else:
-        raise EvidenceConflict("来源类型不支持")
+        proof = await _verified_order_receipt(rt, child, parent, account, source_ref)
     if proof is None:
         raise EvidenceConflict("找不到可访问、与原事项匹配的独立来源")
     claim = decide_claim(
@@ -378,7 +387,8 @@ async def resolve_evidence_followup(
             else "受派岗位复核了独立来源的访问权限、事项标识和入库凭据。"
         ),
     }
-    detail.update(result=result, submission_hash=submission_hash)
+    revision = _parent_revision(parent)
+    detail.update(result=result, submission_hash=submission_hash, reviewed_parent_revision=revision)
     child.sanitized_payload["claim_decision"] = claim.as_dict()
     child.status = "COMPLETED"
     child.updated_at = result["reviewed_at"]
@@ -388,6 +398,7 @@ async def resolve_evidence_followup(
         "outcome": result["outcome"],
         "source_fingerprint": proof.source_binding,
         "next_action": "REVIEW_ORIGINAL_REQUIREMENTS",
+        "parent_revision": revision,
     }
     parent.updated_at = result["reviewed_at"]
     await rt.hot_store.upsert_ticket(parent)
@@ -396,7 +407,7 @@ async def resolve_evidence_followup(
         subtree_root_id=child.subtree_root_id,
         actor_slot_id=account.slot_id,
         payload={
-            "followup_id": child.ticket_id, "parent_ticket_id": parent.ticket_id,
+            "followup_id": child.ticket_id, "parent_ticket_id": parent.ticket_id, "parent_revision": revision,
             "claim_decision": claim.as_dict(), "source_kind": proof.source_kind,
         },
     )

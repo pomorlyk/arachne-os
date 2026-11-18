@@ -70,6 +70,7 @@ def test_chat_followup_independent_source_scope_replay_and_restart(tmp_path):
         assert client.post(identify, headers=requester, json={"subject_ref": "EQ-WRONG"}).status_code == 409
         lookup_run = client.portal.call(client.app.state.runtime.hot_store.get_ticket, parent["ticket_id"]).sanitized_payload["verification_run"]
         assert lookup_run["subject_origin"] == "REQUESTER_SUPPLEMENT"
+        assert lookup_run["assignment"] == "ASSIGNED"
         assert lookup_run["subject_ref"] == "EQ-441A"
         assert lookup_run["outcome"] == "NO_MATCH_IN_WINDOW"
 
@@ -134,14 +135,22 @@ def test_order_followup_needs_separate_registered_order(tmp_path):
         )
         assert rejection.status_code == 409
         requested_order = independent["sanitized_payload"]["order_draft"]["order_id"]
+        # Even an accessible, attested catalog entry cannot satisfy an order-source gap.
+        catalog = _import(client, _login(client, "mgr_zhang"), requested_order, own["slot_id"])
         reply = client.post("/api/v1/chat/message", headers=requester, json={
             "content": f"请给王总立即发货，订单号 {requested_order}",
         })
         assert reply.status_code == 200, reply.text
         assert reply.json()["ticket"]["status"] == "PENDING_CONTEXT"
         pending = next(item for item in _queue(client, reviewer) if item["subject_ref"] == requested_order)
-        assert pending["subject_ref"] == requested_order
+        assert pending["allowed_source_kinds"] == ["VERIFIED_ORDER_TICKET"]
+        lookup = reply.json()["ticket"]["sanitized_payload"]["verification_run"]
+        assert lookup["outcome"] == "REQUIRES_AUTHORIZED_ORDER_LOOKUP"
+        assert lookup["scanned_records"] == 0 and not lookup["source_refs"]
         resolve = f"/api/v1/evidence-followups/{pending['followup_id']}/resolve"
+        assert client.post(resolve, headers=reviewer, json={
+            "source_kind": "DATA_BALL", "source_ref": catalog,
+        }).status_code == 409
         rejection = client.post(resolve, headers=reviewer, json={
             "source_kind": "VERIFIED_ORDER_TICKET", "source_ref": own["ticket_id"],
         })
@@ -154,3 +163,67 @@ def test_order_followup_needs_separate_registered_order(tmp_path):
         assert result["source_kind"] == "VERIFIED_ORDER_TICKET"
         parent = client.portal.call(client.app.state.runtime.hot_store.get_ticket, pending["parent_ticket_id"])
         assert parent.status == "PENDING_CONTEXT"
+
+
+
+def test_pending_evidence_binds_to_revision_and_redispatches(tmp_path):
+    from functools import partial
+    from swarm.evidence_followup import schedule_evidence_followup
+
+    with TestClient(create_app(_settings(tmp_path))) as client:
+        rt = client.app.state.runtime
+        requester = _login(client, "emp_chen")
+        reviewer = _login(client, "leader_li")
+        reply = client.post("/api/v1/chat/message", headers=requester, json={
+            "content": "申请给维修仪表打7折",
+        })
+        assert reply.status_code == 200, reply.text
+        [old] = _queue(client, requester)
+        parent = client.portal.call(rt.hot_store.get_ticket, old["parent_ticket_id"])
+        parent.sanitized_payload["clean_text"] = "申请给另一台仪表打7折"
+        client.portal.call(rt.hot_store.upsert_ticket, parent)
+
+        stale = _queue(client, requester)[0]
+        assert stale["status"] == "STALE" and not stale["can_identify"]
+        assert client.post(
+            f"/api/v1/evidence-followups/{old['followup_id']}/identify",
+            headers=requester, json={"subject_ref": "EQ-NEW"},
+        ).status_code == 409
+        dispatch = partial(
+            schedule_evidence_followup, hot_store=rt.hot_store, containers=rt.containers,
+            vault=rt.vault, parent=parent, gap_code=old["gap_code"],
+        )
+        assert client.portal.call(partial(dispatch, account_directory={})) is None
+        waiting = client.portal.call(rt.hot_store.get_ticket, parent.ticket_id)
+        assert waiting.status == "PENDING_CONTEXT"
+        assert waiting.sanitized_payload["verification_run"]["assignment"] == "REVIEWER_UNAVAILABLE"
+        new = client.portal.call(partial(dispatch, account_directory=rt.auth_custody.account_directory))
+        assert new["followup_id"] != old["followup_id"] and new["status"] == "OPEN"
+        by_id = {item["followup_id"]: item for item in _queue(client, reviewer)}
+        assert by_id[old["followup_id"]]["status"] == "STALE"
+        assert by_id[new["followup_id"]]["status"] == "OPEN"
+
+
+def test_lookup_filters_reimports_on_both_sides_of_the_excluded_record():
+    from types import SimpleNamespace
+    from swarm.readonly_verifier import independent_documents
+    from core.claim_gate import digest_ref
+
+    def record(ball, actor, content, document):
+        return SimpleNamespace(event_kind="ENTERPRISE_DOCUMENT_INGESTED", record_hash=ball*8, payload={
+            "actor_user_id": actor,
+            "evidence_data_source": {
+                "ball_id": ball, "content_sha256": content, "document_hash": "sha256:" + document,
+            },
+        })
+
+    records = [
+        record("reimport", "manager", "copy", "copydoc"),
+        record("reparsed", "manager", "new_summary", "copydoc"),
+        record("original", "manager", "copy", "copydoc"),
+        record("own", "requester", "owncontent", "owndoc"),
+        record("old_copy", "manager", "owncontent", "owndoc"),
+        record("independent", "manager", "other", "otherdoc"),
+    ]
+    candidates = independent_documents(records, "requester", {digest_ref("original")})
+    assert [att["ball_id"] for _, att in candidates] == ["independent"]

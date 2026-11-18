@@ -159,6 +159,8 @@ class ExtractedBallCandidate(BaseModel):
 
 class ExplorerDecision(BaseModel):
     context_complete: bool = True
+    # A proposed external action adds evidence obligations. It grants no authority.
+    requested_effect: Optional[Literal["business_execution"]] = None
     missing_context_prompt: str = ""
     high_voltage_triggered: bool = False
     high_voltage_category: HighVoltageCategory = "NONE"

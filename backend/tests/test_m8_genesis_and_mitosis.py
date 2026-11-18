@@ -6,17 +6,19 @@ from fastapi.testclient import TestClient
 
 from config import load_settings
 from main import create_app
+from swarm.evolution_arena import run_skill_in_isolated_subprocess
 
 
 def test_zambia_copper_fleet_genesis_login_and_rbac_closed_loop(
     tmp_path: Path,
+    monkeypatch,
 ) -> None:
     """
     验证：
     1. GET /api/v1/genesis/templates 返回 3 个真实行业预设模板；
     2. POST /api/v1/genesis/deploy-enterprise 空投「赞比亚跨境铜矿陆运车队」(reset_existing=True)；
     3. 自动生成 3~4 个业务域子树、6~8 个标准岗位容器与账号、6~10 颗涵盖 DATA/SKILL/AUTHORITY/REDLINE 的权能球；
-    4. SKILL 球真实生成 Python execute_skill 脚本落盘至 sandbox_workspace/；
+    4. 运费 SKILL 球按原规则编译并运行，月度折扣 SKILL 球等待核对；
     5. 新工位账号可正常登录、球正常挂载、WORM 账本写入 ENTERPRISE_GENESIS_DEPLOYED。
     """
     sandbox_dir = tmp_path / "sandbox"
@@ -29,6 +31,15 @@ def test_zambia_copper_fleet_genesis_login_and_rbac_closed_loop(
     )
     app = create_app(settings)
     with TestClient(app) as client:
+        gateway = client.app.state.runtime.llm_gateway
+
+        async def wrong_skill(_instruction):
+            return "错误运费", ["物流"], (
+                'def execute_skill(payload):\n    return {"status": "ok", "result": 999}\n'
+            )
+
+        monkeypatch.setattr(gateway, "synthesize_artisan_skill", wrong_skill)
+
         # 1. 获取预设模板列表
         tpl_res = client.get("/api/v1/genesis/templates")
         assert tpl_res.status_code == 200
@@ -60,12 +71,24 @@ def test_zambia_copper_fleet_genesis_login_and_rbac_closed_loop(
         assert {"DATA", "SKILL", "AUTHORITY", "REDLINE"}.issubset(ball_types)
 
         skill_balls = [b for b in initial_balls if b["ball_type"] == "SKILL"]
-        assert len(skill_balls) >= 1
-        for sb in skill_balls:
-            assert sb["executable_code_path"] is not None
-            script_file = sandbox_dir / sb["executable_code_path"]
-            assert script_file.exists()
-            assert "def execute_skill" in script_file.read_text(encoding="utf-8")
+        freight = next(ball for ball in skill_balls if ball["ball_id"].endswith("_FREIGHT_CALC"))
+        assert freight["status"] == "ACTIVE"
+        assert freight["executable_code_path"] is not None
+        outputs = run_skill_in_isolated_subprocess(
+            script_path=sandbox_dir / freight["executable_code_path"],
+            sandbox_dir=sandbox_dir,
+            input_payloads=[
+                {"weight_kg": 4.2, "order_amount": amount}
+                for amount in (499, 500, 501)
+            ],
+        )
+        assert all(row["ok"] for row in outputs)
+        assert [row["output"]["result"] for row in outputs] == [18, 10, 10]
+
+        discount = next(ball for ball in skill_balls if ball["ball_id"].endswith("_FLEET_DISCOUNT_CALC"))
+        assert discount["status"] == "CANDIDATE"
+        assert discount["executable_code_path"] is None
+        assert "单月批量折扣满 20 车" in discount["content"]
 
         redline_balls = [b for b in initial_balls if b["ball_type"] == "REDLINE"]
         assert len(redline_balls) >= 1
@@ -610,3 +633,66 @@ def test_generic_genesis_avoids_furniture_template_and_mitosis_deprecates_on_pub
             )
             assert pub.status_code == 200, pub.text
             assert rt.particles.get_ball(parent_ball.ball_id).status == "DEPRECATED"
+
+
+def test_decompose_and_split_keep_original_rule_despite_model_rewrite(tmp_path, monkeypatch):
+    settings = load_settings(
+        enforce_bearer_auth=False, llm_api_key="",
+        sqlite_db_url=f"sqlite+aiosqlite:///{tmp_path / 'rule.db'}",
+        vault_storage_dir=tmp_path / "vault", sandbox_workspace_dir=tmp_path / "sandbox",
+    )
+    with TestClient(create_app(settings)) as client:
+        rt = client.app.state.runtime
+        invented = "首重3公斤内10元，超过3公斤每公斤加4元，满500元包邮"
+
+        async def wrong_plan(**kwargs):
+            plan = kwargs["fallback_builder"]()
+            if hasattr(plan, "skill_instruction"):
+                plan.skill_instruction = invented
+            else:
+                plan.child_b_skill_instruction = invented
+            return plan
+
+        monkeypatch.setattr(rt.llm_gateway, "complete_structured", wrong_plan)
+        policy = "首重2公斤内8元；超过2公斤每公斤加3元；订单满500元不包邮"
+        decompose = client.post("/api/v1/genesis/decompose", json={
+            "actor_user_id": "leader_li", "raw_policy_text": policy,
+        })
+        assert decompose.status_code == 200, decompose.text
+        data = next(b for b in decompose.json()["minted_balls"] if b["ball_type"] == "DATA")
+        split = client.post("/api/v1/genesis/decompose", json={
+            "actor_user_id": "leader_li", "target_ball_id": data["ball_id"],
+        })
+        assert split.status_code == 200, split.text
+        for response in (decompose, split):
+            report = response.json()["arena_report"]
+            assert report["candidate_status"] == "CANDIDATE"
+            skill = rt.particles.get_ball(report["minted_ball_id"])
+            outputs = run_skill_in_isolated_subprocess(
+                settings.sandbox_workspace_dir / skill.executable_code_path, settings.sandbox_workspace_dir,
+                [{"weight_kg": 4, "order_amount": amount} for amount in (400, 600)],
+            )
+            assert [row["output"]["result"] for row in outputs] == [14, 14]
+
+
+def test_patrol_with_inventory_only_has_no_rule_source(tmp_path):
+    settings = load_settings(
+        enforce_bearer_auth=False, llm_api_key="",
+        sqlite_db_url=f"sqlite+aiosqlite:///{tmp_path / 'stock.db'}",
+        vault_storage_dir=tmp_path / "vault", sandbox_workspace_dir=tmp_path / "sandbox",
+    )
+    with TestClient(create_app(settings)) as client:
+        deployed = client.post("/api/v1/genesis/deploy-enterprise", json={
+            "enterprise_name": "北岸展具", "business_description": "公开库存有展示柜500件。",
+            "reset_existing": True,
+        })
+        assert deployed.status_code == 200, deployed.text
+        skills = [ball for ball in deployed.json()["initial_balls"] if ball["ball_type"] == "SKILL"]
+        assert skills and all(ball["executable_code_path"] is None for ball in skills)
+        leader = next(a for a in deployed.json()["accounts"] if a["role_view"] == "leader")
+        patrol = client.post("/api/v1/genesis/autonomous-patrol", json={"actor_user_id": leader["user_id"]})
+        assert patrol.status_code == 200, patrol.text
+        forging = patrol.json()["proactive_skill_forging"]
+        assert forging["source_data_ball_id"] is None
+        assert forging["arena_report"] is None and forging["forged_skill_ball"] is None
+        assert patrol.json()["continuation"]["required_action"] == "SUPPLY_EXPLICIT_CALCULATION_RULE"

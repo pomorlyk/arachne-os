@@ -24,6 +24,12 @@ def get_authenticated_account(request: Request) -> Any | None:
     raise HTTPException(status_code=401, detail="未提供有效的 Bearer 登录凭证")
 
 
+def require_bearer_account(request: Request) -> Any:
+    if not request.headers.get("authorization"):
+        raise HTTPException(status_code=401, detail="未提供有效的 Bearer 登录凭证")
+    return get_authenticated_account(request)
+
+
 def require_roles(request: Request, *roles: str) -> Any | None:
     account = get_authenticated_account(request)
     if account is not None and account.role_view not in roles:

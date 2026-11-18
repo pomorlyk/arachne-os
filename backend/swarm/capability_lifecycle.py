@@ -1126,11 +1126,8 @@ class CapabilityLifecycleEngine:
             if not requested_slots:
                 requested_slots = [actor_prof.slot_id]
         if requires_review and proposal is not None:
-            proposal_id, candidate = proposal
-            publication_slot = (
-                candidate.get("target_slot_id")
-                or self._containers.get_profile(candidate["proposer_id"]).slot_id
-            )
+            proposal_id, _ = proposal
+            publication_slot = arena.publication_target_slot(proposal_id)
             requested_slots = list(dict.fromkeys([*([target_slot_id] if target_slot_id else []), publication_slot]))
             mitosis = arena._mitosis_links.get(proposal_id)
             if mitosis:
@@ -1168,7 +1165,7 @@ class CapabilityLifecycleEngine:
         elif requires_review and is_memory:
             if not memory_meta:
                 raise ValueError("经验蒸馏候选缺少发布来源，请重新蒸馏")
-            result = distiller.decide_candidate_ball(ball_id, reviewer_user_id=actor_user_id)
+            result = await distiller.decide_candidate_ball(ball_id, reviewer_user_id=actor_user_id)
             decision = result["gate_decision"]
             restored = self._particles.get_ball(ball_id)
         else:

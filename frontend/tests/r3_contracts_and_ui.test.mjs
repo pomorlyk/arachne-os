@@ -206,6 +206,18 @@ test("R3-ISSUE-04: CapabilityCenterView 发送 { input_payload, expected_output 
 // ============================================================================
 // R3-ISSUE-12: SwarmWarRoomModal & RedBlueCrucibleModal 字段对齐
 // ============================================================================
+test("DAG 计划、审批和未知状态分别渲染，终态限定为推演", () => {
+  const label = (status) => mod.renderToStaticMarkup(mod.createElement(mod.DagStatusBadge, { status }));
+  for (const [status, expected] of [
+    ["PLAN_READY", "计划已生成"], ["PENDING_APPROVAL", "待审批"], ["FAILED", "推演失败"],
+    ["BLOCKED", "风控拦截"], ["COMPLETED", "推演完成"], [undefined, "状态未提供"],
+    ["UNRECOGNIZED_DONE", "待核实状态（UNRECOGNIZED_DONE）"],
+  ]) {
+    assert.ok(label(status).includes(expected));
+    assert.doesNotMatch(label(status), /已生效|业务已执行|已完成/);
+  }
+});
+
 test("R3-ISSUE-12: SwarmWarRoomModal 渲染 slot_title 与 suggested_borrow_balls 结构化标题", () => {
   const src = readComp("SwarmWarRoomModal.tsx");
   assert.ok(src.includes("slot_title"), "dag_nodes 应优先读取 node.slot_title");

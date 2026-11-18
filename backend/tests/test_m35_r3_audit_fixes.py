@@ -555,8 +555,11 @@ def test_r3_issue_05_memory_rbac_leader_list_filtering_and_demo_guard(tmp_path: 
 
     demo_app = _make_demo_app(tmp_path, "r3_05_demo")
     with TestClient(demo_app) as client:
+        leader = _login(client, "leader_li", "123456")
+        employee = _login(client, "emp_chen", "123456")
         d_res = client.post(
             "/api/v1/memory/distill",
+            headers=leader,
             json={"slot_id": "SLOT_FOLLOWUP_01", "actor_user_id": "leader_li", "mint_candidate_ball": True},
         )
         assert d_res.status_code == 200
@@ -566,6 +569,7 @@ def test_r3_issue_05_memory_rbac_leader_list_filtering_and_demo_guard(tmp_path: 
         assert (
             client.post(
                 f"/api/v1/memory/candidate-balls/{cand_id}/decide",
+                headers=leader,
                 json={"approve": True, "reviewer_user_id": "boss_root", "role_view": "boss"},
             ).status_code
             == 403
@@ -574,6 +578,7 @@ def test_r3_issue_05_memory_rbac_leader_list_filtering_and_demo_guard(tmp_path: 
         assert (
             client.post(
                 f"/api/v1/memory/candidate-balls/{cand_id}/decide",
+                headers=employee,
                 json={"approve": True, "reviewer_user_id": "emp_chen", "role_view": "boss"},
             ).status_code
             == 403

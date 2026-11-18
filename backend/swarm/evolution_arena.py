@@ -16,10 +16,11 @@ import uuid
 from typing import Any
 
 from config import ArachneSettings
+from core.auth_custody import AuthAndCustodyService
 from core.blackbox_vault import BlackBoxVault
 from core.claim_gate import decide_claim, digest_ref
 from core.containers import ContainerRegistry
-from core.llm_gateway import LLMGateway, _skill_input_fields
+from core.llm_gateway import LLMGateway, UnresolvedSkillRule, _skill_input_fields, parse_tiered_freight_rule
 from core.particles import ParticleEngine
 from core.schemas import (
     ArenaReport as BaseArenaReport,
@@ -389,6 +390,7 @@ class EvolutionArena:
         llm_gateway: LLMGateway,
         scoring: ScoringEngine,
         pulse_bus: PulseBus,
+        auth_custody: AuthAndCustodyService | None = None,
     ) -> None:
         self._settings = settings
         self._vault = vault
@@ -397,6 +399,7 @@ class EvolutionArena:
         self._llm = llm_gateway
         self._scoring = scoring
         self._pulse = pulse_bus
+        self._custody = auth_custody or AuthAndCustodyService(vault, particles, containers)
         self._reports: list[ArenaReport] = []
         self._candidates: dict[str, dict[str, Any]] = {}
         self._mitosis_links: dict[str, dict[str, Any]] = {}
@@ -594,6 +597,42 @@ class EvolutionArena:
             evidence=evidence,
         ).as_dict()
 
+    def publication_target_slot(self, proposal_id: str) -> str:
+        candidate = self._candidates[proposal_id]
+        target = candidate.get("target_slot_id")
+        if not target:
+            # Legacy proposals recorded the originating slot before a proposer could transfer.
+            target = next((
+                rec.actor_slot_id for rec in self._vault.read_records(event_kind="ARENA_EVALUATED")
+                if rec.payload.get("proposal_id") == proposal_id
+                and rec.payload.get("minted_ball_id") == candidate["ball_id"]
+            ), None)
+        if not target:
+            raise ValueError("Candidate has no verifiable publication target")
+        return self._containers.get_slot(target).slot_id
+
+    def _authorize_publication(self, proposal_id: str, reviewer_id: str) -> list[str]:
+        candidate = self._candidates[proposal_id]
+        affected = {self.publication_target_slot(proposal_id)}
+        prior_review = candidate.get("review_validation") or {}
+        if prior_review.get("passed"):
+            affected.update(prior_review.get("affected_slot_ids", []))
+        mitosis = self._mitosis_links.get(proposal_id)
+        if mitosis:
+            parent_id = mitosis["parent_ball_id"]
+            parent = self._particles.get_ball(parent_id)
+            if parent and parent.status != "DEPRECATED":
+                affected.update(parent.owner_slot_ids)
+                affected.update(
+                    slot.slot_id for slot in self._containers.list_slots()
+                    if parent_id in slot.ball_ids
+                    or any(lease.ball_id == parent_id for lease in slot.borrowed_balls)
+                )
+        affected_slots = sorted(affected)
+        for slot_id in affected_slots:
+            self._custody.assert_can_manage_target_slot(reviewer_id, slot_id)
+        return affected_slots
+
     async def publish_candidate(
         self,
         proposal_id: str,
@@ -626,6 +665,7 @@ class EvolutionArena:
             raise PermissionError(
                 "Publication requires an independent management reviewer"
             )
+        affected_slots = self._authorize_publication(proposal_id, reviewer_id)
         if approved_source_hash != candidate["source_hash"]:
             raise ValueError("Reviewed source hash does not match candidate")
         path = self._sandbox_dir / f"skill_{proposal_id.lower()}.py"
@@ -707,9 +747,12 @@ class EvolutionArena:
         valid = all(x["matched"] for x in evidence)
         if hashlib.sha256(path.read_bytes()).hexdigest() != approved_source_hash:
             raise ValueError("Candidate code changed during validation")
+        if self._authorize_publication(proposal_id, reviewer_id) != affected_slots:
+            raise ValueError("Publication targets changed during validation")
         validation = {
             "source": "INDEPENDENT_MANAGEMENT_REVIEW",
             "reviewer_id": reviewer_id,
+            "affected_slot_ids": affected_slots,
             "source_hash": approved_source_hash,
             "samples": evidence,
             "passed": valid,
@@ -719,11 +762,7 @@ class EvolutionArena:
             raise ValueError(
                 "Candidate capability is no longer available for publication"
             )
-        publication_slot_id = (
-            candidate.get("target_slot_id")
-            or self._containers.get_profile(report.proposer_id).slot_id
-        )
-        self._containers.get_slot(publication_slot_id)
+        publication_slot_id = self.publication_target_slot(proposal_id)
         decision = self._publication_decision(proposal_id, candidate, ball.version, validation)
         self._vault.append_event(
             event_kind="ARENA_CANDIDATE_REVIEWED",
@@ -750,7 +789,8 @@ class EvolutionArena:
         self._containers.attach_ball_to_slot(publication_slot_id, ball.ball_id)
 
         mitosis_info = self._mitosis_links.get(proposal_id)
-        migrated_slots: list[str] = [publication_slot_id]
+        mounted_slots = [publication_slot_id]
+        revoked_lease_slots = []
         if mitosis_info:
             parent_bid = mitosis_info["parent_ball_id"]
             child_a_id = mitosis_info.get("child_a_id")
@@ -786,8 +826,10 @@ class EvolutionArena:
                             if child_a is not None and child_a.status == "ACTIVE":
                                 self._containers.attach_ball_to_slot(slot.slot_id, child_a.ball_id)
                             self._containers.attach_ball_to_slot(slot.slot_id, child_b_id)
-                        if slot.slot_id not in migrated_slots:
-                            migrated_slots.append(slot.slot_id)
+                            if slot.slot_id not in mounted_slots:
+                                mounted_slots.append(slot.slot_id)
+                        if had_leased:
+                            revoked_lease_slots.append(slot.slot_id)
                 self._vault.append_event(
                     event_kind="BALL_MITOSIS_COMPLETED",
                     subtree_root_id="root",
@@ -798,13 +840,14 @@ class EvolutionArena:
                         "parent_status": "DEPRECATED",
                         "previous_parent_status": prev_parent_status,
                         "child_ball_ids": [x for x in (child_a_id, child_b_id) if x],
-                        "mounted_slot_ids": migrated_slots,
+                        "mounted_slot_ids": mounted_slots,
+                        "revoked_lease_slot_ids": revoked_lease_slots,
                         "triggered_by_proposal_id": proposal_id,
                     },
                 )
 
         if hasattr(self._scoring, "refresh_slot_skill_coverage"):
-            for sid in migrated_slots:
+            for sid in dict.fromkeys([*mounted_slots, *revoked_lease_slots]):
                 try:
                     self._scoring.refresh_slot_skill_coverage(sid, self._particles)
                 except Exception:
@@ -833,25 +876,14 @@ class EvolutionArena:
     ) -> tuple[str, list[dict[str, Any]]]:
         # Synthetic expectations are computed from the declared rule, never from candidate code.
         if "运费" in domain_tags or "运费" in natural_instruction:
-            number = r"(\d+(?:\.\d+)?)"
-            weight_match = re.search(
-                r"(?:首重|超过)\s*" + number + r"\s*(?:公斤|千克|kg)",
-                natural_instruction,
-            )
-            base_match = re.search(
-                r"首重[^元]{0,30}?" + number + r"\s*元", natural_instruction
-            )
-            extra_match = re.search(
-                r"每(?:公斤|千克|kg)[^元]{0,12}?" + number + r"\s*元",
-                natural_instruction,
-            )
-            free_match = re.search(r"满\s*" + number + r"\s*元", natural_instruction)
-            if not all((weight_match, base_match, extra_match)):
+            try:
+                rule = parse_tiered_freight_rule(natural_instruction)
+            except UnresolvedSkillRule:
                 return "SYNTHETIC_COLD_START", []
-            base_weight = Decimal(weight_match.group(1))
-            base_fee = Decimal(base_match.group(1))
-            extra_fee = Decimal(extra_match.group(1))
-            free_threshold = Decimal(free_match.group(1)) if free_match else None
+            base_weight = rule.base_weight
+            base_fee = rule.base_fee
+            extra_fee = rule.extra_rate
+            free_threshold = rule.waiver_threshold
             history = self._vault.list_golden_benchmarks("运费")
             standard = (base_weight, base_fee, extra_fee, free_threshold) == (
                 Decimal("3"),
@@ -859,7 +891,7 @@ class EvolutionArena:
                 Decimal("4"),
                 Decimal("500"),
             )
-            if len(history) >= 5 and standard:
+            if len(history) >= 5 and standard and rule.waiver_component == "total":
                 return "VAULT_HISTORICAL", history
             weights = [
                 Decimal("0"),
@@ -881,6 +913,8 @@ class EvolutionArena:
                         free_threshold + 1,
                     )
                 )
+            else:
+                inputs.append({"weight_kg": float(base_weight + 1), "order_amount": 10000})
             samples = []
             for payload in inputs:
                 weight = Decimal(str(payload["weight_kg"]))
@@ -894,7 +928,12 @@ class EvolutionArena:
                     free_threshold is not None
                     and Decimal(str(payload["order_amount"])) >= free_threshold
                 ):
-                    expected = Decimal("0")
+                    if rule.waiver_component == "base":
+                        expected = max(Decimal("0"), expected - base_fee)
+                    elif rule.waiver_component == "extra":
+                        expected = min(base_fee, expected)
+                    else:
+                        expected = Decimal("0")
                 samples.append(
                     {
                         "input_payload": payload,
@@ -909,10 +948,10 @@ class EvolutionArena:
             eng_m = re.search(r"(?:工程|开机)费[^\d]{0,8}(\d+(?:\.\d+)?)\s*元", natural_instruction)
             smt_m = re.search(r"(?:标准)?(?:SMT|贴片)?焊点[^\d]{0,8}(\d+(?:\.\d+)?)\s*元", natural_instruction)
             dip_m = re.search(r"(?:DIP|手焊|插件)[^\d]{0,10}(\d+(?:\.\d+)?)\s*元", natural_instruction)
-            if eng_m or smt_m or dip_m:
-                eng_fee = Decimal(eng_m.group(1)) if eng_m else Decimal("50")
-                smt_rate = Decimal(smt_m.group(1)) if smt_m else Decimal("0.01")
-                dip_rate = Decimal(dip_m.group(1)) if dip_m else Decimal("0.10")
+            if eng_m and smt_m and dip_m:
+                eng_fee = Decimal(eng_m.group(1))
+                smt_rate = Decimal(smt_m.group(1))
+                dip_rate = Decimal(dip_m.group(1))
                 samples = []
                 for sj, dj, boards in ((0, 0, 1), (1000, 0, 1), (2000, 30, 1), (500, 10, 2)):
                     exp = eng_fee + Decimal(sj * boards) * smt_rate + Decimal(dj * boards) * dip_rate
@@ -933,7 +972,7 @@ class EvolutionArena:
                 r"满\s*(\d+)\s*(?:件|台|把|套|片|款|块|盒|箱|单|批|个)",
                 natural_instruction,
             )
-            discount = re.search(r"(\d(?:\.\d)?)\s*折", natural_instruction)
+            discount = re.search(r"(?<![\d.])(\d+(?:\.\d+)?)\s*折", natural_instruction)
             if threshold is None or discount is None:
                 return "SYNTHETIC_COLD_START", []
             quantity_threshold = int(threshold.group(1))
@@ -961,7 +1000,7 @@ class EvolutionArena:
                 )
             return "SYNTHETIC_COLD_START", samples
 
-        rate_match = re.search(r"(\d+(?:\.\d+)?)\s*%", natural_instruction)
+        rate_match = re.search(r"([+-]?\d+(?:\.\d+)?)\s*[%％]", natural_instruction)
         if rate_match is None:
             return "SYNTHETIC_COLD_START", []
         rate = Decimal(rate_match.group(1)) / Decimal("100")
@@ -1217,6 +1256,7 @@ class EvolutionArena:
                 "ball_id": minted.ball_id,
                 "source_hash": source_hash,
                 "proposer_id": proposer_id,
+                "target_slot_id": profile.slot_id,
                 "benchmark_source": bench_source,
             }
             publication_decision = self._publication_decision(

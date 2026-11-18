@@ -51,6 +51,24 @@ const BOT_LABEL_MAP: Record<FacadeBotType, string> = {
   BOARD_INSIDER: "经营参考",
 };
 
+type EvidenceSourceKind = "DATA_BALL" | "VERIFIED_ORDER_TICKET";
+
+const SOURCE_LABELS: Record<EvidenceSourceKind, string> = {
+  DATA_BALL: "数据球",
+  VERIFIED_ORDER_TICKET: "已核验订单工单",
+};
+
+const CLAIM_LABELS: Record<string, string> = {
+  response_prepared: "生成回复",
+  draft_recorded: "登记草稿",
+  business_execution: "执行业务",
+  legal_review_recorded: "登记法务审核结果",
+  invoice_receipt_recorded: "登记财务开票回执",
+  rule_publication: "发布规则",
+  simulation_completed: "完成仿真",
+  evidence_reviewed: "核查证据",
+};
+
 interface QuickPromptItem {
   label: string;
   text: string;
@@ -230,7 +248,7 @@ export const WeComSimulatorPane: React.FC<Props> = ({
   onDecideResolution,
   onDecideBallRequest,
 }) => {
-  const [followups, setFollowups] = useState<Array<{followup_id: string; parent_ticket_id: string; gap_code: string; subject_ref: string | null; status: string; next_action: string; can_resolve?: boolean; can_identify?: boolean; supplements_followup_id?: string | null; superseded_by?: string | null; result?: {outcome?: string; reason?: string; source_kind?: string; source_fingerprint?: string; reviewed_at?: string} | null}>>([]);
+  const [followups, setFollowups] = useState<Array<{followup_id: string; parent_ticket_id: string; gap_code: string; allowed_source_kinds: EvidenceSourceKind[]; subject_ref: string | null; status: string; next_action: string; can_resolve?: boolean; can_identify?: boolean; supplements_followup_id?: string | null; superseded_by?: string | null; result?: {outcome?: string; reason?: string; source_kind?: string; source_fingerprint?: string; reviewed_at?: string} | null}>>([]);
   const [followupInputs, setFollowupInputs] = useState<Record<string, {source_kind: string; source_ref: string}>>({});
   const [latestTicket, setLatestTicket] = useState<{ticket_id: string; status: string; sanitized_payload: Record<string, unknown>} | null>(null);
   const [latestFollowupId, setLatestFollowupId] = useState<string | null>(null);
@@ -299,6 +317,7 @@ export const WeComSimulatorPane: React.FC<Props> = ({
       setLatestFollowupId(result?.evidence_followup?.followup_id ?? null);
       await loadFollowups();
       setChatInput("");
+      setRequestExecution(false);
       setExecutionSubject("");
     } catch (error) {
       setActionError(error instanceof Error ? error.message : "发送失败，请重试。");
@@ -478,10 +497,17 @@ export const WeComSimulatorPane: React.FC<Props> = ({
 
         {Array.from(new Map([...(overview.my_tickets ?? []), ...(overview.team_tickets ?? []), ...(overview.tickets ?? []), ...(latestTicket ? [latestTicket] : [])].map(ticket => [ticket.ticket_id, ticket])).values()).map(ticket => {
           const decision = ticket.sanitized_payload?.claim_decision as Record<string, unknown> | undefined;
-          if (!decision) return null;
+          if (!decision) {
+            const gaps = ticket.sanitized_payload?.gaps;
+            if (ticket.status !== "PENDING_CONTEXT" || !Array.isArray(gaps)) return null;
+            return <div key={ticket.ticket_id} className="p-3 rounded border border-[#665a35] text-xs text-[#e3e3e3] space-y-1">
+              <div>工单 {ticket.ticket_id} · 待补充依据</div>
+              <div>{gaps.map(String).join("、")}</div>
+            </div>;
+          }
           return <div key={ticket.ticket_id} className="p-3 rounded border border-[#665a35] text-xs text-[#e3e3e3] space-y-1">
             <div>工单 {ticket.ticket_id} · 处理状态：{ticket.status}</div>
-            <div>声明类型：{({response_prepared: "已生成回复", response_delivered: "回复已送达", draft_recorded: "已记录草稿", business_executed: "业务已执行"} as Record<string, string>)[String(decision.kind)] ?? String(decision.kind ?? "未提供")} · 证据决议：{decision.accepted === true ? "已接受" : decision.accepted === false ? "未接受" : "未评估"}</div>
+            <div>声明类型：{CLAIM_LABELS[String(decision.kind)] ?? String(decision.kind ?? "未提供")} · 证据决议：{decision.accepted === true ? "已接受" : decision.accepted === false ? "未接受" : "未评估"}</div>
             <div>缺口：{Array.isArray(decision.missing) ? decision.missing.map(String).join("、") || "无" : String(decision.missing ?? "未提供")}</div>
             <div>下一步：{String(decision.next_action ?? "未提供")}</div>
             <div>工单处理状态不代表回复已送达或业务已执行；请以各自的回执为准。</div>
@@ -492,29 +518,34 @@ export const WeComSimulatorPane: React.FC<Props> = ({
           {latestFollowupId && <div>本次生成待办：{latestFollowupId}（可在下方查询）</div>}
           {followupError && <div role="alert">{followupError}</div>}
           {!followupError && followups.length === 0 && <div>暂无可见待办</div>}
-          {followups.map(item => <div key={item.followup_id} className="border-t border-[#3c4043] pt-2 space-y-1">
+          {followups.map(item => {
+            const sourceKinds = item.allowed_source_kinds ?? [];
+            const input = followupInputs[item.followup_id];
+            const selectedKind = sourceKinds.find(kind => kind === input?.source_kind) ?? sourceKinds[0];
+            return <div key={item.followup_id} className="border-t border-[#3c4043] pt-2 space-y-1">
             <div>待办编号：{item.followup_id} · 工单：{item.parent_ticket_id} · 状态：{item.status}</div>
             <div>缺口：{item.gap_code} · 对象：{item.subject_ref ?? "待请求者提供"}</div><div>下一步：{item.next_action}</div>
             {item.superseded_by && <div>已由待办 {item.superseded_by} 替代</div>}
             {item.supplements_followup_id && <div>补充待办：{item.supplements_followup_id}</div>}
             {item.result && <div>证据结果：{item.result.outcome ?? "未提供"} · {item.result.reason ?? ""} {item.result.source_kind ?? ""} {item.result.source_fingerprint ?? ""} {item.result.reviewed_at ?? ""}</div>}
             {item.can_identify && <form onSubmit={async e => { e.preventDefault(); const subject_ref = subjects[item.followup_id]?.trim(); if (!subject_ref) return; try { const response = await authFetch(`${API_BASE}/api/v1/evidence-followups/${encodeURIComponent(item.followup_id)}/identify`, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({subject_ref})}); if (!response.ok) { const data = await response.json().catch(() => ({})); throw new Error(String(data.detail ?? "提供对象标识失败")); } await loadFollowups(); } catch (error) { setFollowupError(error instanceof Error ? error.message : "提供对象标识失败"); } }} className="flex flex-wrap gap-2"><input aria-label="对象标识" placeholder="填写待核验的对象标识" className="bg-[#282a2c]" value={subjects[item.followup_id] ?? ""} onChange={e => setSubjects({...subjects, [item.followup_id]: e.target.value})} /><button type="submit">提供对象标识</button></form>}
-            {item.can_resolve && <form onSubmit={async e => {
-              e.preventDefault(); const input = followupInputs[item.followup_id];
+            {item.can_resolve && selectedKind && <form onSubmit={async e => {
+              e.preventDefault();
               if (!input?.source_ref.trim()) return;
-              try { const response = await authFetch(`${API_BASE}/api/v1/evidence-followups/${encodeURIComponent(item.followup_id)}/resolve`, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(input)}); if (!response.ok) { const data = await response.json().catch(() => ({})); throw new Error(String(data.detail ?? "提交证据失败")); } await loadFollowups(); } catch (error) { setFollowupError(error instanceof Error ? error.message : "提交证据失败"); }
+              try { const response = await authFetch(`${API_BASE}/api/v1/evidence-followups/${encodeURIComponent(item.followup_id)}/resolve`, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({source_kind: selectedKind, source_ref: input.source_ref.trim()})}); if (!response.ok) { const data = await response.json().catch(() => ({})); throw new Error(String(data.detail ?? "提交证据失败")); } await loadFollowups(); } catch (error) { setFollowupError(error instanceof Error ? error.message : "提交证据失败"); }
             }} className="flex flex-wrap gap-2">
-              <select aria-label="证据来源类型" className="bg-[#282a2c]" value={followupInputs[item.followup_id]?.source_kind ?? "DATA_BALL"} onChange={e => setFollowupInputs({...followupInputs, [item.followup_id]: {source_kind: e.target.value, source_ref: followupInputs[item.followup_id]?.source_ref ?? ""}})}><option value="DATA_BALL">数据球</option><option value="VERIFIED_ORDER_TICKET">已核验订单工单</option></select>
-              <input aria-label="证据来源编号" placeholder="已保存的证据来源编号" className="bg-[#282a2c]" value={followupInputs[item.followup_id]?.source_ref ?? ""} onChange={e => setFollowupInputs({...followupInputs, [item.followup_id]: {source_kind: followupInputs[item.followup_id]?.source_kind ?? "DATA_BALL", source_ref: e.target.value}})} /><button type="submit">提交证据</button>
+              <select aria-label="证据来源类型" className="bg-[#282a2c]" value={selectedKind} onChange={e => setFollowupInputs({...followupInputs, [item.followup_id]: {source_kind: e.target.value, source_ref: followupInputs[item.followup_id]?.source_ref ?? ""}})}>{sourceKinds.map(kind => <option key={kind} value={kind}>{SOURCE_LABELS[kind]}</option>)}</select>
+              <input aria-label="证据来源编号" placeholder="已保存的证据来源编号" className="bg-[#282a2c]" value={followupInputs[item.followup_id]?.source_ref ?? ""} onChange={e => setFollowupInputs({...followupInputs, [item.followup_id]: {source_kind: selectedKind, source_ref: e.target.value}})} /><button type="submit">提交证据</button>
             </form>}
-          </div>)}
+          </div>;
+          })}
           <div>提交记录证据，不代表原工单已完成或业务已执行。</div>
         </div>
         {/* 2. Inline Action Cards for Pending Human-as-BlackBox Tasks (Leader Approval / Finance Invoice) */}
         {pendingCards.map((card) => {
           const errs = cardErrorMap[card.card_id] ?? card.validation_errors ?? [];
           const inv = invoiceInputs[card.card_id] ?? {
-            invoice_number: "26310000000192837465",
+            invoice_number: "",
             billed_amount: String(
               card.minimized_payload.amount ??
               card.minimized_payload.order_amount ??
@@ -522,7 +553,7 @@ export const WeComSimulatorPane: React.FC<Props> = ({
               ""
             ),
             attachment_ref: String(
-              card.minimized_payload.attachment_ref ?? "ATT-INV-2026-001"
+              card.minimized_payload.attachment_ref ?? ""
             ),
           };
           const approval = approvalInputs[card.card_id] ?? {
@@ -532,14 +563,14 @@ export const WeComSimulatorPane: React.FC<Props> = ({
               card.minimized_payload.order_amount ??
               ""
             ),
-            comment: "组长特批放行，流转财务开票",
+            comment: "",
           };
           const legal = legalInputs[card.card_id] ?? {
             decision: "APPROVE",
             legal_seal_no: String(
-              card.minimized_payload.legal_seal_no ?? "LEG-2026-001"
+              card.minimized_payload.legal_seal_no ?? ""
             ),
-            comment: "法务条款合规审查通过，加盖电子会签章",
+            comment: "",
           };
 
           return (

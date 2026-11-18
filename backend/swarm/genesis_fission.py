@@ -10,6 +10,7 @@ from typing import Any, Optional
 from pydantic import BaseModel, Field
 
 from core.auth_custody import AuthAndCustodyService
+from core.llm_gateway import UnresolvedSkillRule
 from core.topology_resolver import resolve_slot_by_role_keywords
 from core.schemas import (
     BallType,
@@ -252,6 +253,46 @@ def _public_data_source(text: str) -> str:
     return "\n".join(clauses)
 
 
+def _rule_family(clause: str) -> str | None:
+    if re.search(r"首重|续重|每(?:公斤|千克|kg).{0,8}元", clause, re.I):
+        return "freight"
+    if re.search(r"满.{0,18}(?:件|台|把|车|柜).{0,16}折|批量折扣", clause):
+        return "discount"
+    if re.search(r"\d[\d.]*\s*%", clause) and re.search(r"计提|收取|收费|费用|佣金|返利|分成|服务费|税率|费率|核算", clause):
+        return "rate"
+    if re.search(r"焊点|贴片|SMT", clause) and re.search(r"\d", clause):
+        return "assembly"
+    return None
+
+
+def _source_rules(text: str) -> list[tuple[str, str]]:
+    """Select verbatim passages with their continuation clauses and exceptions."""
+    rules = []
+    family, start, end = None, 0, 0
+    guarded_words = set((*_PRIVATE_SOURCE_WORDS, *_AUTHORITY_SOURCE_WORDS)) - {"不得", "禁止", "严禁", "仅限"}
+    for match in re.finditer(r"[^；;\r\n]+", text):
+        clause = match.group().strip()
+        next_family = _rule_family(clause)
+        guarded = any(word in clause for word in guarded_words)
+        new_section = re.match(r"(?:\d+[)）.、]|[-•]|【)", clause)
+        if family and (guarded or new_section or (next_family and next_family != family)):
+            rules.append((family, text[start:end].strip()))
+            family = None
+        if guarded:
+            continue
+        if not family and next_family:
+            family, start = next_family, match.start()
+        end = match.end()
+    if family:
+        rules.append((family, text[start:end].strip()))
+    return rules
+
+
+def _single_rule(text: str) -> str:
+    passages = _source_rules(text)
+    return passages[0][1] if len(passages) == 1 else ""
+
+
 def _authority_source(text: str) -> str:
     return "\n".join(
         clause
@@ -302,13 +343,18 @@ class EnterpriseGenesisAndFissionEngine:
         self,
         ball_id: str,
         skill_instruction: str,
+        *,
+        explicit_rule_only: bool = False,
     ) -> tuple[str, str]:
         """
         根据自然语言规则合成标准 Python execute_skill(payload) 脚本，
         通过 AST 安全门禁审查与净室子进程实测后落盘至 sandbox_workspace/。
         返回: (script_filename, python_source_code)
         """
-        _, _, code = await self._llm.synthesize_artisan_skill(skill_instruction)
+        if explicit_rule_only:
+            _, _, code = self._llm.compile_explicit_skill_rule(skill_instruction)
+        else:
+            _, _, code = await self._llm.synthesize_artisan_skill(skill_instruction)
         sandbox_ast_guard(code)
 
         script_filename = f"skill_{ball_id.lower()}.py"
@@ -1053,15 +1099,23 @@ class EnterpriseGenesisAndFissionEngine:
         )
         usr_prompt = f"企业名称：{clean_name}\n业务描述与制度：{clean_desc}"
 
-        blueprint = await self._llm.complete_structured(
-            tier="L3",
-            system_prompt=sys_prompt,
-            user_prompt=usr_prompt,
-            response_model=EnterpriseBlueprint,
-            fallback_builder=lambda: self._build_deterministic_blueprint(
-                clean_name, clean_desc
-            ),
+        trusted_template = any(
+            clean_name == template["enterprise_name"]
+            and clean_desc == template["business_description"]
+            for template in ENTERPRISE_GENESIS_TEMPLATES
         )
+        if trusted_template:
+            blueprint = self._build_deterministic_blueprint(clean_name, clean_desc)
+        else:
+            blueprint = await self._llm.complete_structured(
+                tier="L3",
+                system_prompt=sys_prompt,
+                user_prompt=usr_prompt,
+                response_model=EnterpriseBlueprint,
+                fallback_builder=lambda: self._build_deterministic_blueprint(
+                    clean_name, clean_desc
+                ),
+            )
         # 宽松结构校验：仅当 LLM 蓝图缺失核心结构/角色/有效分面引用时回退确定性解析器
         valid_aspect_ids = {a.node_id for a in blueprint.aspects}
         role_views_present = {a.role_view for a in blueprint.accounts_and_slots}
@@ -1212,13 +1266,7 @@ class EnterpriseGenesisAndFissionEngine:
             await self._hot_store.upsert_node(asp_node)
             registered_aspects.append(asp_node)
 
-        trusted_template = any(
-            clean_desc == template["business_description"]
-            for template in ENTERPRISE_GENESIS_TEMPLATES
-        )
-        explicit_skill_rule = bool(
-            self._build_deterministic_decomposition_plan(clean_desc).skill_instruction
-        )
+        supplied_rules = _source_rules(clean_desc)
         public_data_source = _public_data_source(clean_desc)
         authority_source = _authority_source(clean_desc)
         redline_source = "\n".join(
@@ -1263,12 +1311,23 @@ class EnterpriseGenesisAndFissionEngine:
             elif b_spec.ball_type == "SKILL":
                 if not trusted_template:
                     status = "CANDIDATE"
-            if b_spec.ball_type == "SKILL" and explicit_skill_rule:
-                instr = b_spec.skill_instruction or b_spec.content
-                exec_path, compiled_code_text = await self._compile_and_persist_skill_script(
-                    ball_id=b_spec.ball_id,
-                    skill_instruction=instr,
-                )
+            if b_spec.ball_type == "SKILL":
+                family = _rule_family(b_spec.skill_instruction or b_spec.content)
+                matching = [passage for kind, passage in supplied_rules if kind == family]
+                if len(matching) == 1:
+                    source_content = matching[0]
+                    try:
+                        exec_path, compiled_code_text = await self._compile_and_persist_skill_script(
+                            ball_id=b_spec.ball_id,
+                            skill_instruction=source_content,
+                            explicit_rule_only=trusted_template,
+                        )
+                    except UnresolvedSkillRule as exc:
+                        status = "CANDIDATE"
+                        source_content += "\n待核对：" + str(exc)
+                else:
+                    status = "CANDIDATE"
+                    source_content = "缺少唯一可对应的规则原文，待补充。"
 
             ball = CapabilityBall(
                 ball_id=b_spec.ball_id,
@@ -1694,25 +1753,7 @@ class EnterpriseGenesisAndFissionEngine:
             re.sub(r"[《》\n\r\t：:，,。]", "", text[:14]).strip() or "企业业务制度"
         )
 
-        # 1) 提取计算公式并归一化为可 100% 通过影子擂台基准测试的指令
-        rate_m = re.search(r"(\d+(?:\.\d+)?)\s*%", text)
-        disc_m = re.search(
-            r"满\s*(\d+)\s*(?:件|台|把|车|柜).*?(\d(?:\.\d)?)\s*折", text
-        )
-        if rate_m:
-            rate_val = rate_m.group(1)
-            skill_instr = (
-                f"标准化费率自动核算规则：按合同结算金额的 {rate_val}% 自动计提费用"
-            )
-        elif disc_m:
-            qty_th, d_val = disc_m.group(1), disc_m.group(2)
-            skill_instr = f"批量折扣折后价规则：满 {qty_th} 件享 {d_val} 折"
-        elif any(k in text for k in ("首重", "续重", "运费")):
-            skill_instr = (
-                "阶梯运费规则：首重3公斤内10元，超过3公斤每公斤加4元，满500元免运费"
-            )
-        else:
-            skill_instr = ""
+        skill_instr = _single_rule(text)
 
         # 2) 提取红线关键词
         redline_kws: list[str] = []
@@ -1853,10 +1894,14 @@ class EnterpriseGenesisAndFissionEngine:
 
             exec_b_path: Optional[str] = None
             child_report = None
-            if plan.child_b_type == "SKILL" and plan.child_b_skill_instruction:
-                child_report = await self._arena.propose_and_evaluate(
-                    actor_prof.user_id, plan.child_b_skill_instruction
-                )
+            skill_source = _single_rule(f"{target_ball.content}\n{raw_policy_text}")
+            skill_error = None
+            if plan.child_b_type == "SKILL" and skill_source:
+                try:
+                    child_report = await self._arena.propose_and_evaluate(actor_prof.user_id, skill_source)
+                except UnresolvedSkillRule as exc:
+                    skill_error = str(exc)
+            if child_report is not None:
                 evaluated = (
                     self._particles.get_ball(child_report.minted_ball_id)
                     if child_report.minted_ball_id
@@ -1892,7 +1937,7 @@ class EnterpriseGenesisAndFissionEngine:
                 domain_tags=plan.child_b_tags,
                 sensitivity_level=target_ball.sensitivity_level,
                 owner_slot_ids=target_owner_slots,
-                content=plan.child_b_content,
+                content=(skill_source or "待补充可核验的计算规则原文。") if plan.child_b_type == "SKILL" else plan.child_b_content,
                 redline_keywords=list(target_ball.redline_keywords),
                 executable_code_path=exec_b_path,
                 version=target_ball.version + 1,
@@ -1979,6 +2024,7 @@ class EnterpriseGenesisAndFissionEngine:
 
             return {
                 "mode": "BALL_MITOSIS",
+                "unresolved_rule": skill_error,
                 "status": "COMPLETED" if replacement_ready else "PENDING_VALIDATION",
                 "arena_report": child_report.model_dump() if child_report else None,
                 "continuation": {
@@ -2017,11 +2063,8 @@ class EnterpriseGenesisAndFissionEngine:
                 raw_policy_text
             ),
         )
-        # 优先使用 LLM / 业务分析产出的 skill_instruction，仅在缺失时回退确定性解析器
         det_plan = self._build_deterministic_decomposition_plan(raw_policy_text)
-        skill_instruction_to_run = (
-            (plan_a.skill_instruction or "").strip() or det_plan.skill_instruction
-        )
+        skill_instruction_to_run = det_plan.skill_instruction
 
         common_owner_slots = list(
             dict.fromkeys([actor_prof.slot_id, *leader_slots[:3]])
@@ -2046,14 +2089,15 @@ class EnterpriseGenesisAndFissionEngine:
         )
         minted_balls.append(data_ball)
 
-        arena_report = (
-            await self._arena.propose_and_evaluate(
-                proposer_id=actor_prof.user_id,
-                natural_instruction=skill_instruction_to_run,
-            )
-            if skill_instruction_to_run
-            else None
-        )
+        arena_report = None
+        unresolved_rule = None
+        if skill_instruction_to_run:
+            try:
+                arena_report = await self._arena.propose_and_evaluate(
+                    proposer_id=actor_prof.user_id, natural_instruction=skill_instruction_to_run,
+                )
+            except UnresolvedSkillRule as exc:
+                unresolved_rule = str(exc)
         skill_ball = (
             self._particles.get_ball(arena_report.minted_ball_id)
             if arena_report and arena_report.minted_ball_id
@@ -2149,7 +2193,9 @@ class EnterpriseGenesisAndFissionEngine:
             payload={"minted_ball_ids": [b.ball_id for b in minted_balls]},
         )
 
-        if any(ball.status == "CANDIDATE" for ball in minted_balls):
+        if unresolved_rule:
+            next_action = "SUPPLY_EXPLICIT_CALCULATION_RULE"
+        elif any(ball.status == "CANDIDATE" for ball in minted_balls):
             next_action = "REVIEW_CANDIDATES"
         elif arena_report is None:
             next_action = "SUPPLY_EXPLICIT_CALCULATION_RULE"
@@ -2160,6 +2206,7 @@ class EnterpriseGenesisAndFissionEngine:
 
         return {
             "mode": "POLICY_DECOMPOSE",
+            "unresolved_rule": unresolved_rule,
             "continuation": {
                 "required_action": next_action,
                 "candidate_proposal_id": arena_report.proposal_id
@@ -2280,71 +2327,29 @@ class EnterpriseGenesisAndFissionEngine:
         await self._hot_store.upsert_node(replica_node)
 
         # 2) 主动嗅探造球（Proactive Skill Forging）：检测尚未自动化的 DATA 球计算规则
-        all_balls = self._particles.list_all_balls()
-        rule_keywords = (
-            "待自动化",
-            "公式",
-            "阶梯",
-            "费率",
-            "首重",
-            "续重",
-            "折扣",
-            "水位",
-            "%",
-            "计价",
-        )
-        data_rule_candidates = [
-            b
-            for b in all_balls
-            if b.ball_type == "DATA"
-            and b.status == "ACTIVE"
-            and b.ball_id not in self._forged_source_ball_ids
-            and any(k in f"{b.title} {b.content}" for k in rule_keywords)
-        ]
-        if not data_rule_candidates:
-            data_rule_candidates = [
-                b for b in all_balls if b.ball_type == "DATA" and b.status == "ACTIVE"
-            ]
+        source_data_ball = None
+        forging_instruction = ""
+        allowed = self._containers.get_effective_ball_ids(parent_slot.slot_id)
+        for ball in self._particles.list_all_balls():
+            if (ball.ball_type != "DATA" or ball.status != "ACTIVE" or ball.ball_id not in allowed
+                    or ball.ball_id in self._forged_source_ball_ids):
+                continue
+            rules = _source_rules(ball.content)
+            if rules:
+                source_data_ball, forging_instruction = ball, rules[0][1]
+                break
 
-        source_data_ball = (
-            data_rule_candidates[0] if data_rule_candidates else all_balls[0]
-        )
-        self._forged_source_ball_ids.add(source_data_ball.ball_id)
-
-        # 选择合法的 proposer_id 用于 Arena 锻造
-        proposer_uid = parent_slot.occupant_id
-        try:
-            self._containers.get_profile(proposer_uid)
-        except KeyError:
-            proposer_uid = self._containers.list_profiles()[0].user_id
-
-        raw_rule_text = f"{source_data_ball.title}：{source_data_ball.content}"
-        if any(k in raw_rule_text for k in ("首重", "续重")) and "10" in raw_rule_text:
-            forging_instruction = (
-                "阶梯运费规则：首重3公斤内10元，超过3公斤每公斤加4元，满500元免运费"
-            )
-        elif "折" in raw_rule_text and "满" in raw_rule_text:
-            th_m = re.search(r"满\s*(\d+)\s*(?:件|台|把|车)", raw_rule_text)
-            qty_th = th_m.group(1) if th_m else "20"
-            d_m = re.search(r"(\d(?:\.\d)?)\s*折", raw_rule_text)
-            d_val = d_m.group(1) if d_m else "9.0"
-            forging_instruction = f"批量折扣折后价规则：满 {qty_th} 件享 {d_val} 折"
-        else:
-            rate_m = re.search(r"(\d+(?:\.\d+)?)\s*%", raw_rule_text)
-            rate_val = rate_m.group(1) if rate_m else ""
-            forging_instruction = (
-                f"标准化费率自动核算规则：按合同金额的 {rate_val}% 自动计提核算"
-                if rate_val
-                else ""
-            )
-
-        arena_report = (
-            await self._arena.propose_and_evaluate(
-                proposer_id=proposer_uid, natural_instruction=forging_instruction
-            )
-            if forging_instruction
-            else None
-        )
+        arena_report = None
+        unresolved_rule = None
+        if source_data_ball is not None:
+            try:
+                arena_report = await self._arena.propose_and_evaluate(
+                    proposer_id=parent_slot.occupant_id, natural_instruction=forging_instruction,
+                )
+            except UnresolvedSkillRule as exc:
+                unresolved_rule = str(exc)
+            if arena_report is not None and arena_report.minted_ball_id:
+                self._forged_source_ball_ids.add(source_data_ball.ball_id)
         forged_skill_ball: Optional[CapabilityBall] = None
         if arena_report is not None and arena_report.minted_ball_id:
             forged_skill_ball = self._particles.get_ball(arena_report.minted_ball_id)
@@ -2386,8 +2391,8 @@ class EnterpriseGenesisAndFissionEngine:
             f"（AI可替代分 {parent_slot.replaceability_score:.1f}），已自动分裂繁殖出平行协防子工位 "
             f"[{replica_slot.slot_name} ({replica_slot.slot_id})] 与数字分身节点 [{replica_node.node_id}]，"
             f"自动分流挂载 {len(replica_slot.ball_ids)} 颗权能球（{', '.join(replica_slot.ball_ids)}）。\n"
-            f"• 【主动嗅探造球 (Proactive Skill Forging)】：主动嗅探到未自动化规则球《{source_data_ball.title}》，"
-            f"评估结果：{forged_skill_ball.status if forged_skill_ball else 'SOURCE_RULE_REQUIRED'}；"
+            + (f"• 主动核查来源《{source_data_ball.title}》。" if source_data_ball else "• 未发现可访问的待自动化规则原文。")
+            + f"评估结果：{forged_skill_ball.status if forged_skill_ball else 'SOURCE_RULE_REQUIRED'}；"
             f"技能《{arena_report.skill_title if arena_report else '待提供明确规则'}》"
             f"（ID: {arena_report.minted_ball_id if arena_report else None}，脚本: {forged_skill_ball.executable_code_path if forged_skill_ball else 'N/A'}）。候选技能须独立校验后发布。"
         )
@@ -2426,7 +2431,7 @@ class EnterpriseGenesisAndFissionEngine:
                 "replica_slot_id": replica_slot.slot_id,
                 "replica_node_id": replica_node.node_id,
                 "offloaded_ball_ids": replica_slot.ball_ids,
-                "source_data_ball_id": source_data_ball.ball_id,
+                "source_data_ball_id": source_data_ball.ball_id if source_data_ball else None,
                 "forged_skill_ball_id": (
                     arena_report.minted_ball_id if arena_report else None
                 ),
@@ -2441,7 +2446,7 @@ class EnterpriseGenesisAndFissionEngine:
             severity="SUCCESS",
             summary=(
                 f"🤖 自主能动巡检完成：[{parent_slot.slot_id}] 细胞分裂出协防子工位 [{replica_slot.slot_id}]，"
-                f"并主动嗅探锻造技能球 [{(arena_report.minted_ball_id if arena_report else None)}]！"
+                + (f"形成候选技能 [{forged_skill_ball.ball_id}]。" if forged_skill_ball else "本次未生成技能。")
             ),
             payload={
                 "replica_slot_id": replica_slot.slot_id,
@@ -2476,8 +2481,10 @@ class EnterpriseGenesisAndFissionEngine:
                 "offloaded_ball_ids": replica_slot.ball_ids,
             },
             "proactive_skill_forging": {
-                "source_data_ball_id": source_data_ball.ball_id,
-                "source_data_ball_title": source_data_ball.title,
+                "source_data_ball_id": source_data_ball.ball_id if source_data_ball else None,
+                "source_data_ball_title": source_data_ball.title if source_data_ball else None,
+                "rule_source": forging_instruction or None,
+                "unresolved_rule": unresolved_rule,
                 "forged_skill_ball": (
                     forged_skill_ball.model_dump() if forged_skill_ball else None
                 ),

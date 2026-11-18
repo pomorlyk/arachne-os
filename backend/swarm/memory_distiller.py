@@ -1,15 +1,17 @@
 from __future__ import annotations
 
-import time
 import hashlib
 import json
+import time
 import uuid
+from dataclasses import dataclass
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
 from config import ArachneSettings, load_settings
 from core.blackbox_vault import BlackBoxVault
+from core.claim_gate import decide_claim, require_ticket_claim
 from core.containers import ContainerRegistry
 from core.topology_resolver import resolve_executive_slots, resolve_leader_user_and_slot
 from core.llm_gateway import LLMGateway
@@ -21,6 +23,7 @@ from core.schemas import (
     EmployeeViewA,
     ManagementViewB,
     RoleViewType,
+    UnitSlot,
     WorkTicket,
     utc_now_iso,
 )
@@ -50,22 +53,17 @@ class MemoryCrystal(BaseModel):
     content: str
     confidence_score: float = Field(default=0.0, ge=0.0, le=1.0)
     source_evidence_count: int = 0
+    source_ref: Optional[str] = None
     upgraded_ball_id: Optional[str] = None
     created_at: str = Field(default_factory=utc_now_iso)
 
 
-class LLMDistilledCrystalDraft(BaseModel):
-    category: CrystalCategory = "TACIT_HEURISTIC"
+@dataclass(frozen=True)
+class MemorySource:
+    ref: str
     title: str
-    tacit_rule: str
-    pitfall_warning: str
-    negotiation_strategy: str
-    optimal_operator_pattern: str
-    confidence_score: float = 0.0
-
-
-class LLMDistillationBatch(BaseModel):
-    crystals: list[LLMDistilledCrystalDraft] = Field(default_factory=list)
+    text: str
+    sensitivity_level: int
 
 
 class OnboardingExamQuestion(BaseModel):
@@ -150,38 +148,45 @@ class EpisodicMemoryDistiller:
             return []
         try:
             all_tickets = await self._hot_store.list_tickets()
-            slot_tickets = [t for t in all_tickets if t.slot_id == slot_id]
-            return slot_tickets
-        except Exception:
-            return []
+        except Exception as exc:
+            raise ValueError("岗位工单来源读取失败，无法核验岗位资料") from exc
+        return [t for t in all_tickets if t.slot_id == slot_id]
 
-    def _collect_slot_chat_history(
-        self, occupant_id: str, role_view: str
-    ) -> list[ChatMessageItem]:
-        if self._wecom is None:
-            return []
+    def _ticket_source(self, ticket: WorkTicket, slot_id: str) -> Optional[MemorySource]:
+        if ticket.slot_id != slot_id or ticket.status != "COMPLETED":
+            return None
+        decision = ticket.sanitized_payload.get("claim_decision")
+        if not isinstance(decision, dict) or decision.get("kind") != "business_execution":
+            return None
         try:
-            return list(self._wecom.get_chat_history(occupant_id, role_view))
-        except Exception:
-            return []
+            require_ticket_claim(ticket)
+        except (ValueError, TypeError):
+            return None
+        excerpt = ticket.summary.strip()
+        if not ticket.ticket_id or not excerpt:
+            return None
+        digest = hashlib.sha256(excerpt.encode()).hexdigest()
+        return MemorySource(f"ticket:{ticket.ticket_id}:sha256:{digest}",
+                            f"工单请求摘要（非事实认证） {ticket.ticket_id}", excerpt, 2)
 
-    def _build_deterministic_crystal_drafts(
-        self,
-        slot_id: str,
-        slot_name: str,
-        department: str,
-        mounted_balls: list[CapabilityBall],
-        tickets: list[WorkTicket],
-        chat_msgs: list[ChatMessageItem],
-    ) -> list[LLMDistilledCrystalDraft]:
-        # Preserve the source text verbatim; an offline template is not evidence.
-        sources = [(f"工单请求摘要（非事实认证） {t.ticket_id}", t.summary.strip()) for t in tickets if t.ticket_id and t.summary.strip()]
-        sources += [(f"模块 {b.ball_id}", b.content.strip()) for b in mounted_balls if b.ball_id and b.content.strip()]
-        return [LLMDistilledCrystalDraft(
-            category="SOP_EVOLUTION", title=label, tacit_rule=content,
-            pitfall_warning="", negotiation_strategy="", optimal_operator_pattern="",
-            confidence_score=0.0,
-        ) for label, content in sources]
+    def _module_sources(self, slot: UnitSlot) -> list[MemorySource]:
+        sources = []
+        for bid in dict.fromkeys(slot.ball_ids):
+            ball = self._particles.get_ball(bid)
+            if (ball is None or ball.status != "ACTIVE" or ball.sensitivity_level >= 5
+                    or ball.ball_type == "REDLINE" or bid in self._candidate_balls
+                    or "经验蒸馏" in ball.domain_tags):
+                continue
+            excerpt = ball.content.strip()
+            if excerpt:
+                digest = hashlib.sha256(excerpt.encode()).hexdigest()
+                sources.append(MemorySource(f"ball:{bid}:v{ball.version}:sha256:{digest}",
+                                            f"模块 {bid}", excerpt, ball.sensitivity_level))
+        return sources
+
+    def _ticket_sources(self, tickets: list[WorkTicket], slot_id: str) -> list[MemorySource]:
+        return [source for ticket in tickets
+                if (source := self._ticket_source(ticket, slot_id)) is not None]
 
     async def distill_slot_memory(
         self,
@@ -191,10 +196,8 @@ class EpisodicMemoryDistiller:
         proposer_user_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """
-        1. 扫描目标工位历史工单 (WorkTicket)、企微聊天记录、已挂载能力球及双面档案；
-        2. 调用大模型 + 结构化提炼引擎，蒸馏 3~5 枚「工位实战记忆结晶 (MemoryCrystal)」；
-        3. 当 auto_upgrade_balls=True 时，生成待独立审核的候选模块，
-           并写入 WORM 账本 SLOT_MEMORY_DISTILLED。
+        摘录本岗已验证工单的请求摘要与有效挂载模块，保留各条出处。
+        有来源时可生成待独立审批的候选，空岗保留本次扫描记录。
         """
         t0 = time.perf_counter()
         distillation_id = f"DIST_{uuid.uuid4().hex[:8].upper()}"
@@ -209,86 +212,22 @@ class EpisodicMemoryDistiller:
         occupant_name = (
             occupant_profile.name if occupant_profile is not None else slot.occupant_id
         )
-        role_view: str = (
-            occupant_profile.role_view if occupant_profile is not None else "employee"
-        )
-
-        # 扫描工单、企微对话、挂载球与 WORM 历史记录
         slot_tickets = await self._collect_slot_tickets(slot.slot_id)
-        chat_msgs: list[ChatMessageItem] = []  # Chat history is user-scoped, not reliably slot-scoped.
-        effective_ball_ids = set(slot.ball_ids)
-        mounted_balls: list[CapabilityBall] = []
-        for bid in effective_ball_ids:
-            b = self._particles.get_ball(bid)
-            if b is not None and b.status == "ACTIVE" and b.sensitivity_level < 5 and b.ball_type != "REDLINE":
-                mounted_balls.append(b)
-
-        vault_records = self._vault.read_records()
-        slot_vault_events = [
-            r for r in vault_records if r.actor_slot_id == slot.slot_id
-        ]
-
-        # A pending request or simulated receipt is not a completed business fact.
-        from core.claim_gate import require_ticket_claim
-        evidence_tickets = []
-        for ticket in slot_tickets:
-            decision = ticket.sanitized_payload.get("claim_decision") or {}
-            if (ticket.status != "COMPLETED"
-                    or ticket.sanitized_payload.get("simulation") is True
-                    or decision.get("kind") != "business_execution"):
-                continue
-            try:
-                require_ticket_claim(ticket)
-            except (ValueError, TypeError):
-                continue
-            evidence_tickets.append(ticket)
-
-        det_drafts = self._build_deterministic_crystal_drafts(
-            slot_id=slot.slot_id,
-            slot_name=slot.slot_name,
-            department=slot.department,
-            mounted_balls=mounted_balls,
-            tickets=evidence_tickets,
-            chat_msgs=chat_msgs,
-        )
-
-        # No generative inference is published as fact; each draft is a source excerpt.
-        llm_calls = 0
-        est_tokens = 0
-        draft_list = det_drafts
+        module_sources = self._module_sources(slot)
+        sources = self._ticket_sources(slot_tickets, slot.slot_id) + module_sources
+        slot_vault_events = [r for r in self._vault.read_records() if r.actor_slot_id == slot.slot_id]
         upgraded_balls: list[dict[str, Any]] = []
-        source_refs = [f"ticket:{t.ticket_id}:sha256:{hashlib.sha256(t.summary.strip().encode()).hexdigest()}" for t in evidence_tickets if t.ticket_id and t.summary.strip()]
-        source_refs += [f"ball:{b.ball_id}:v{b.version}:sha256:{hashlib.sha256(b.content.strip().encode()).hexdigest()}" for b in mounted_balls if b.ball_id and b.content.strip()]
-
-        crystals: list[MemoryCrystal] = []
-        
-        for idx, draft in enumerate(draft_list):
-            target_ball_id: Optional[str] = None
-
-            crystal_id = f"CRYS_{slot.slot_id[-4:]}_{uuid.uuid4().hex[:6].upper()}"
-            combined_summary = (
-                f"【隐性规则】{draft.tacit_rule} | "
-                f"【防坑预警】{draft.pitfall_warning} | "
-                f"【谈判策略】{draft.negotiation_strategy} | "
-                f"【算子范式】{draft.optimal_operator_pattern}"
+        crystals = [
+            MemoryCrystal(
+                crystal_id=f"CRYS_{slot.slot_id[-4:]}_{uuid.uuid4().hex[:6].upper()}",
+                slot_id=slot.slot_id, slot_name=slot.slot_name,
+                category="SOP_EVOLUTION", title=source.title, tacit_rule=source.text,
+                pitfall_warning="", negotiation_strategy="", optimal_operator_pattern="",
+                summary=source.text, content=source.text,
+                source_ref=source.ref, source_evidence_count=1,
             )
-            crystal = MemoryCrystal(
-                crystal_id=crystal_id,
-                slot_id=slot.slot_id,
-                slot_name=slot.slot_name,
-                category=draft.category,
-                title=draft.title,
-                tacit_rule=draft.tacit_rule,
-                pitfall_warning=draft.pitfall_warning,
-                negotiation_strategy=draft.negotiation_strategy,
-                optimal_operator_pattern=draft.optimal_operator_pattern,
-                summary=combined_summary,
-                content=combined_summary,
-                confidence_score=draft.confidence_score,
-                source_evidence_count=1,
-                upgraded_ball_id=target_ball_id,
-            )
-            crystals.append(crystal)
+            for source in sources
+        ]
 
         # 保存记忆结晶至工位索引与全局列表
         self._crystals_by_slot.setdefault(slot.slot_id, []).extend(crystals)
@@ -299,10 +238,7 @@ class EpisodicMemoryDistiller:
         if (mint_candidate_ball or auto_upgrade_balls) and crystals:
             from core.schemas import ExtractedBallCandidate
 
-            cand_lines = [
-                f"• [{c.category}] {c.title}: {c.tacit_rule}（防坑：{c.pitfall_warning}；策略：{c.negotiation_strategy}）"
-                for c in crystals[:4]
-            ]
+            cand_lines = [f"• {c.title}：{c.content}" for c in crystals]
             cand_ball = self._particles.mint_from_candidate(
                 candidate=ExtractedBallCandidate(
                     ball_type="DATA",
@@ -310,7 +246,7 @@ class EpisodicMemoryDistiller:
                     domain_tags=list(
                         dict.fromkeys([slot.department, slot.slot_name, "长期记忆", "经验蒸馏"])
                     ),
-                    sensitivity_level=2,
+                    sensitivity_level=max(2, max(src.sensitivity_level for src in sources)),
                     content="\n".join(cand_lines),
                 ),
                 owner_slot_ids=[slot.slot_id, "SLOT_BOSS"],
@@ -327,7 +263,7 @@ class EpisodicMemoryDistiller:
                 "ball_type": cand_ball.ball_type,
                 "status": cand_ball.status,
                 "crystal_ids": [c.crystal_id for c in crystals],
-                "source_refs": source_refs,
+                "source_refs": [c.source_ref for c in crystals],
                 "candidate_version": cand_ball.version,
                 "artifact_hash": hashlib.sha256(cand_ball.content.encode()).hexdigest(),
                 "content": cand_ball.content,
@@ -336,7 +272,7 @@ class EpisodicMemoryDistiller:
             self._candidate_balls[cand_ball.ball_id] = cand_meta
             candidate_balls_out.append(cand_meta)
 
-        if occupant_profile is not None:
+        if crystals and occupant_profile is not None:
             contrib_tag = f"蒸馏工位记忆结晶×{len(crystals)}"
             if contrib_tag not in occupant_profile.employee_view.evolution_contributions:
                 occupant_profile.employee_view.evolution_contributions.append(
@@ -391,7 +327,7 @@ class EpisodicMemoryDistiller:
             },
         )
 
-        if self._pulse is not None:
+        if candidate_balls_out and self._pulse is not None:
             await self._pulse.publish(
                 event_type="BALL_MINTED",
                 node_id="node_board_root",
@@ -411,8 +347,8 @@ class EpisodicMemoryDistiller:
 
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         telemetry = {
-            "llm_calls": llm_calls,
-            "estimated_tokens": est_tokens,
+            "llm_calls": 0,
+            "estimated_tokens": 0,
             "total_latency_ms": latency_ms,
             "mode": "DETERMINISTIC_MEMORY_DISTILLER",
         }
@@ -426,10 +362,11 @@ class EpisodicMemoryDistiller:
             "occupant_name": occupant_name,
             "scanned_context": {
                 "ticket_count": len(slot_tickets),
-                "chat_message_count": len(chat_msgs),
-                "mounted_ball_count": len(mounted_balls),
+                "chat_message_count": 0,
+                "mounted_ball_count": len(module_sources),
                 "historical_vault_events": len(slot_vault_events),
             },
+            "evidence_status": "SOURCE_EXCERPTS" if crystals else "INSUFFICIENT_EVIDENCE",
             "crystal_count": len(crystals),
             "crystals": [c.model_dump() for c in crystals],
             "auto_upgrade_balls": auto_upgrade_balls,
@@ -489,15 +426,14 @@ class EpisodicMemoryDistiller:
         handover_id = f"HANDOVER_{uuid.uuid4().hex[:8].upper()}"
         slot = self._containers.get_slot(slot_id)
 
-        prev_uid = outgoing_user_id or slot.occupant_id
+        if outgoing_user_id and outgoing_user_id != slot.occupant_id:
+            raise ValueError("交出人与目标工位当前任职人不一致")
+        prev_uid = slot.occupant_id
         prev_profile: Optional[DualEmployeeProfile] = None
         try:
             prev_profile = self._containers.get_profile(prev_uid)
         except KeyError:
-            try:
-                prev_profile = self._containers.get_profile(slot.occupant_id)
-            except KeyError:
-                prev_profile = None
+            prev_profile = None
 
         outgoing_name = prev_profile.name if prev_profile is not None else prev_uid
         role_view: RoleViewType = (
@@ -507,8 +443,13 @@ class EpisodicMemoryDistiller:
             prev_profile.title if prev_profile is not None else f"{slot.slot_name}专员"
         )
 
-        # Step 1: 确保前任隐性经验已蒸馏沉淀到工位记忆结晶与常驻球中
-        existing_crystals = self._crystals_by_slot.get(slot.slot_id, [])
+        slot_tickets = await self._collect_slot_tickets(slot.slot_id)
+        current_sources = self._ticket_sources(slot_tickets, slot.slot_id) + self._module_sources(slot)
+        source_text = {src.ref: src.text for src in current_sources}
+        # A historical excerpt can be handed over only while its source is still available.
+        known_crystals = {c.source_ref: c for c in self._crystals_by_slot.get(slot.slot_id, [])
+                          if c.source_ref and source_text.get(c.source_ref) == c.tacit_rule}
+        existing_crystals = list(known_crystals.values())
         distill_summary: Optional[dict[str, Any]] = None
         if auto_distill_first and not existing_crystals:
             distill_summary = await self.distill_slot_memory(
@@ -516,8 +457,9 @@ class EpisodicMemoryDistiller:
                 auto_upgrade_balls=True,
                 proposer_user_id=actor_user_id,
             )
-            existing_crystals = self._crystals_by_slot.get(slot.slot_id, [])
+            existing_crystals = [MemoryCrystal.model_validate(c) for c in distill_summary["crystals"]]
 
+        original_mounts = set(slot.ball_ids)
         # Step 2: 自动回收临时租借权限 (BorrowedBallLease)，保留常驻能力模块 (ball_ids)
         reclaimed_leases = [lease.model_dump() for lease in slot.borrowed_balls]
         slot.borrowed_balls = []
@@ -529,7 +471,6 @@ class EpisodicMemoryDistiller:
                 resident_balls.append(b)
 
         # Step 3: 收集该工位未决/活跃工单上下文
-        slot_tickets = await self._collect_slot_tickets(slot.slot_id)
         pending_tickets = [
             t
             for t in slot_tickets
@@ -634,7 +575,7 @@ class EpisodicMemoryDistiller:
                         direction="OUTBOUND",
                         content=(
                             f"🤝 欢迎【{incoming_user_name} ({clean_incoming_uid})】接管工位【{slot.slot_name} ({slot.slot_id})】！\n"
-                            f"• 常驻能力模块已无缝继承：{len(resident_balls)} 项\n"
+                            f"• 交接包列入当前有效常驻模块 {len(resident_balls)} 项\n"
                             f"• 临时借用权限已安全清退：{len(reclaimed_leases)} 项\n"
                             f"• 岗位来源摘录待核验：{len(existing_crystals)} 枚\n"
                             f"• 上岗实测考题（{len(exam_questions)} 道）已生成，请结合实际业务审核。"
@@ -643,6 +584,31 @@ class EpisodicMemoryDistiller:
                 )
             except Exception:
                 pass
+
+        current_slot = self._containers.get_slot(slot.slot_id)
+        accessible_mounts = {
+            bid for bid in current_slot.ball_ids
+            if (module := self._particles.get_ball(bid)) is not None and module.status == "ACTIVE"
+        }
+        missing_mounts = sorted(original_mounts - accessible_mounts)
+        handover_evidence = {
+            "resident_module_count_before": len(original_mounts),
+            "retained_resident_module_count": len(original_mounts) - len(missing_mounts),
+            "missing_or_inactive_module_ids": missing_mounts,
+            "occupant_verified": current_slot.occupant_id == clean_incoming_uid,
+            "temporary_leases_reclaimed": not current_slot.borrowed_balls,
+        }
+        handover_evidence["asset_transfer_verified"] = (
+            not missing_mounts and handover_evidence["occupant_verified"]
+            and handover_evidence["temporary_leases_reclaimed"]
+        )
+        # No independent business task has been scored during the handover.
+        handover_evidence.update({
+            "combat_power_retention": None,
+            "combat_power_retention_pct": None,
+            "capability_assessment": "NOT_ASSESSED",
+            "zero_loss_verified": False,
+        })
 
         worm_rec = self._vault.append_event(
             event_kind="ZERO_LOSS_HANDOVER_COMPLETED",
@@ -660,7 +626,7 @@ class EpisodicMemoryDistiller:
                 "reclaimed_lease_count": len(reclaimed_leases),
                 "crystal_count": len(existing_crystals),
                 "exam_question_count": len(exam_questions),
-                "combat_power_retention": 1.0,
+                **handover_evidence,
             },
         )
 
@@ -688,7 +654,7 @@ class EpisodicMemoryDistiller:
         exam_dump = [q.model_dump() for q in exam_questions]
 
         sop_checklist = [
-            f"已完整保留工位容器【{slot.slot_id}】下属 {len(resident_balls)} 项常驻能力模块",
+            f"已核对工位【{slot.slot_id}】可访问的原常驻模块 {len(original_mounts) - len(missing_mounts)} / {len(original_mounts)} 项",
             f"已自动清退回收前任临时借权租约 {len(reclaimed_leases)} 项，请核验权限状态",
             f"已汇总 {len(existing_crystals)} 条岗位来源摘录，请核验内容及适用性",
             f"已移交 {len(context_tickets)} 笔关联工单上下文并生成 {len(exam_questions)} 道上岗实测考题",
@@ -717,9 +683,7 @@ class EpisodicMemoryDistiller:
             "outgoing_user_name": outgoing_name,
             "incoming_user_id": clean_incoming_uid,
             "incoming_user_name": incoming_user_name,
-            "combat_power_retention": 1.0,
-            "combat_power_retention_pct": 100.0,
-            "zero_loss_verified": True,
+            **handover_evidence,
             "handover_package": {
                 "resident_balls": resident_balls_dump,
                 "reclaimed_borrowed_balls": reclaimed_leases,
@@ -760,8 +724,10 @@ class EpisodicMemoryDistiller:
         return {
             "total_crystals": len(crystals),
             "crystals": [c.model_dump() for c in crystals],
-            "distillation_runs": list(reversed(self._distillation_runs)),
-            "handover_records": list(reversed(self._handover_records)),
+            "distillation_runs": [run for run in reversed(self._distillation_runs)
+                                  if not slot_id or run.get("slot_id") == target_sid],
+            "handover_records": [run for run in reversed(self._handover_records)
+                                if not slot_id or run.get("slot_id") == target_sid],
         }
 
     def _resolve_candidate_proposer(self, ball_id: str, target_slot_id: str) -> str:
@@ -802,9 +768,7 @@ class EpisodicMemoryDistiller:
         for ball in self._particles.list_all_balls():
             if ball.ball_id in merged:
                 continue
-            if ball.ball_type == "DATA" and (
-                ball.status == "CANDIDATE" or "经验蒸馏" in ball.domain_tags
-            ):
+            if ball.ball_type == "DATA" and "经验蒸馏" in ball.domain_tags:
                 owners = [sid for sid in ball.owner_slot_ids if sid != "SLOT_BOSS"]
                 target_sid = owners[0] if owners else ""
                 slot_name = target_sid
@@ -842,7 +806,7 @@ class EpisodicMemoryDistiller:
             "candidate_balls": items,
         }
 
-    def decide_candidate_ball(
+    async def decide_candidate_ball(
         self,
         ball_id: str,
         *,
@@ -870,6 +834,9 @@ class EpisodicMemoryDistiller:
             non_boss_owners = [sid for sid in ball.owner_slot_ids if sid != "SLOT_BOSS"]
             target_slot_id = non_boss_owners[0] if non_boss_owners else ""
 
+        if ball.ball_type != "DATA" or "经验蒸馏" not in ball.domain_tags:
+            raise ValueError("模块不属于岗位记忆审核队列")
+
         proposer_id = str(meta.get("proposer_id") or "").strip()
         if not proposer_id:
             proposer_id = self._resolve_candidate_proposer(ball_id, target_slot_id)
@@ -882,12 +849,28 @@ class EpisodicMemoryDistiller:
             raise ValueError("候选模块缺少可验证的发起人")
         gate_result = None
         if approve:
-            from core.claim_gate import decide_claim
             refs = meta.get("source_refs") or []
             artifact_hash = hashlib.sha256(ball.content.encode()).hexdigest()
-            if (not refs or meta.get("candidate_version") != ball.version
+            if (not isinstance(refs, list) or not refs or not all(isinstance(ref, str) for ref in refs)
+                    or meta.get("candidate_version") != ball.version
                     or meta.get("artifact_hash") != artifact_hash):
                 raise ValueError("候选模块缺少来源证据或版本、内容已变更，请重新蒸馏")
+            origin = next((candidate
+                           for record in reversed(self._vault.read_records(event_kind="SLOT_MEMORY_DISTILLED"))
+                           if record.actor_slot_id == target_slot_id
+                           for candidate in record.payload.get("candidate_evidence", [])
+                           if candidate.get("ball_id") == ball_id), None)
+            if origin is None or any(origin.get(key) != meta.get(key) for key in
+                                     ("source_refs", "proposer_id", "candidate_version", "artifact_hash")):
+                raise ValueError("候选模块的来源与原始蒸馏记录不一致，请重新蒸馏")
+            slot = self._containers.get_slot(target_slot_id)
+            current_sources = {src.ref: src for src in self._module_sources(slot)}
+            if any(ref.startswith("ticket:") for ref in refs):
+                tickets = await self._collect_slot_tickets(slot.slot_id)
+                current_sources.update({src.ref: src for src in self._ticket_sources(tickets, slot.slot_id)})
+            if any(ref not in current_sources or current_sources[ref].sensitivity_level > ball.sensitivity_level
+                   for ref in refs):
+                raise ValueError("来源已变更、撤回或超出候选模块密级，请重新蒸馏")
             gate_result = decide_claim(
                 "rule_publication", subject_id=ball_id, version=ball.version,
                 evidence={"source": json.dumps(refs, ensure_ascii=False),

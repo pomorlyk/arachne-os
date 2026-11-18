@@ -542,15 +542,21 @@ def test_multi_enterprise_snapshot_profile_full_switch(tmp_path: Path) -> None:
         minted_ball_id = evo_rep["minted_ball_id"]
         assert minted_ball_id
 
+        boss_a = next(p for p in ov_a["all_profiles"] if p["role_view"] == "boss")
+        boss_login = client1.post(
+            "/api/v1/auth/login", json={"username": boss_a["user_id"], "password": "123456"}
+        )
+        assert boss_login.status_code == 200, boss_login.text
         pub_res = client1.post(
             f"/api/v1/evolution/candidates/{evo_rep['proposal_id']}/publish",
+            headers={"Authorization": f"Bearer {boss_login.json()['token']}"},
             json={
-                "reviewer_id": leader_a["user_id"],
+                "reviewer_id": boss_a["user_id"],
                 "approved_source_hash": evo_rep["source_hash"],
                 "independent_samples": [
-                    {"input_payload": {"weight_kg": 2.0, "order_amount": 0}, "expected_output": 10.0},
-                    {"input_payload": {"weight_kg": 6.0, "order_amount": 320}, "expected_output": 22.0},
-                    {"input_payload": {"weight_kg": 6.0, "order_amount": 600}, "expected_output": 0.0},
+                    {"input_payload": {"weight_kg": 2.5, "order_amount": 101}, "expected_output": 10.0},
+                    {"input_payload": {"weight_kg": 5.5, "order_amount": 499.99}, "expected_output": 22.0},
+                    {"input_payload": {"weight_kg": 8.5, "order_amount": 500.01}, "expected_output": 0.0},
                 ],
             },
         )

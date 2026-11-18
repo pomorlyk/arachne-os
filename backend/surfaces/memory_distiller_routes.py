@@ -357,7 +357,7 @@ async def decide_candidate_ball_endpoint(
         target_sid = owners[0] if len(owners) == 1 else ""
     _assert_actor_slot_scope(rt, distiller, effective_reviewer, target_sid)
     try:
-        res = distiller.decide_candidate_ball(
+        res = await distiller.decide_candidate_ball(
             ball_id=ball_id,
             approve=payload.approve,
             reviewer_user_id=effective_reviewer,

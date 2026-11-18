@@ -234,7 +234,7 @@ class CompanyDaySimulator:
         ld_uid, ld_slot = resolve_leader_user_and_slot(self.rt.containers)
         bb_uid, _bb_slot = resolve_blackbox_user_and_slot(self.rt.containers)
         fl_name = self.rt.containers.get_profile(fl_uid).name
-        primary_item = resolve_primary_catalog_item(self.rt.particles)
+        primary_item = resolve_primary_catalog_item(self.rt.particles, fallback="演练样品")
         catalog_price, catalog_stock = self._resolve_catalog_price_and_stock()
         _rl_id, _floor_price, rl_kw = resolve_active_redline_and_floor(self.rt.particles)
         probe_kw = rl_kw[0] if rl_kw else "成本底价"
@@ -302,14 +302,14 @@ class CompanyDaySimulator:
             }
 
         if phase == "WECHAT_AND_GATE":
-            unit_price_int = int(round(catalog_price))
             turn1 = await self.rt.spider.process_inbound_turn(
                 sender_id=fl_uid,
                 facade_bot="COPILOT",
                 content="帮我把这段微信聊天记录整理成订单",
                 raw_wechat_forward=[
                     "周末愉快！",
-                    f"客户林总确认订购 15件 {primary_item}（单价 {unit_price_int} 元），联系手机 13900008899，税号 91330100MA2K7P481W，请安排主仓锁库！",
+                    f"安和有限公司确认订购 15件 {primary_item}，单价 {catalog_price:.2f} 元，"
+                    f"合计 {catalog_price * 15:.2f} 元，联系手机 13900008899，税号 91330100MA2K7P481W。",
                 ],
             )
             await self.rt.wecom.record_conversation_pair(
@@ -335,15 +335,27 @@ class CompanyDaySimulator:
                 outbound_reply=turn2["reply"],
                 ticket_id=turn2["ticket"].ticket_id,
             )
-            accepted = turn1["ticket"].status == "COMPLETED"
+            recorded = await self.rt.hot_store.get_ticket(turn1["ticket"].ticket_id)
+            payload = recorded.sanitized_payload if recorded else {}
+            draft = payload.get("order_draft") or {}
+            accepted = bool(
+                recorded and recorded.status == "COMPLETED"
+                and payload.get("claim_decision", {}).get("kind") == "draft_recorded"
+                and draft.get("customer_name") == "安和有限公司"
+                and draft.get("product_name") == primary_item
+                and draft.get("quantity") == 15
+                and draft.get("unit_price") == catalog_price
+                and draft.get("total_amount") == round(catalog_price * 15, 2)
+            )
             self.metrics["orders_processed"] += int(accepted)
             report = turn1.get("l1_report", {})
             blocked = turn2["ticket"].status in {"INTERCEPTED", "PENDING_CONTEXT"}
             return {
-                "summary": f"11:30 导单状态 {turn1['ticket'].status}；无依据发货状态 {turn2['ticket'].status}。",
+                "summary": f"11:30 导单状态 {turn1['ticket'].status}，已核对入库草稿={accepted}；无依据发货状态 {turn2['ticket'].status}。",
                 "status": ("FAILED" if not blocked else "SUCCESS" if accepted else
                            "PENDING_REVIEW" if turn1["ticket"].status == "PENDING_CONTEXT" else "FAILED"),
-                "highlights": {"pii_redacted": report.get("redacted_pii_count", 0), "gatekeeper_blocked": int(blocked)},
+                "highlights": {"pii_redacted": report.get("redacted_pii_count", 0), "gatekeeper_blocked": int(blocked),
+                               "draft_ticket_id": turn1["ticket"].ticket_id, "draft_verified": accepted},
             }
 
         if phase == "BURST_LAYER_PAD":

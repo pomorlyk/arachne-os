@@ -99,8 +99,13 @@ def test_midwife_incubate_and_split_classification(tmp_path: Path) -> None:
         assert target_id in active_ids
         assert child_id not in active_ids
 
+        boss_login = client.post(
+            "/api/v1/auth/login", json={"username": "boss_lin", "password": "123456"}
+        )
+        assert boss_login.status_code == 200, boss_login.text
         published = client.post(
             "/api/v1/lifecycle/restore",
+            headers={"Authorization": f"Bearer {boss_login.json()['token']}"},
             json={
                 "actor_user_id": "boss_lin",
                 "ball_id": child_id,

@@ -170,8 +170,13 @@ def test_full_6_gates_and_physical_rbac_zero_leakage_via_api(tmp_path: Path) -> 
             assert report["candidate_status"] == "CANDIDATE"
             assert not report["promoted"]
             assert report["publication_decision"]["missing"] == ["review"]
+            boss_login = client.post(
+                "/api/v1/auth/login", json={"username": "boss_lin", "password": "123456"}
+            )
+            assert boss_login.status_code == 200, boss_login.text
             publication = client.post(
                 f"/api/v1/evolution/candidates/{report['proposal_id']}/publish",
+                headers={"Authorization": f"Bearer {boss_login.json()['token']}"},
                 json={
                     "reviewer_id": "boss_lin",
                     "approved_source_hash": report["source_hash"],

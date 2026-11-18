@@ -47,13 +47,18 @@ def test_wave1_to_wave3_five_departments_and_full_day_simulation(tmp_path: pathl
         assert all(log["status"] == "SUCCESS" for log in full["completed_logs"])
         assert full["completed_logs"][-1]["phase"] == "DAILY_CLOSING"
         assert full["completed_logs"][3]["phase"] == "WECHAT_AND_GATE"
-        assert full["completed_logs"][3]["highlights"]["gatekeeper_blocked"] == 1
+        order_check = full["completed_logs"][3]["highlights"]
+        assert order_check["gatekeeper_blocked"] == 1
+        assert order_check["draft_verified"] is True
         assert "PENDING_CONTEXT" in full["completed_logs"][3]["outcome_summary"]
         assert all(stage["status"] == "DONE" for stage in full["schedule"])
         clone = live.simulation_runtime
         assert full["run_id"] == first["run_id"] == clone.simulation_scope["run_id"]
         assert full["scope"]["isolated"] is True
         tickets = client.portal.call(clone.hot_store.list_tickets)
+        draft_ticket = next(t for t in tickets if t.ticket_id == order_check["draft_ticket_id"])
+        assert draft_ticket.sanitized_payload["order_draft"]["product_name"] == "A款-旗舰人体工学椅"
+        assert draft_ticket.sanitized_payload["order_draft"]["total_amount"] == 15 * 1280
         receipts = [ticket for ticket in tickets if ticket.ticket_id.startswith("TKT-LOG-")
                     and ticket.status == "COMPLETED" and ticket.sanitized_payload.get("simulation") is True]
         assert len(receipts) == 1

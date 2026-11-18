@@ -47,6 +47,36 @@ interface Props {
 
 type WarRoomTab = "dag_campaign" | "adversarial_debate";
 
+function describeDagStatus(raw?: string) {
+  const status = raw?.trim().toUpperCase();
+  switch (status) {
+    case "PLAN_READY": return { label: "计划已生成", tone: "neutral" };
+    case "PENDING_APPROVAL": return { label: "待审批", tone: "pending" };
+    case "ESCALATED": return { label: "已提交复核", tone: "pending" };
+    case "CONDITIONAL": return { label: "待核对通过条件", tone: "pending" };
+    case "BLOCKED":
+    case "BLOCKED_BY_REDLINE":
+    case "REJECTED": return { label: "风控拦截", tone: "blocked" };
+    case "FAILED": return { label: "推演失败", tone: "blocked" };
+    case "COMPLETED":
+    case "DONE": return { label: "推演完成", tone: "neutral" };
+    default: return { label: status ? `待核实状态（${status}）` : "状态未提供", tone: "neutral" };
+  }
+}
+
+export function DagStatusBadge({ status }: { status?: string }) {
+  const { label, tone } = describeDagStatus(status);
+  const colors = tone === "blocked" ? "text-[#f28b82] border-[#f28b82]/40"
+    : tone === "pending" ? "text-[#fdd663] border-[#fdd663]/40"
+    : "text-[#bdc1c6] border-[#5f6368]";
+  const Icon = tone === "blocked" ? ShieldAlert : tone === "pending" ? AlertTriangle : Clock;
+  return (
+    <span className={`px-2 py-1 rounded border text-[11px] inline-flex items-center gap-1 ${colors}`}>
+      <Icon className="w-3.5 h-3.5" />{label}
+    </span>
+  );
+}
+
 const FALLBACK_MISSION_PRESETS: MissionPresetItem[] = [
   {
     preset_id: "preset_vip_lockprice",
@@ -325,12 +355,8 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
       setDagResult(res);
       setMissionHistoryCount((c) => c + 1);
       await onClusterMutated();
-      const isFailed =
-        res.status === "FAILED" || (res.status || "").includes("BLOCK");
-      onToast(
-        `跨部门联合作战「${res.mission_title}」推演完成`,
-        isFailed ? "err" : "ok"
-      );
+      const status = describeDagStatus(res.status);
+      onToast(`跨部门联合作战「${res.mission_title}」：${status.label}`, status.tone === "blocked" ? "err" : undefined);
     } catch (err: unknown) {
       onToast(
         err instanceof Error ? err.message : "跨部门联合作战推演执行失败",
@@ -374,47 +400,6 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
     } finally {
       setRunningDebate(false);
     }
-  };
-
-  const dagStatusBadge = (status?: string) => {
-    const s = (status || "UNKNOWN").toUpperCase();
-    if (s.includes("BLOCK") || s.includes("REJECT") || s.includes("FAIL")) {
-      return (
-        <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[#f28b82]/15 text-[#f28b82] border border-[#f28b82]/40 flex items-center gap-1">
-          <ShieldAlert className="w-3.5 h-3.5" />
-          <span>风控拦截 / 未通过</span>
-        </span>
-      );
-    }
-    if (
-      s.includes("ESCALAT") ||
-      s.includes("CONDITIONAL") ||
-      s.includes("PENDING") ||
-      s === "UNKNOWN" ||
-      s === "PLAN_READY"
-    ) {
-      return (
-        <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[#fdd663]/15 text-[#fdd663] border border-[#fdd663]/40 flex items-center gap-1">
-          <AlertTriangle className="w-3.5 h-3.5" />
-          <span>沙盘预演 · 待管理员复核</span>
-        </span>
-      );
-    }
-    return (
-      <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[#81c995]/15 text-[#81c995] border border-[#81c995]/40 flex items-center gap-1">
-        <CheckCircle2 className="w-3.5 h-3.5" />
-        <span>已生效 · 协同决议通过</span>
-      </span>
-    );
-  };
-
-  const formatNodeStatus = (raw?: string) => {
-    const s = (raw || "").toUpperCase();
-    if (!s) return "已完成";
-    if (s.includes("OK") || s.includes("PASS") || s.includes("COMPLETE") || s.includes("DONE")) return "推演完成";
-    if (s.includes("BLOCK") || s.includes("REJECT") || s.includes("FAIL")) return "已触发风控";
-    if (s.includes("WARN") || s.includes("CONDITIONAL")) return "附条件通过";
-    return "已完成";
   };
 
   const formatNodeStance = (raw?: string) => {
@@ -693,7 +678,7 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                   {/* 1. Reasoning Telemetry Bar */}
                   <div className="p-3.5 rounded-xl bg-[#18191b] border border-[#2d2e30] flex flex-wrap items-center justify-between gap-3">
                     <div className="flex items-center gap-3">
-                      {dagStatusBadge(dagResult.status)}
+                      <DagStatusBadge status={dagResult.status} />
                       <div>
                         <div className="text-xs font-semibold text-[#e3e3e3]">
                           {dagResult.mission_title}
@@ -805,9 +790,7 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                                   </div>
                                 </div>
                                 <div className="flex items-center gap-1.5">
-                                  <span className="px-2 py-0.5 rounded text-[10px] bg-[#1e1f20] text-[#81c995] border border-[#2d2e30]">
-                                    {formatNodeStatus(node.status)}
-                                  </span>
+                                  <DagStatusBadge status={node.status} />
                                   {stanceLabel && (
                                     <span className="px-2 py-0.5 rounded text-[10px] bg-[#282a2c] text-[#fdd663] border border-[#3c4043]">
                                       {stanceLabel}

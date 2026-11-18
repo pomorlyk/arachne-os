@@ -6,7 +6,7 @@ _UNIT = r'(?:把|台|张|套|件|片|块|吨|辆|柜|箱|批|个|单位|份|瓶|
 
 def order_gaps(text, draft, forwarded):
     gaps = []
-    quantities = re.findall(rf'(\d+)\s*{_UNIT}', text)
+    quantities = re.findall(rf'([+\-]?[0-9][0-9,.]*)\s*{_UNIT}', text)
     if not forwarded:
         gaps.append('客户确认原文')
     if len(quantities) != 1:
@@ -19,10 +19,19 @@ def order_gaps(text, draft, forwarded):
             gaps.append(label)
     if re.search(rf'(?:不是|并非|不要|取消)\s*\d+\s*{_UNIT}', text):
         gaps.append('确认有效的商品数量')
-    if len(quantities) == 1 and int(quantities[0]) != draft.get('quantity'):
+    if len(quantities) == 1 and (
+        not re.fullmatch(r'[0-9]+', quantities[0]) or
+        Decimal(quantities[0]) != draft.get('quantity')
+    ):
         gaps.append('一致的商品数量')
     if re.search(r'(?:不是|并非|不(?:是|按|要)|不要|取消|错误的|错(?:误)?为)\s*(?:单价|每件|每套|总价|总额|合计)|(?:单价|每件|每套|总价|总额|合计)\s*(?:不是|并非|不为|不等于|有误)', text):
         gaps.append('明确有效的单价和总额')
+    # The current draft schema can represent one quantity, one price and one
+    # total. Price adjustments and foreign currencies require separate fields.
+    if re.search(r'(?:[0-9一二三四五六七八九十点.]+\s*折|折扣|优惠|满减|减免|另加|另收|另计|折后|附加费)', text):
+        gaps.append('可逐项核对的价格调整')
+    if re.search(r'(?:美元|美金|欧元|英镑|港币|日元|USD|EUR|GBP|HKD|JPY|[$€£])', text, re.I):
+        gaps.append('可核验的币种')
     try:
         unit = Decimal(str(draft.get('unit_price')))
         total = Decimal(str(draft.get('total_amount')))

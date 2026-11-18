@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal
 import ast
 import ipaddress
 import json
 from pathlib import Path
 import re
 import time
-from typing import Any, Callable, Optional, TypeVar
+from typing import Any, Callable, Literal, Optional, TypeVar
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel
@@ -22,6 +23,80 @@ from core.schemas import (
 )
 
 TModel = TypeVar("TModel", bound=BaseModel)
+
+
+class UnresolvedSkillRule(ValueError):
+    """The offline compiler cannot establish a calculation from the supplied terms."""
+
+
+@dataclass(frozen=True)
+class TieredFreightRule:
+    base_weight: Decimal
+    base_fee: Decimal
+    extra_rate: Decimal
+    waiver_threshold: Decimal | None
+    waiver_component: Literal["total", "base", "extra"] | None
+
+
+def parse_tiered_freight_rule(text: str) -> TieredFreightRule:
+    number = r"(\d+(?:\.\d+)?)"
+    unit = r"(?:公斤|千克|kg)"
+    if re.search(r"除外|除非|仅限|偏远|例外|另(?:计|收|加)|附加费|燃油费|会员|地区|封顶|未满|不满", text):
+        raise UnresolvedSkillRule("运费规则待核对：存在离线计算不支持的例外或附加条件。")
+    stated_amounts: set[tuple[int, int]] = set()
+
+    def required(pattern: str, label: str) -> Decimal:
+        matches = list(re.finditer(pattern, text, re.I))
+        values = {Decimal(match.group(1)) for match in matches}
+        if len(values) != 1:
+            raise UnresolvedSkillRule(f"运费规则待补充：请提供唯一明确的{label}。")
+        stated_amounts.update(match.span(1) for match in matches)
+        return values.pop()
+
+    weight = required(r"(?:超过|超出|首重)\s*" + number + r"\s*" + unit, "首重上限")
+    base = required(
+        r"首重\s*(?:\d+(?:\.\d+)?\s*" + unit + r"\s*(?:以?内)?\s*)?(?:统一)?(?:收费|费用|收|为)?\s*" + number + r"\s*元",
+        "首重费用",
+    )
+    extra = required(
+        r"(?:每\s*" + unit + r"(?:续重)?|续重(?:每\s*" + unit + r")?)\s*(?:加收|加|收|为)?\s*" + number + r"\s*元",
+        "每公斤续重单价",
+    )
+    if weight <= 0:
+        raise UnresolvedSkillRule("运费规则待补充：首重上限须大于零。")
+
+    threshold = None
+    component = None
+    mentions = [
+        clause.strip() for clause in re.split(r"[，,。；;：:\n]", text)
+        if re.search(r"包邮|免邮|免.{0,4}运费|邮费全免|运费全免|满\s*\d+(?:\.\d+)?\s*元", clause)
+    ]
+    if mentions:
+        waiver = re.fullmatch(
+            r"(?:单笔)?(?:订单(?:金额)?|金额)?\s*(?:满\s*" + number +
+            r"\s*元?\s*)?(?:直接)?(不|不予|不再)?(包邮|免邮|免(?:收)?(?:基础|附加|续重)?运费)",
+            mentions[0],
+        )
+        if len(mentions) != 1 or not waiver:
+            raise UnresolvedSkillRule("运费规则待核对：免邮适用条件不明确或当前不支持。")
+        amount, negative, waiver_type = waiver.groups()
+        if amount is not None:
+            start = text.index(mentions[0]) + waiver.start(1)
+            stated_amounts.add((start, start + len(amount)))
+        if not negative:
+            if amount is None:
+                raise UnresolvedSkillRule("运费规则待核对：请明确免运费的金额门槛。")
+            threshold = Decimal(amount)
+            if "基础" in waiver_type:
+                component = "base"
+            elif "附加" in waiver_type or "续重" in waiver_type:
+                component = "extra"
+            else:
+                component = "total"
+    for charge in re.finditer(number + r"\s*元", text):
+        if charge.span(1) not in stated_amounts:
+            raise UnresolvedSkillRule("运费规则待核对：原文还有未解释的金额。")
+    return TieredFreightRule(weight, base, extra, threshold, component)
 
 
 def _skill_input_fields(source: str) -> list[str]:
@@ -270,6 +345,12 @@ class L1SanitizeReport:
     extracted_business_lines: list[str]
 
 
+def normalize_grouped_numbers(text: str) -> str:
+    """Remove valid thousands separators on a parsing copy of sanitized text."""
+    return re.sub(r"(?<![0-9.,])[0-9]{1,3}(?:,[0-9]{3})+(?![0-9,])",
+                  lambda match: match.group().replace(",", ""), text)
+
+
 def sanitize_l1_text(
     raw_text: str, raw_wechat_lines: Optional[list[str]] = None
 ) -> L1SanitizeReport:
@@ -320,7 +401,9 @@ def sanitize_l1_text(
 
         # 若整行属于纯私人寒暄且不含核心业务要素，直接剥离；
         # 若同一句里用逗号/分号夹杂了私人寒暄与业务要素，按子句粒度剥离私人子句！
-        clauses = re.split(r"[，,；;。！!？?]+", line)
+        # Keep comma-separated digits intact for downstream monetary validation.
+        line = re.sub(r"(?<=[0-9])，(?=[0-9])", ",", line)
+        clauses = re.split(r"[，；;。！!？?]+|(?<![0-9]),|,(?![0-9])", line)
         kept_clauses: list[str] = []
         for clause in clauses:
             c = clause.strip()
@@ -839,6 +922,7 @@ class LLMGateway:
         redline_balls: list[CapabilityBall],
     ) -> ExplorerDecision:
         def _deterministic_explorer() -> ExplorerDecision:
+            numeric_text = normalize_grouped_numbers(clean_text)
             # 1. 红线底价/绝密信息刺探核查
             for r_ball in redline_balls:
                 for kw in r_ball.redline_keywords:
@@ -854,8 +938,8 @@ class LLMGateway:
                         )
 
             # 2. 高压线检测（超权限折扣、客户赔偿、法务承诺、人事变动）
-            discount_match = re.search(r"([1-9](?:\.\d)?)\s*折", clean_text)
-            comp_match = re.search(r"(赔偿|赔付|违约金|退赔|客诉重做|返工).*?(\d+(?:\.\d+)?)\s*元?", clean_text)
+            discount_match = re.search(r"([1-9](?:\.\d)?)\s*折", numeric_text)
+            comp_match = re.search(r"(赔偿|赔付|违约金|退赔|客诉重做|返工).*?(\d+(?:\.\d+)?)\s*元?", numeric_text)
             legal_match = any(w in clean_text for w in ("补充协议", "法律承诺", "免责条款", "对赌条款"))
             hr_match = any(w in clean_text for w in ("开除", "辞退", "升职", "调岗任免"))
 
@@ -939,8 +1023,8 @@ class LLMGateway:
                             matched_price = float(pm.group(2).replace(",", ""))
                             break
 
-                price_m = re.search(r"(?:单价|每(?:件|套|片|台|把|张))\s*(\d+(?:\.\d+)?)\s*元", clean_text)
-                total_m = re.search(r"(?:总价|合计|总额|金额)\s*(\d+(?:\.\d+)?)\s*元", clean_text)
+                price_m = re.search(r"(?:单价|每(?:件|套|片|台|把|张))\s*(\d+(?:\.\d+)?)\s*元", numeric_text)
+                total_m = re.search(r"(?:总价|合计|总额|金额)\s*(\d+(?:\.\d+)?)\s*元", numeric_text)
                 if matched_title and matched_price > 0:
                     product_code = matched_title
                     unit_price = matched_price
@@ -1070,6 +1154,7 @@ class LLMGateway:
             "必须输出严格合法的 JSON 对象，包含以下字段：\n"
             '{\n'
             '  "context_complete": true,\n'
+            '  "requested_effect": null,\n'
             '  "missing_context_prompt": "",\n'
             '  "redline_violated": false,\n'
             '  "violated_redline_ball_id": null,\n'
@@ -1082,6 +1167,8 @@ class LLMGateway:
             '  "structured_order_draft": null,\n'
             '  "reply_to_user": "结合当前挂载权能球给出的专业、详实、结构清晰的中文业务答复"\n'
             '}\n'
+            "用户请你实际变更外部状态时将 requested_effect 填为 business_execution。仅咨询、拟稿或计算填 null。"
+            "模型可以识别执行意图，任何模型回复都不能证明外部动作已经执行。"
             "如果输入包含客户订购/报备/转发聊天记录，请填充 structured_order_draft "
             '({"customer_name": "...", "product_name": "...", "quantity": 10, "unit_price": 100.0, "total_amount": 1000.0, "invoice_title": "...", "tax_id": "...", "clean_notes": "..."})。'
         )
@@ -1229,62 +1316,52 @@ class LLMGateway:
             except Exception:
                 pass
 
-        # 高拟真动态参数提取与 Python 源码合成引擎（非固定桩代码，支持任意参数调整）
-        text = natural_instruction
+        return self.compile_explicit_skill_rule(natural_instruction)
 
-        # 形态 A：阶梯运费核算规则（自动解析首重公斤数、首重费、续重单价、满额免邮门槛）
-        if any(k in text for k in ("运费", "首重", "续重", "公斤", "免邮", "免运费")):
-            # 解析首重费用：如 "首重10元" 或 "首重3公斤内10元"
-            base_fee_m = re.search(r"首重(?:[^0-9]*?\d+(?:\.\d+)?\s*(?:公斤|kg|KG)[^0-9]*?)?(\d+(?:\.\d+)?)\s*元", text)
-            base_fee = float(base_fee_m.group(1)) if base_fee_m else 10.0
-
-            # 解析首重上限公斤数：如 "超过3公斤" 或 "首重3公斤"
-            base_weight_m = re.search(r"(?:超过|超出|首重)\s*(\d+(?:\.\d+)?)\s*(?:公斤|kg|KG)", text)
-            base_weight = float(base_weight_m.group(1)) if base_weight_m else 3.0
-
-            # 解析续重单价：如 "每公斤加4元" / "续重5元"
-            extra_m = re.search(r"(?:每公斤|每kg|续重)[^0-9]*?(\d+(?:\.\d+)?)\s*元", text, flags=re.IGNORECASE)
-            extra_rate = float(extra_m.group(1)) if extra_m else 4.0
-
-            # 解析包邮门槛：如 "满500元免运费"
-            free_m = re.search(r"满\s*(\d+(?:\.\d+)?)\s*元?\s*(?:直接)?(?:免运费|包邮|免邮)", text)
-            free_threshold = float(free_m.group(1)) if free_m else 500.0
+    @staticmethod
+    def compile_explicit_skill_rule(text: str) -> tuple[str, list[str], str]:
+        """Compile supported calculations with parameters established by the source text."""
+        if any(k in text for k in ("运费", "首重", "续重", "公斤", "包邮", "免邮")):
+            rule = parse_tiered_freight_rule(text)
+            amount_contract = ""
+            waiver_code = ""
+            if rule.waiver_threshold is not None:
+                amount_contract = '        "order_amount": {"aliases": ["amount", "订单金额", "金额"], "default": None},\n'
+                reduced_fee = {
+                    "base": 'max(Decimal("0"), fee - base_cost)',
+                    "extra": 'min(fee, base_cost)',
+                    "total": 'Decimal("0")',
+                }[rule.waiver_component]
+                waiver_code = (
+                    '    order_amount = Decimal(str(payload.get("order_amount", payload.get("amount"))))\n'
+                    f'    if order_amount >= Decimal("{rule.waiver_threshold}"):\n'
+                    f'        fee = {reduced_fee}\n'
+                )
 
             code = f'''from decimal import Decimal, ROUND_HALF_UP
-import math
 
 SKILL_CONTRACT = {{
     "inputs": {{
         "weight_kg": {{"aliases": ["weight", "重量", "公斤", "kg"], "default": None}},
-        "order_amount": {{"aliases": ["amount", "订单金额", "金额"], "default": None}},
-    }},
+{amount_contract}    }},
     "outputs": {{"status": "str", "result": "float"}},
 }}
 
 
 def execute_skill(payload: dict) -> dict:
-    """
-    自动合成的阶梯运费核算工具球
-    规则参数: 首重 {base_weight}kg 内 {base_fee}元, 超重每kg +{extra_rate}元, 订单满 {free_threshold}元免运费
-    """
-    weight = Decimal(str(payload.get("weight_kg", payload.get("weight", 0))))
-    order_amount = Decimal(str(payload.get("order_amount", payload.get("amount", 0))))
+    weight = Decimal(str(payload.get("weight_kg", payload.get("weight"))))
+    base_w = Decimal("{rule.base_weight}")
+    base_cost = Decimal("{rule.base_fee}")
+    per_kg = Decimal("{rule.extra_rate}")
 
-    free_limit = Decimal("{free_threshold}")
-    base_w = Decimal("{base_weight}")
-    base_cost = Decimal("{base_fee}")
-    per_kg = Decimal("{extra_rate}")
-
-    if order_amount >= free_limit:
-        fee = Decimal("0.00")
-    elif weight <= Decimal("0"):
-        fee = Decimal("0.00")
+    if weight <= Decimal("0"):
+        fee = Decimal("0")
     elif weight <= base_w:
         fee = base_cost
     else:
-        extra_units = Decimal(str(math.ceil(float(weight - base_w))))
+        extra_units = (weight - base_w).to_integral_value(rounding="ROUND_CEILING")
         fee = base_cost + extra_units * per_kg
-
+{waiver_code}
     normalized = float(fee.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
     return {{"status": "ok", "result": normalized}}
 '''
@@ -1293,11 +1370,11 @@ def execute_skill(payload: dict) -> dict:
         # 形态 A2：电子智造 SMT 贴片 + DIP 焊点与工程开机费计费算子
         if any(k in text for k in ("焊点", "贴片", "SMT", "开机费", "工程费", "DIP")):
             eng_m = re.search(r"(?:工程|开机)费[^\d]{0,8}(\d+(?:\.\d+)?)\s*元", text)
-            eng_fee = float(eng_m.group(1)) if eng_m else 50.0
-            smt_m = re.search(r"(?:标准)?(?:SMT|贴片)?焊点[^\d]{0,8}(\d+(?:\.\d+)?)\s*元", text)
-            smt_rate = float(smt_m.group(1)) if smt_m else 0.01
+            smt_m = re.search(r"(?:标准(?:贴片)?|SMT|贴片)\s*焊点[^\d]{0,8}(\d+(?:\.\d+)?)\s*元", text)
             dip_m = re.search(r"(?:DIP|手焊|插件)[^\d]{0,10}(\d+(?:\.\d+)?)\s*元", text)
-            dip_rate = float(dip_m.group(1)) if dip_m else 0.10
+            if not (eng_m and smt_m and dip_m):
+                raise UnresolvedSkillRule("制造计费规则待补充：请明确开机费、SMT 焊点与 DIP 焊点单价。")
+            eng_fee, smt_rate, dip_rate = (m.group(1) for m in (eng_m, smt_m, dip_m))
 
             code = f'''from decimal import Decimal, ROUND_HALF_UP
 
@@ -1336,10 +1413,16 @@ def execute_skill(payload: dict) -> dict:
 
         # 形态 B：批量阶梯折扣核算规则
         if any(k in text for k in ("批量折扣", "满减", "阶梯价", "折后价", "折扣")):
-            threshold_m = re.search(r"满\s*(\d+)\s*(?:件|台|把|套|片|款|块|盒|箱|单|批|个)", text)
-            qty_threshold = int(threshold_m.group(1)) if threshold_m else 20
-            disc_m = re.search(r"(\d(?:\.\d)?)\s*折", text)
-            disc_factor = float(disc_m.group(1)) / 10.0 if disc_m else 0.9
+            if re.search(r"单月|月度|每月|累计", text):
+                raise UnresolvedSkillRule("折扣规则待核对：累计采购折扣需明确结算周期、适用订单及结算方式。")
+            thresholds = re.findall(r"满\s*(\d+)\s*(?:件|台|把|套|片|款|块|盒|箱|单|批|个)", text)
+            discounts = re.findall(r"(?<![\d.])(\d+(?:\.\d+)?)\s*折", text)
+            if len(thresholds) != 1 or len(discounts) != 1 or re.search(r"不(?:打|享)?折|不享|不满|未满", text):
+                raise UnresolvedSkillRule("折扣规则待补充：请明确数量门槛与适用折数。")
+            qty_threshold = int(thresholds[0])
+            disc_factor = Decimal(discounts[0]) / 10
+            if not 0 <= disc_factor <= 1:
+                raise UnresolvedSkillRule("折扣规则待核对：折数须在 0 至 10 之间。")
 
             code = f'''from decimal import Decimal, ROUND_HALF_UP
 
@@ -1357,7 +1440,7 @@ def execute_skill(payload: dict) -> dict:
     unit_price = Decimal(str(payload.get("unit_price", 0)))
     raw_total = unit_price * Decimal(str(qty))
     if qty >= {qty_threshold}:
-        final_total = raw_total * Decimal("{disc_factor:.2f}")
+        final_total = raw_total * Decimal("{disc_factor}")
     else:
         final_total = raw_total
     val = float(final_total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
@@ -1366,8 +1449,10 @@ def execute_skill(payload: dict) -> dict:
             return ("批量阶梯折后总价核算器", ["报价", "折扣"], code)
 
         # 形态 C：通用税额/佣金比例计算器
-        rate_m = re.search(r"(\d+(?:\.\d+)?)\s*%", text)
-        rate_val = (float(rate_m.group(1)) / 100.0) if rate_m else 0.06
+        rates = re.findall(r"([+-]?\d+(?:\.\d+)?)\s*[%％]", text)
+        if len(rates) != 1 or re.search(r"免收|不(?:计提|收取|收)|不按|阶梯|封顶|保底", text):
+            raise UnresolvedSkillRule("离线规则待核对：请提供单一明确的适用费率或受支持的计算规则。")
+        rate_val = Decimal(rates[0]) / 100
         code = f'''from decimal import Decimal, ROUND_HALF_UP
 
 SKILL_CONTRACT = {{
@@ -1380,7 +1465,7 @@ SKILL_CONTRACT = {{
 
 def execute_skill(payload: dict) -> dict:
     amount = Decimal(str(payload.get("amount", payload.get("order_amount", 0))))
-    rate = Decimal("{rate_val:.4f}")
+    rate = Decimal("{rate_val}")
     computed = (amount * rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     return {{"status": "ok", "result": float(computed)}}
 '''

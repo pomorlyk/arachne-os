@@ -175,9 +175,21 @@ class HotStateStore:
             return [SpiderNode.model_validate_json(r.payload_json) for r in rows]
 
     async def upsert_ticket(self, ticket: WorkTicket) -> None:
-        require_ticket_claim(ticket)
         async with self._write_lock:
             async with self._session_factory() as session:
+                previous = await session.get(ORMWorkTicket, ticket.ticket_id)
+                if previous is not None:
+                    original = WorkTicket.model_validate_json(previous.payload_json)
+                    request = original.sanitized_payload
+                    if request.get("requested_effect") == "business_execution":
+                        incoming = ticket.sanitized_payload
+                        if incoming.get("requested_effect") != request["requested_effect"]:
+                            raise ValueError("Cannot downgrade a recorded execution request")
+                        if request.get("subject_ref") and incoming.get("subject_ref") != request["subject_ref"]:
+                            raise ValueError("Cannot rebind the subject of an execution request")
+                        if ticket.initiator_id != original.initiator_id:
+                            raise ValueError("Cannot replace the requester of an execution request")
+                require_ticket_claim(ticket)
                 row = ORMWorkTicket(
                     ticket_id=ticket.ticket_id,
                     subtree_root_id=ticket.subtree_root_id,

@@ -59,7 +59,7 @@ async def _list_evidence_followups(request: Request, rt):
         if parent is not None and (
             account.user_id == parent.initiator_id or assigned_reviewer(rt, child, parent, account)
         ):
-            view = followup_view(child)
+            view = followup_view(child, parent)
             view["can_resolve"] = (
                 view["status"] == "OPEN" and view["subject_ref"] is not None
                 and assigned_reviewer(rt, child, parent, account)

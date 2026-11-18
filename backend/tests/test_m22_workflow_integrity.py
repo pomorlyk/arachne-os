@@ -96,7 +96,9 @@ async def test_order_linkage_survives_restore_without_unrelated_order_bypass(tmp
         wrong = await spider.process_inbound_turn('emp_chen', 'COPILOT', f"帮我给赵总立刻发货，订单号{draft['order_id']}")
         assert wrong['ticket'].status == 'PENDING_CONTEXT'
         linked = await spider.process_inbound_turn('emp_chen', 'COPILOT', f"帮我给{draft['customer_name']}立刻发货，订单号{draft['order_id']}")
-        assert linked['ticket'].status != 'PENDING_CONTEXT'
+        assert linked['ticket'].status == 'PENDING_CONTEXT'
+        assert '已核验订单号' not in linked['ticket'].sanitized_payload['gaps']
+        assert '执行回执' in linked['ticket'].sanitized_payload['gaps']
     finally:
         await pulse.drain_background_tasks()
         await store.close()
@@ -346,6 +348,7 @@ async def test_legal_commitment_routes_to_legal_review_blackbox_and_completes(tm
         )
         assert submitted['accepted'] is True
         assert submitted['ticket'].status == 'COMPLETED'
+        assert submitted['ticket'].sanitized_payload['claim_decision']['kind'] == 'legal_review_recorded'
         assert any(r.event_kind == 'LEGAL_BLACKBOX_REVIEWED' for r in vault.read_records())
     finally:
         await store.close()
