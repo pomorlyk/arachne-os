@@ -1,3 +1,5 @@
+from hashlib import sha256
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -47,6 +49,55 @@ def test_wecom_command_uses_the_same_subject_bound_followup(tmp_path):
         assert child["gap_code"] == "BUSINESS_EVIDENCE" and child["subject_ref"] == "EQ-448"
         ticket = client.portal.call(client.app.state.runtime.hot_store.get_ticket, child["parent_ticket_id"])
         assert ticket.initiator_id == "emp_chen" and ticket.status == "PENDING_CONTEXT"
+
+
+@pytest.mark.parametrize(("subject", "unrelated"), [("望远镜甲07", "望远镜乙07"), ("00448", "448")])
+def test_imported_subject_keys_are_exact_across_chat_wecom_and_supplement(tmp_path, subject, unrelated):
+    with TestClient(create_app(_settings(tmp_path))) as client:
+        rt = client.app.state.runtime
+        employee = _login(client, "emp_chen")
+        reviewer = _login(client, "leader_li")
+        manager = _login(client, "mgr_zhang")
+        target = rt.containers.get_profile("emp_chen").slot_id
+        table = f"instrument_id,instrument_name,focus_error_mm\n{subject},North telescope,0.4\n"
+        document_ref = "sha256:" + sha256(table.strip().encode()).hexdigest()
+        ingest = client.post("/api/v1/ingest/document", headers=manager, json={
+            "doc_title": "Observatory telescope calibration log",
+            "doc_format": "CSV",
+            "raw_content": table,
+            "target_slot_id": target,
+            "auto_forge_query_skill": False,
+        })
+        assert ingest.status_code == 200, ingest.text
+        [ball_id] = [ball["ball_id"] for ball in ingest.json()["created_balls"] if ball["ball_type"] == "DATA"]
+
+        request = {"content": "请将观测改到周四。", "requested_effect": "business_execution"}
+        for invalid in (f" {subject}", f"{subject} ", f"{subject}/a", f"{subject}:a", "Z" * 65):
+            assert client.post("/api/v1/chat/message", headers=employee,
+                               json={**request, "subject_ref": invalid}).status_code == 422
+        for candidate, expected in ((subject, [ball_id]), (unrelated, []), (document_ref, [ball_id])):
+            response = client.post("/api/v1/chat/message", headers=employee,
+                                   json={**request, "subject_ref": candidate})
+            assert response.status_code == 200, response.text
+            payload = response.json()
+            assert payload["evidence_followup"]["subject_ref"] == candidate
+            assert payload["ticket"]["sanitized_payload"]["verification_run"]["source_refs"] == expected
+
+        before_wecom = {child["followup_id"] for child in _queue(client, reviewer)}
+        client.portal.call(rt.wecom._inbound_handler, "emp_chen", f"/execute {subject}\n{request['content']}", "SINGLE")
+        [child] = [item for item in _queue(client, reviewer) if item["followup_id"] not in before_wecom]
+        assert child["subject_ref"] == subject
+
+        response = client.post("/api/v1/chat/message", headers=employee, json=request)
+        assert response.status_code == 200, response.text
+        waiting = response.json()["evidence_followup"]
+        identify = f"/api/v1/evidence-followups/{waiting['followup_id']}/identify"
+        assert client.post(identify, headers=employee, json={"subject_ref": f"{subject} "}).status_code == 422
+        supplemented = client.post(identify, headers=employee, json={"subject_ref": subject})
+        assert supplemented.status_code == 200, supplemented.text
+        assert supplemented.json()["subject_ref"] == subject
+        parent = client.portal.call(rt.hot_store.get_ticket, waiting["parent_ticket_id"])
+        assert parent.sanitized_payload["verification_run"]["source_refs"] == [ball_id]
 
 
 def test_model_proposed_effect_adds_obligations_on_plain_chat(tmp_path, monkeypatch):

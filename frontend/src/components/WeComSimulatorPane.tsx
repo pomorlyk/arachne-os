@@ -51,6 +51,8 @@ const BOT_LABEL_MAP: Record<FacadeBotType, string> = {
   BOARD_INSIDER: "经营参考",
 };
 
+const SUBJECT_REF_PATTERN = String.raw`[\p{L}\p{N}][\p{L}\p{N}_\-]{1,63}|sha256:[0-9a-f]{64}`;
+
 type EvidenceSourceKind = "DATA_BALL" | "VERIFIED_ORDER_TICKET";
 
 const SOURCE_LABELS: Record<EvidenceSourceKind, string> = {
@@ -312,7 +314,7 @@ export const WeComSimulatorPane: React.FC<Props> = ({
     setSubmitting(true);
     setActionError(null);
     try {
-      const result = await onSendChat(chatInput.trim(), undefined, undefined, requestExecution ? { requested_effect: "business_execution", ...(executionSubject.trim() ? {subject_ref: executionSubject.trim()} : {}) } : undefined);
+      const result = await onSendChat(chatInput.trim(), undefined, undefined, requestExecution ? { requested_effect: "business_execution", ...(executionSubject ? {subject_ref: executionSubject} : {}) } : undefined);
       setLatestTicket(result?.ticket ?? null);
       setLatestFollowupId(result?.evidence_followup?.followup_id ?? null);
       await loadFollowups();
@@ -528,7 +530,7 @@ export const WeComSimulatorPane: React.FC<Props> = ({
             {item.superseded_by && <div>已由待办 {item.superseded_by} 替代</div>}
             {item.supplements_followup_id && <div>补充待办：{item.supplements_followup_id}</div>}
             {item.result && <div>证据结果：{item.result.outcome ?? "未提供"} · {item.result.reason ?? ""} {item.result.source_kind ?? ""} {item.result.source_fingerprint ?? ""} {item.result.reviewed_at ?? ""}</div>}
-            {item.can_identify && <form onSubmit={async e => { e.preventDefault(); const subject_ref = subjects[item.followup_id]?.trim(); if (!subject_ref) return; try { const response = await authFetch(`${API_BASE}/api/v1/evidence-followups/${encodeURIComponent(item.followup_id)}/identify`, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({subject_ref})}); if (!response.ok) { const data = await response.json().catch(() => ({})); throw new Error(String(data.detail ?? "提供对象标识失败")); } await loadFollowups(); } catch (error) { setFollowupError(error instanceof Error ? error.message : "提供对象标识失败"); } }} className="flex flex-wrap gap-2"><input aria-label="对象标识" placeholder="填写待核验的对象标识" className="bg-[#282a2c]" value={subjects[item.followup_id] ?? ""} onChange={e => setSubjects({...subjects, [item.followup_id]: e.target.value})} /><button type="submit">提供对象标识</button></form>}
+            {item.can_identify && <form onSubmit={async e => { e.preventDefault(); const subject_ref = subjects[item.followup_id]; if (!subject_ref) return; try { const response = await authFetch(`${API_BASE}/api/v1/evidence-followups/${encodeURIComponent(item.followup_id)}/identify`, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({subject_ref})}); if (!response.ok) { const data = await response.json().catch(() => ({})); throw new Error(String(data.detail ?? "提供对象标识失败")); } await loadFollowups(); } catch (error) { setFollowupError(error instanceof Error ? error.message : "提供对象标识失败"); } }} className="flex flex-wrap gap-2"><input required pattern={SUBJECT_REF_PATTERN} title="填写 2–64 位字母、数字、下划线或连字符，或填写 SHA-256 指纹" aria-label="对象标识" placeholder="填写待核验的对象标识" className="bg-[#282a2c]" value={subjects[item.followup_id] ?? ""} onChange={e => setSubjects({...subjects, [item.followup_id]: e.target.value})} /><button type="submit">提供对象标识</button></form>}
             {item.can_resolve && selectedKind && <form onSubmit={async e => {
               e.preventDefault();
               if (!input?.source_ref.trim()) return;
@@ -941,7 +943,7 @@ export const WeComSimulatorPane: React.FC<Props> = ({
 
           <div className="flex flex-wrap items-center gap-2 mb-2 text-xs text-[#9aa0a6]">
             <label><input type="checkbox" checked={requestExecution} onChange={e => setRequestExecution(e.target.checked)} /> 申请执行</label>
-            {requestExecution && <><input aria-label="事项标识（可选）" placeholder="事项标识（可选）" value={executionSubject} onChange={e => setExecutionSubject(e.target.value)} className="bg-[#131314] border border-[#3c4043] rounded px-2 py-1" /><span>仅提交申请，执行仍需授权和必要证据。</span></>}
+            {requestExecution && <><input pattern={SUBJECT_REF_PATTERN} title="填写 2–64 位字母、数字、下划线或连字符，或填写 SHA-256 指纹" aria-label="事项标识（可选）" placeholder="事项标识（可选）" value={executionSubject} onChange={e => setExecutionSubject(e.target.value)} className="bg-[#131314] border border-[#3c4043] rounded px-2 py-1" /><span>仅提交申请，执行仍需授权和必要证据。</span></>}
           </div>
           <form onSubmit={handleSend} className="flex items-end gap-2">
             <textarea

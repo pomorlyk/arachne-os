@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from core.security import get_authenticated_account
 from swarm.evidence_followup import (
@@ -30,7 +30,14 @@ class EvidenceSourceRequest(BaseModel):
 class EvidenceSubjectRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    subject_ref: str = Field(pattern="^" + SUBJECT_REF.pattern.removesuffix(r"\Z") + "$")
+    subject_ref: str = Field(min_length=2, max_length=71)
+
+    @field_validator("subject_ref")
+    @classmethod
+    def validate_subject_ref(cls, value: str) -> str:
+        if not SUBJECT_REF.fullmatch(value):
+            raise ValueError("事项编号仅支持字母、数字、下划线、连字符或 SHA-256 指纹")
+        return value
 
 
 def _account(request: Request):

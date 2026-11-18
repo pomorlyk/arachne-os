@@ -35,7 +35,7 @@ from core.schemas import (
 from database import HotStateStore
 from swarm.edge_audit_relay import EdgeAuditRelay
 from swarm.order_evidence import order_gaps, price_evidence
-from swarm.evidence_followup import schedule_evidence_followup
+from swarm.evidence_followup import ORDER_SUBJECT_REF, schedule_evidence_followup
 from swarm.pulse_bus import PulseBus
 
 ShadowTrialHook = Callable[[str, str, bool], Coroutine[Any, Any, None]]
@@ -460,7 +460,7 @@ class SpiderNetwork:
         has_forwarded = bool(order_source)
         source_refs = set(re.findall(r"(?<![A-Za-z0-9_-])ORD-[A-Za-z0-9_-]+", l1_report.clean_text))
         source_refs.update(re.findall(
-            r"(?:事项(?:编号|标识)|工单(?:编号|号)|订单(?:编号|号)|设备编号)\s*[:：]?\s*([A-Za-z][A-Za-z0-9_-]+)",
+            r"(?:事项(?:编号|标识)|工单(?:编号|号)|订单(?:编号|号)|设备编号)\s*[:：]?\s*([A-Za-z][A-Za-z0-9_-]+)(?![\w:-])",
             l1_report.clean_text,
         ))
         if subject_ref:
@@ -469,7 +469,8 @@ class SpiderNetwork:
         bound_subject = next(iter(source_refs)) if len(source_refs) == 1 else None
         matched_order = None
         if not conflicting_subject:
-            lookup_text = f"{l1_report.clean_text} {subject_ref}" if subject_ref else l1_report.clean_text
+            order_ref = subject_ref if subject_ref and ORDER_SUBJECT_REF.fullmatch(subject_ref) else None
+            lookup_text = f"{l1_report.clean_text} {order_ref}" if order_ref else l1_report.clean_text
             matched_order = await self._matching_verified_order(sender_id, slot_id, lookup_text)
         has_prior_order = matched_order is not None
 

@@ -13,7 +13,8 @@ from swarm.readonly_verifier import allowed_source_kinds, check_workspace_eviden
 
 
 FOLLOWUP_KEY = "evidence_followup"
-SUBJECT_REF = re.compile(r"(?:[A-Za-z][A-Za-z0-9_-]{1,63}|sha256:[0-9a-f]{64})\Z")
+SUBJECT_REF = re.compile(r"\A(?:[^\W_][\w-]{1,63}|sha256:[0-9a-f]{64})\Z")
+ORDER_SUBJECT_REF = re.compile(r"\A(?:[A-Za-z][A-Za-z0-9_-]{1,63}|sha256:[0-9a-f]{64})\Z")
 GAP_CODE = re.compile(r"[A-Z][A-Z_0-9]{1,63}\Z")
 REVIEWER_ROLES = {"leader", "manager", "boss"}
 
@@ -108,6 +109,11 @@ def _current_request(detail, parent):
     return bound is None or bound == _parent_revision(parent)
 
 
+def _valid_gap_subject(subject_ref: str, gap_code: str) -> bool:
+    pattern = SUBJECT_REF if "DATA_BALL" in allowed_source_kinds(gap_code) else ORDER_SUBJECT_REF
+    return pattern.fullmatch(subject_ref) is not None
+
+
 def followup_view(ticket: WorkTicket, parent: WorkTicket | None = None) -> dict[str, Any]:
     detail = _details(ticket)
     accepted_kinds = allowed_source_kinds(detail.get("gap_code"))
@@ -154,8 +160,7 @@ async def schedule_evidence_followup(
     """Assign one scoped verification request per parent, gap, and stable subject."""
     if parent.status != "PENDING_CONTEXT" or not GAP_CODE.fullmatch(gap_code):
         return None
-    stable_ref = (subject_ref or "").strip()
-    stable_ref = stable_ref if SUBJECT_REF.fullmatch(stable_ref) else None
+    stable_ref = subject_ref if subject_ref and _valid_gap_subject(subject_ref, gap_code) else None
     if await hot_store.get_ticket(parent.ticket_id) != parent:
         return None
     revision = _parent_revision(parent)
@@ -250,7 +255,7 @@ async def supplement_subject(rt, child, parent, account, subject_ref: str) -> di
     if account.user_id != parent.initiator_id:
         raise PermissionError("仅原工单发起人可以声明对应的补充事项标识")
     detail = _details(child)
-    if child.status != "OPEN" or detail.get("subject_ref") or not SUBJECT_REF.fullmatch(subject_ref):
+    if child.status != "OPEN" or detail.get("subject_ref") or not _valid_gap_subject(subject_ref, detail["gap_code"]):
         raise EvidenceConflict("该工单无法接受此补充事项标识")
     if not _current_request(detail, parent):
         raise EvidenceConflict("原工单依据已变更，请重新派发补查")

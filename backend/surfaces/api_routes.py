@@ -427,10 +427,12 @@ class ChatMessageRequest(BaseModel):
     content: str = ""
     raw_wechat_forward: list[str] = Field(default_factory=list)
     requested_effect: Literal["business_execution"] | None = None
-    subject_ref: str | None = Field(default=None, pattern="^" + SUBJECT_REF.pattern.removesuffix(r"\Z") + "$")
+    subject_ref: str | None = Field(default=None, min_length=2, max_length=71)
 
     @model_validator(mode="after")
     def validate_execution_request(self):
+        if self.subject_ref is not None and not SUBJECT_REF.fullmatch(self.subject_ref):
+            raise ValueError("事项编号仅支持字母、数字、下划线、连字符或 SHA-256 指纹")
         if self.subject_ref is not None and self.requested_effect is None:
             raise ValueError("事项编号需要与执行申请一起提交")
         if self.requested_effect and not (self.content.strip() or any(line.strip() for line in self.raw_wechat_forward)):
