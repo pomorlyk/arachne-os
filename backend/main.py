@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 import json
+from types import SimpleNamespace
 from urllib.parse import urlencode
 from typing import AsyncIterator
 
 from fastapi import FastAPI, Request, HTTPException
-from core.security import get_authenticated_account, authorize_operation, authorize_view, require_self_or_roles
+from core.security import get_authenticated_account, authorize_operation, authorize_view, require_self_or_roles, require_roles
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -85,7 +86,82 @@ def create_app(custom_settings: ArachneSettings | None = None) -> FastAPI:
             return
         account = get_authenticated_account(request)
         if account is None:
+            # Demo mode (enforce_bearer_auth=False without Bearer header):
+            # When explicit identity fields or role_view are supplied, validate consistency,
+            # reject disabled/handed-over accounts, and enforce view & operation RBAC.
+            rt = request.app.state.runtime
+            explicit_ids: list[str] = []
+            explicit_roles: list[str] = []
+            for key, value in request.query_params.multi_items():
+                val = value.strip()
+                if key == "user_id" and val:
+                    explicit_ids.append(val)
+                elif key == "role_view" and val:
+                    explicit_roles.append(val)
+            if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+                raw_body = await request.body()
+                if raw_body:
+                    try:
+                        parsed = json.loads(raw_body)
+                    except (ValueError, UnicodeDecodeError):
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        role = parsed.get("role_view")
+                        if isinstance(role, str) and role.strip():
+                            explicit_roles.append(role.strip())
+                        for name in _SPOOF_IDENTITY_FIELDS:
+                            val = parsed.get(name)
+                            if isinstance(val, str) and val.strip():
+                                explicit_ids.append(val.strip())
+
+            unique_ids = set(explicit_ids)
+            if len(unique_ids) > 1:
+                raise HTTPException(status_code=403, detail="请求携带了相互冲突的账号身份字段，拒绝伪造访问")
+            unique_roles = set(explicit_roles)
+            if len(unique_roles) > 1:
+                raise HTTPException(status_code=403, detail="请求携带了相互冲突的视图角色声明")
+
+            if explicit_ids:
+                claimed_uid = explicit_ids[0]
+                meta = rt.auth_custody.account_directory.get(claimed_uid)
+                try:
+                    prof = rt.containers.get_profile(claimed_uid)
+                except KeyError:
+                    prof = None
+                if claimed_uid.endswith("_disabled") or (
+                    meta is not None and (meta.get("_disabled") or meta.get("is_active") is False)
+                ):
+                    raise HTTPException(status_code=403, detail=f"账号 {claimed_uid} 已停用或交接封存，禁止访问")
+                if meta is not None or prof is not None:
+                    claimed_role = (meta or {}).get("role_view") or (
+                        prof.role_view if prof is not None else "employee"
+                    )
+                    claimed_account = SimpleNamespace(
+                        user_id=claimed_uid,
+                        role_view=claimed_role,
+                        is_active=True,
+                    )
+                    request.state.demo_claimed_account = claimed_account
+                    authorize_operation(request, demo_mode=True)
+                    if explicit_roles:
+                        authorize_view(claimed_account, explicit_roles[0])
             return
+        if (
+            path.rstrip("/") == "/api/v1/custody/handover"
+            and request.method == "POST"
+            and account.role_view not in ("leader", "manager", "boss")
+        ):
+            meta = request.app.state.runtime.auth_custody.account_directory.get(
+                account.user_id, {}
+            )
+            leave = meta.get("_leave_delegation")
+            if (
+                not meta.get("_disabled")
+                and meta.get("is_active") is not False
+                and isinstance(leave, dict)
+                and leave.get("slot_id")
+            ):
+                await request.body()
         authorize_operation(request)
         for key, value in request.query_params.multi_items():
             if key == "role_view":
@@ -145,7 +221,12 @@ def create_app(custom_settings: ArachneSettings | None = None) -> FastAPI:
                 return JSONResponse(status_code=503, content={"detail": "服务尚未初始化"})
             return await call_next(request)
         path = request.url.path
-        if path in {"/api/v1/auth/login", "/api/v1/auth/logout"}:
+        if path.rstrip("/") in {
+            "/api/v1/auth/login",
+            "/api/v1/auth/logout",
+            "/api/v1/llm/config",
+            "/api/v1/llm/probe",
+        }:
             try:
                 if hasattr(rt, "_transactions"):
                     async with rt._transactions.lock:
@@ -163,7 +244,12 @@ def create_app(custom_settings: ArachneSettings | None = None) -> FastAPI:
             try:
                 async with rt.mutation_scope(precheck=lambda: prepare_authorized_request(request)) as mutation:
                     response = await call_next(request)
-                    if response.status_code >= 400:
+                    preserve_commit = (
+                        path.rstrip("/") == "/api/v1/human-tool/submit"
+                        and response.status_code == 422
+                        and getattr(request.state, "preserve_human_tool_422_commit", False) is True
+                    )
+                    if response.status_code >= 400 and not preserve_commit:
                         mutation.rollback = True
                     return response
             except HTTPException as exc:

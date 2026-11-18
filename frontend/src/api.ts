@@ -15,6 +15,9 @@ import {
   LifecycleActionResponse,
   LifecycleCatalogResponse,
   LifecycleHealthScanResponse,
+  LLMProbeResponse,
+  LLMRuntimeConfigPayload,
+  LLMRuntimeConfigResponse,
   LLMTelemetrySnapshot,
   MissionPresetItem,
   MissionsHistoryResponse,
@@ -48,8 +51,64 @@ export function invalidateAuthentication(): void {
   authInvalidationListeners.forEach(listener => listener());
 }
 export const AUTH_TOKEN_STORAGE_KEY = "arachne_auth_token_v1";
+export const AUTH_TOKEN_POOL_STORAGE_KEY = "arachne_auth_token_pool_v1";
 
 let memoryAuthToken: string | null = null;
+let lastAuthenticatedUserId: string | null = null;
+const memoryTokenPool: Record<string, string> = {};
+
+export function getStoredTokenPool(): Record<string, string> {
+  const pool: Record<string, string> = { ...memoryTokenPool };
+  try {
+    if (typeof localStorage !== "undefined") {
+      const raw = localStorage.getItem(AUTH_TOKEN_POOL_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          for (const [k, v] of Object.entries(parsed)) {
+            if (typeof v === "string" && v.trim()) {
+              pool[k] = v.trim();
+              memoryTokenPool[k] = v.trim();
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore storage access failures
+  }
+  return pool;
+}
+
+export function saveAccountTokenToPool(userId: string, token: string): void {
+  if (!userId || !token?.trim()) return;
+  const clean = token.trim();
+  lastAuthenticatedUserId = userId;
+  memoryTokenPool[userId] = clean;
+  try {
+    if (typeof localStorage !== "undefined") {
+      const pool = getStoredTokenPool();
+      pool[userId] = clean;
+      localStorage.setItem(AUTH_TOKEN_POOL_STORAGE_KEY, JSON.stringify(pool));
+    }
+  } catch {
+    // Ignore storage access failures
+  }
+}
+
+export function removeAccountTokenFromPool(userId: string): void {
+  if (!userId) return;
+  delete memoryTokenPool[userId];
+  try {
+    if (typeof localStorage !== "undefined") {
+      const pool = getStoredTokenPool();
+      delete pool[userId];
+      localStorage.setItem(AUTH_TOKEN_POOL_STORAGE_KEY, JSON.stringify(pool));
+    }
+  } catch {
+    // Ignore storage access failures
+  }
+}
 
 export function getStoredAuthToken(): string | null {
   if (memoryAuthToken) {
@@ -83,6 +142,41 @@ export function setStoredAuthToken(token: string | null): void {
   } catch {
     // Ignore storage access failures in headless/Node environments
   }
+}
+
+/** Best-effort extraction of user_id from a JWT token payload for token pool sync. */
+function tryExtractUserIdFromToken(token: string): string | null {
+  try {
+    const parts = token.split(".");
+    if (parts.length < 2) return null;
+    const payload = JSON.parse(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")));
+    return typeof payload?.user_id === "string" ? payload.user_id
+      : typeof payload?.sub === "string" ? payload.sub
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** After token rotation, sync the new token into the pool if a user_id is available. */
+function handleTokenRotation(newToken: string): void {
+  const previousToken = getStoredAuthToken();
+  let matchedUserId: string | null = null;
+  if (previousToken) {
+    const pool = getStoredTokenPool();
+    for (const [uid, tok] of Object.entries(pool)) {
+      if (tok === previousToken) {
+        matchedUserId = uid;
+        break;
+      }
+    }
+  }
+  setStoredAuthToken(newToken);
+  const userId =
+    matchedUserId ||
+    tryExtractUserIdFromToken(newToken) ||
+    lastAuthenticatedUserId;
+  if (userId) saveAccountTokenToPool(userId, newToken);
 }
 
 export function buildAuthHeaders(extra?: HeadersInit): Record<string, string> {
@@ -125,8 +219,17 @@ export async function authFetch(
   }
   if (!res.ok && !allowHttpErrors) {
     const error = await res.clone().json().catch(() => ({}));
-    const detail = typeof error.detail === "string" ? error.detail : JSON.stringify(error.detail ?? "请求失败");
-    throw new ApiError(`${detail} (HTTP ${res.status})`, res.status);
+    let detail = "请求未能完成，请稍后重试。";
+    if (typeof error.detail === "string" && error.detail.trim()) {
+      detail = error.detail.trim();
+    } else if (Array.isArray(error.detail) && error.detail.length > 0) {
+      detail = error.detail
+        .map((item: { msg?: string }) => item?.msg || "输入格式不匹配")
+        .join("；");
+    } else if (typeof error.message === "string" && error.message.trim()) {
+      detail = error.message.trim();
+    }
+    throw new ApiError(detail, res.status);
   }
   return res;
 }
@@ -135,6 +238,10 @@ export async function fetchCurrentAccount(): Promise<AccountDirectoryEntry> {
   const res = await authFetch(`${API_BASE}/api/v1/auth/me`);
   const data = await res.json();
   if (!data.account?.user_id || !data.account?.role_view) throw new Error("登录身份响应不完整，请重试。");
+  const currentToken = getStoredAuthToken();
+  if (currentToken) {
+    saveAccountTokenToPool(data.account.user_id, currentToken);
+  }
   return data.account;
 }
 
@@ -468,7 +575,7 @@ export async function decomposeOrSplitBalls(params: {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || "拆球/细胞分裂执行失败");
+    throw new Error(err.detail || "能力模块拆分执行失败");
   }
   return res.json();
 }
@@ -521,7 +628,7 @@ export async function executeDagMission(params: {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || "跨部门 DAG 联合作战执行失败");
+    throw new Error(err.detail || "跨部门协同任务执行失败");
   }
   return res.json();
 }
@@ -543,7 +650,7 @@ export async function runAdversarialDebate(params: {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || "双工位对抗辩论执行失败");
+    throw new Error(err.detail || "多岗位联合会审执行失败");
   }
   return res.json();
 }
@@ -553,7 +660,7 @@ export async function fetchMissionsHistory(): Promise<
 > {
   const res = await authFetch(`${API_BASE}/api/v1/missions/history`);
   if (!res.ok) {
-    throw new Error(`获取战役与辩论历史失败: ${res.status}`);
+    throw new Error(`获取协同与会审历史失败: ${res.status}`);
   }
   return res.json();
 }
@@ -577,7 +684,7 @@ export async function stressTestSkillInCrucible(params: {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || "技能球红蓝对抗自愈执行失败");
+    throw new Error(err.detail || "业务工具压力验证执行失败");
   }
   return res.json();
 }
@@ -596,7 +703,7 @@ export async function runRedlinePenetrationAudit(params: {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || "工位红线穿刺压力审计执行失败");
+    throw new Error(err.detail || "岗位合规边界审计执行失败");
   }
   return res.json();
 }
@@ -606,7 +713,7 @@ export async function fetchCrucibleReports(): Promise<
 > {
   const res = await authFetch(`${API_BASE}/api/v1/crucible/reports`);
   if (!res.ok) {
-    throw new Error(`获取红蓝对抗与穿刺报告失败: ${res.status}`);
+    throw new Error(`获取质量与合规审计报告失败: ${res.status}`);
   }
   return res.json();
 }
@@ -641,7 +748,7 @@ export async function ingestEnterpriseDocument(params: {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || "企业文档/台账深度吞噬执行失败");
+    throw new Error(err.detail || "企业文档与台账解析导入失败");
   }
   return res.json();
 }
@@ -788,6 +895,12 @@ export async function restoreArchivedModule(params: {
   actor_user_id: string;
   ball_id: string;
   target_slot_id?: string;
+  independent_approval?: boolean;
+  approved_source_hash?: string;
+  independent_samples?: Array<
+    | { input_payload: Record<string, unknown>; expected_output: unknown }
+    | { input?: string; output?: string; [key: string]: unknown }
+  >;
 }): Promise<LifecycleActionResponse> {
   const res = await authFetch(`${API_BASE}/api/v1/lifecycle/restore`, {
     method: "POST",
@@ -824,7 +937,11 @@ export async function resetToEmptyShell(params: {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "重置空壳失败");
   }
-  return res.json();
+  const data = await res.json();
+  if (typeof data?.token === "string" && data.token) {
+    handleTokenRotation(data.token);
+  }
+  return data;
 }
 
 export async function scoutOrganizationStructure(params: {
@@ -840,7 +957,11 @@ export async function scoutOrganizationStructure(params: {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "火把探路失败");
   }
-  return res.json();
+  const data = await res.json();
+  if (typeof data?.token === "string" && data.token) {
+    handleTokenRotation(data.token);
+  }
+  return data;
 }
 
 export async function plantTorchAndWeave(params: {
@@ -856,7 +977,11 @@ export async function plantTorchAndWeave(params: {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "插火把照亮并织网失败");
   }
-  return res.json();
+  const data = await res.json();
+  if (typeof data?.token === "string" && data.token) {
+    handleTokenRotation(data.token);
+  }
+  return data;
 }
 
 export async function provisionAccountPassword(
@@ -929,8 +1054,8 @@ export async function toggleSpiderNodeLifecycle(params: {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         action: params.action,
-        role_view: params.role_view ?? "boss",
-        reason: params.reason ?? "topology_manual_toggle",
+        role_view: params.role_view,
+        reason: params.reason ?? (params.action === "DEHYDRATE" ? "管理员手动脱水休眠" : "管理员手动热唤醒恢复"),
       }),
     }
   );
@@ -952,17 +1077,21 @@ export async function publishEvolutionCandidate(proposalId: string, params: {
   const res = await authFetch(`${API_BASE}/api/v1/evolution/candidates/${encodeURIComponent(proposalId)}/publish`, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(params),
   });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { detail?: string }).detail || "发布候选技能失败");
+  }
   return res.json();
 }
 
-/** Load only endpoints authorized for the verified identity. */
+/** Load only endpoints authorized for the verified identity; simulation status is non-blocking. */
 export async function fetchWorkspaceState(account: Pick<AccountDirectoryEntry, "user_id" | "role_view">) {
   const executive = account.role_view === "manager" || account.role_view === "boss";
   return Promise.all([
     fetchOverview(account.role_view, account.user_id),
     fetchCustodyOverview(account.user_id),
-    executive ? fetchLLMTelemetry() : Promise.resolve(null),
-    executive ? fetchSimulationStatus() : Promise.resolve(null),
+    executive ? fetchLLMTelemetry().catch(() => null) : Promise.resolve(null),
+    executive ? fetchSimulationStatus().catch(() => null) : Promise.resolve(null),
   ]);
 }
 
@@ -978,6 +1107,321 @@ export async function submitShadowOutputReview(params: {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(params),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { detail?: string }).detail || "提交复核失败，请重试");
+  }
+  return res.json();
+}
+
+/** 获取记忆蒸馏候选知识卡片列表 */
+export async function fetchMemoryCandidateBalls(): Promise<{
+  candidate_balls?: import("./types").MemoryCandidateBallItem[];
+  candidates?: import("./types").MemoryCandidateBallItem[];
+  balls?: import("./types").MemoryCandidateBallItem[];
+} | import("./types").MemoryCandidateBallItem[]> {
+  const res = await authFetch(`${API_BASE}/api/v1/memory/candidate-balls`);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { detail?: string }).detail || "获取候选知识卡片失败");
+  }
+  return res.json();
+}
+
+/** 审批记忆蒸馏候选知识卡片 */
+export async function decideMemoryCandidateBall(ballId: string, params: {
+  approve: boolean;
+  reviewer_id: string;
+  comment?: string;
+}): Promise<{
+  ok?: boolean;
+  status?: string;
+  ball?: import("./types").MemoryCandidateBallItem;
+  [key: string]: unknown;
+}> {
+  const res = await authFetch(`${API_BASE}/api/v1/memory/candidate-balls/${encodeURIComponent(ballId)}/decide`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      ball_id: ballId,
+      approve: params.approve,
+      decision: params.approve ? "APPROVE" : "REJECT",
+      reviewer_id: params.reviewer_id,
+      reviewer_user_id: params.reviewer_id,
+      actor_user_id: params.reviewer_id,
+      comment: params.comment ?? (params.approve ? "独立复核通过，转正入库" : "独立复核未通过"),
+    }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { detail?: string }).detail || "审批候选知识卡片失败");
+  }
+  return res.json();
+}
+
+/** 撤回织网点火把（将节点回退至灰色空壳探路态） */
+export async function withdrawTorchFromNode(params: {
+  target_node_id: string;
+  reason?: string;
+}): Promise<import("./types").CaveExplorationMapResponse> {
+  const res = await authFetch(`${API_BASE}/api/v1/exploration/withdraw-torch`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      target_node_id: params.target_node_id,
+      node_id: params.target_node_id,
+      reason: params.reason ?? "撤回常驻火把，回退为灰色探路状态",
+    }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { detail?: string }).detail || "撤回火把失败");
+  }
+  const data = await res.json();
+  if (typeof data?.token === "string" && data.token) {
+    handleTokenRotation(data.token);
+  }
+  return data;
+}
+
+/** 获取外部连接器列表、投递队列与健康状态（/api/v1/connectors/*） */
+export async function fetchConnectorsOverview(): Promise<import("./types").ConnectorsOverviewPayload> {
+  let rawConnectors: Record<string, unknown> = {};
+  try {
+    const res = await authFetch(`${API_BASE}/api/v1/connectors/bindings`, {}, true);
+    if (res.ok) {
+      rawConnectors = await res.json().catch(() => ({}));
+    }
+  } catch {
+    // Graceful fallback if endpoint returns empty
+  }
+
+  const rawBindings = (rawConnectors as Record<string, unknown>).bindings;
+  const bindingsSource: Record<string, unknown>[] = Array.isArray(rawConnectors)
+    ? (rawConnectors as Record<string, unknown>[])
+    : Array.isArray(rawBindings)
+      ? (rawBindings as Record<string, unknown>[])
+      : rawBindings && typeof rawBindings === "object"
+        ? (Object.values(rawBindings) as Record<string, unknown>[])
+        : [];
+
+  const supportedTypes: string[] = Array.isArray((rawConnectors as Record<string, unknown>).supported_types)
+    ? (rawConnectors as Record<string, string[]>).supported_types
+    : [];
+
+  const connectors: import("./types").ConnectorRegistrationItem[] = bindingsSource.map(
+    (item: Record<string, unknown>, idx: number) => ({
+      connector_id: String(item.connector_id ?? item.binding_id ?? item.slot_id ?? item.id ?? `conn_${idx + 1}`),
+      name: String(item.name ?? item.title ?? item.slot_id ?? `外部连接器 #${idx + 1}`),
+      connector_type: String(item.connector_type ?? item.channel ?? item.provider ?? "WECOM_GROUP_BOT"),
+      endpoint_url: String(item.endpoint_url ?? item.target_url ?? item.webhook_url ?? ""),
+      slot_id: item.slot_id ? String(item.slot_id) : undefined,
+      target_department: item.target_department ? String(item.target_department) : undefined,
+      enabled: item.enabled !== false,
+      health_status: String(item.health_status ?? item.status ?? (item.enabled === false ? "DEGRADED" : "HEALTHY")),
+      secret_configured: Boolean(item.secret_configured ?? item.has_custom_secret ?? item.has_secret ?? true),
+      last_checked_at: item.last_checked_at ? String(item.last_checked_at) : item.updated_at ? String(item.updated_at) : undefined,
+      created_at: item.created_at ? String(item.created_at) : undefined,
+    })
+  );
+
+  const rawDispatches = (rawConnectors as Record<string, unknown>).dispatches;
+  const dispatchSource: Record<string, unknown>[] = Array.isArray(rawDispatches)
+    ? (rawDispatches as Record<string, unknown>[])
+    : rawDispatches && typeof rawDispatches === "object"
+      ? (Object.values(rawDispatches) as Record<string, unknown>[])
+      : [];
+
+  const queue: import("./types").ConnectorDeliveryItem[] = dispatchSource.map(
+    (d: Record<string, unknown>, idx: number) => ({
+      delivery_id: String(d.card_id ?? d.delivery_id ?? d.dispatch_id ?? d.id ?? `dlv_${idx + 1}`),
+      card_id: d.card_id ? String(d.card_id) : undefined,
+      connector_id: String(d.connector_id ?? d.slot_id ?? ""),
+      connector_name: d.connector_name
+        ? String(d.connector_name)
+        : d.slot_id
+          ? String(d.slot_id)
+          : undefined,
+      event_type: String(d.event_type ?? d.card_kind ?? d.topic ?? "业务事件通知"),
+      status: String(d.status ?? "DELIVERED"),
+      attempts: typeof d.attempts === "number" ? d.attempts : 1,
+      summary: d.summary
+        ? String(d.summary)
+        : d.last_error
+          ? String(d.last_error)
+          : undefined,
+      timestamp: String(
+        d.updated_at ?? d.timestamp ?? d.dispatched_at ?? d.created_at ?? ""
+      ),
+    })
+  );
+
+  const healthRaw = (rawConnectors as Record<string, unknown>).health;
+  const healthSummary = healthRaw && typeof healthRaw === "object" ? healthRaw as Record<string, unknown> : null;
+  const enabledHealthyCount = connectors.filter(
+    (c) => c.enabled && c.health_status !== "UNREACHABLE"
+  ).length;
+  const healthyCount =
+    healthSummary && typeof healthSummary.healthy_count === "number"
+      ? Number(healthSummary.healthy_count)
+      : enabledHealthyCount;
+  const failedDispatches = Number(
+    healthSummary?.failed_dispatches ?? healthSummary?.failed_count ?? 0
+  );
+
+  return {
+    connectors,
+    queue,
+    supported_types: supportedTypes,
+    queue_stats: {
+      queued: queue.filter((q) => q.status === "QUEUED" || q.status === "PENDING").length,
+      delivered: queue.filter(
+        (q) =>
+          q.status === "DELIVERED" ||
+          q.status === "SUCCESS" ||
+          q.status === "SENT"
+      ).length,
+      failed: queue.filter((q) => q.status === "FAILED" || q.status === "DEAD_LETTER").length,
+    },
+    health_summary: {
+      healthy_count: healthyCount,
+      total_count: connectors.length,
+      status:
+        failedDispatches === 0 &&
+        (connectors.length === 0 || healthyCount === connectors.length)
+          ? "HEALTHY"
+          : "DEGRADED",
+    },
+  };
+}
+
+/** 注册外部业务连接器（严禁回显明文密钥） */
+export async function registerExternalConnector(params: {
+  name?: string;
+  connector_type: string;
+  endpoint_url: string;
+  secret: string;
+  slot_id?: string;
+  mention_list?: string[];
+  enabled?: boolean;
+  target_department?: string;
+}): Promise<import("./types").ConnectorRegistrationItem> {
+  const payload = {
+    slot_id: params.slot_id?.trim() ?? "",
+    connector_type: params.connector_type,
+    endpoint_url: params.endpoint_url,
+    hmac_secret_override: params.secret,
+    mention_list: params.mention_list ?? [],
+    enabled: params.enabled ?? true,
+  };
+  const res = await authFetch(`${API_BASE}/api/v1/connectors/bindings`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { detail?: string }).detail || "注册外部连接器失败");
+  }
+  const data = await res.json();
+  const item = (data?.binding ?? data?.connector ?? data) as Record<string, unknown>;
+  return {
+    connector_id: String(item.connector_id ?? item.binding_id ?? item.slot_id ?? item.id ?? `conn_${Date.now()}`),
+    name: String(item.name ?? params.name ?? item.slot_id ?? params.slot_id ?? "外部连接器"),
+    connector_type: String(item.connector_type ?? params.connector_type),
+    endpoint_url: String(item.endpoint_url ?? params.endpoint_url),
+    slot_id: item.slot_id ? String(item.slot_id) : params.slot_id,
+    target_department: item.target_department ? String(item.target_department) : params.target_department,
+    enabled: item.enabled !== false,
+    health_status: String(item.health_status ?? "HEALTHY"),
+    secret_configured: true,
+    created_at: item.created_at ? String(item.created_at) : new Date().toISOString(),
+  };
+}
+
+/** 触发连接器健康探活校验 */
+export async function checkConnectorsHealth(): Promise<{
+  ok: boolean;
+  message: string;
+}> {
+  const res = await authFetch(`${API_BASE}/api/v1/connectors/bindings`, {}, true);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { detail?: string }).detail || "连接器健康探活失败");
+  }
+  const data = await res.json().catch(() => ({}));
+  const health = (data?.health ?? data) as Record<string, unknown>;
+  const ok =
+    health?.ok !== false &&
+    health?.status !== "DEGRADED" &&
+    health?.status !== "FAILED" &&
+    Number(health?.failed_dispatches ?? health?.failed_count ?? 0) === 0;
+  return {
+    ok,
+    message: String(
+      health?.message ??
+        health?.summary ??
+        (ok ? "连接器通道连通性校验通过" : "存在投递异常或未就绪连接器通道")
+    ),
+  };
+}
+
+/** 重试失败的连接器投递 */
+export async function retryConnectorDispatch(cardId: string): Promise<{ ok: boolean; message?: string }> {
+  const res = await authFetch(`${API_BASE}/api/v1/connectors/dispatch/${encodeURIComponent(cardId)}/retry`, {
+    method: "POST",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { detail?: string }).detail || "重试投递失败");
+  }
+  return res.json();
+}
+
+/** 无损探测令牌有效性，不触发 setStoredAuthToken 也不 invalidateAuthentication */
+export async function probeAccountWithToken(token: string): Promise<AccountDirectoryEntry> {
+  const res = await fetch(`${API_BASE}/api/v1/auth/me`, {
+    headers: { Authorization: "Bearer " + token },
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { detail?: string }).detail || "令牌校验失败");
+  }
+  const data = await res.json().catch(() => ({}));
+  const account = (data?.account ?? data) as AccountDirectoryEntry;
+  if (!account?.user_id || !account?.role_view) {
+    throw new Error("登录身份响应不完整");
+  }
+  return account;
+}
+
+/** 读取当前运行态 AI 引擎配置与一键预设（密钥仅脱敏展示） */
+export async function fetchLLMConfig(): Promise<LLMRuntimeConfigResponse> {
+  const res = await authFetch(`${API_BASE}/api/v1/llm/config`);
+  return res.json();
+}
+
+/** 运行时热更新 AI 引擎配置（零重启生效，密钥仅驻留安全内存） */
+export async function updateLLMConfig(
+  payload: LLMRuntimeConfigPayload
+): Promise<LLMRuntimeConfigResponse> {
+  const res = await authFetch(`${API_BASE}/api/v1/llm/config`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return res.json();
+}
+
+/** 测试 AI 引擎当前配置或表单输入的连通性与延迟 */
+export async function probeLLMConnection(
+  payload: Partial<LLMRuntimeConfigPayload>
+): Promise<LLMProbeResponse> {
+  const res = await authFetch(`${API_BASE}/api/v1/llm/probe`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
   });
   return res.json();
 }

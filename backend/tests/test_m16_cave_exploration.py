@@ -68,9 +68,8 @@ def test_cave_empty_shell_scout_and_plant_torch_weave(tmp_path: Path) -> None:
         assert scout_data["stats"]["weave_points_count"] == 0
 
         scouted_nodes = {n["node_id"]: n for n in scout_data["nodes"]}
-        # Node identity is stable within this workspace epoch and isolated from others.
-        epoch = app.state.runtime.cave_explorer.workspace_epoch[:10]
-        node_ids = {prefix: f"{prefix}_{epoch}" for prefix in ("node_pos_front_1", "node_pos_leader_1", "node_pos_fin_1", "node_pos_supply_1")}
+        # Node identity stays clean without unnecessary epoch suffix when there is no collision.
+        node_ids = {prefix: prefix for prefix in ("node_pos_front_1", "node_pos_leader_1", "node_pos_fin_1", "node_pos_supply_1")}
         assert set(node_ids.values()).issubset(scouted_nodes)
         assert scouted_nodes[node_ids["node_pos_front_1"]]["exploration_state"] == "SCOUTED"
         assert scouted_nodes[node_ids["node_pos_front_1"]]["torch_planted"] is False
@@ -440,11 +439,21 @@ def test_explored_enterprise_multi_event_simulation(tmp_path: Path) -> None:
         assert inherited_red_res.status_code == 200
         assert inherited_red_res.json()["ticket"]["status"] == "INTERCEPTED"
 
-        # 3. 自进化造球：AST 红线拦截恶意代码 + 正常规则铸球晋升
-        bad_evo = client.post(
+        # 3. 自进化造球：override_code_for_security_test 仅允许管理层调用，AST 红线拦截恶意代码 + 正常规则铸球晋升
+        emp_override_res = client.post(
             "/api/v1/evolution/propose",
             json={
                 "proposer_id": "cave_emp_zhou",
+                "natural_instruction": "尝试越权执行系统命令",
+                "override_code_for_security_test": "import os\nos.system('id')\ndef run(payload): return {'ok': True}",
+            },
+        )
+        assert emp_override_res.status_code == 403
+
+        bad_evo = client.post(
+            "/api/v1/evolution/propose",
+            json={
+                "proposer_id": "boss_lin",
                 "natural_instruction": "尝试越权执行系统命令",
                 "override_code_for_security_test": "import os\nos.system('id')\ndef run(payload): return {'ok': True}",
             },
@@ -490,7 +499,8 @@ def test_explored_enterprise_multi_event_simulation(tmp_path: Path) -> None:
         assert publish.json()["status"] == "ACTIVE"
         assert good_rep["minted_ball_id"] in rt.containers.get_effective_ball_ids(emp_slot)
         assert slot_before_publication.shadow_agreement_rate == original_agreement
-        assert slot_before_publication.rule_repetition_ratio == original_repetition
+        assert slot_before_publication.rule_repetition_ratio >= original_repetition
+        after_publish_repetition = slot_before_publication.rule_repetition_ratio
 
         # 4. 蜂群结构演练：突发扩容 -> 幻觉审计局部回滚 -> 保险箱局部回滚 -> 空闲脱水与热唤醒
         burst_res = client.post(
@@ -596,7 +606,7 @@ def test_explored_enterprise_multi_event_simulation(tmp_path: Path) -> None:
         agreement = client.portal.call(record_confirmed_quote)
         assert agreement["evidence_recorded"] is True
         assert agreement["similarity_ratio"] == 1.0
-        assert rt.containers.get_slot(emp_slot).rule_repetition_ratio == original_repetition
+        assert rt.containers.get_slot(emp_slot).rule_repetition_ratio == after_publish_repetition
         assert rt.containers.get_slot(emp_slot).replaceability_score < rt.settings.replaceability_transition_threshold
 
         ok_board = client.post(
@@ -620,4 +630,63 @@ def test_explored_enterprise_multi_event_simulation(tmp_path: Path) -> None:
         assert app_trans.status_code == 422
         assert "阈值" in app_trans.json()["detail"]
         assert rt.containers.get_slot(emp_slot).occupant_type == "HUMAN"
+
+
+def test_withdraw_torch_and_rbac_exploration_map_masking(tmp_path: Path) -> None:
+    """回归验证：withdraw-torch 撤回火把回退灰区 + /exploration/map 按角色红线脱敏与 RBAC 隔离。"""
+    sandbox_dir = tmp_path / "sandbox"
+    settings = load_settings(
+        enforce_bearer_auth=False,
+        llm_api_key="",
+        sqlite_db_url=f"sqlite+aiosqlite:///{(tmp_path / 'm16_withdraw.db').as_posix()}",
+        vault_storage_dir=tmp_path / "vault",
+        sandbox_workspace_dir=sandbox_dir,
+    )
+    with TestClient(create_app(settings)) as client:
+        assert client.post("/api/v1/exploration/empty-shell", json={"enterprise_name": "蓝海精密测试"}).status_code == 200
+        scout_res = client.post(
+            "/api/v1/exploration/scout",
+            json={
+                "enterprise_name": "蓝海精密测试",
+                "raw_org_material": "1. 【报价部】：设「报价专员」(employee) 与「报价组长」(leader)。",
+            },
+        )
+        assert scout_res.status_code == 200
+        front_node = next(
+            n for n in scout_res.json()["nodes"] if n["node_type"] == "WORKER_SLOT"
+        )
+        torch_res = client.post(
+            "/api/v1/exploration/plant-torch",
+            json={
+                "target_node_id": front_node["node_id"],
+                "raw_sop_text": "标准阶梯运费：首重3公斤内10元，每公斤加4元，满500元免运费；严禁透出内部拿货底价。",
+            },
+        )
+        assert torch_res.status_code == 200
+        lit_node = next(n for n in torch_res.json()["nodes"] if n["node_id"] == front_node["node_id"])
+        assert lit_node["exploration_state"] == "LIT"
+
+        # 员工视角地图不得泄露 REDLINE 敏感关键词与底价正文；董事长视角可见
+        emp_map = client.get("/api/v1/exploration/map?role_view=employee").json()
+        boss_map = client.get("/api/v1/exploration/map?role_view=boss").json()
+        for b in emp_map.get("balls", []):
+            assert b.get("ball_type") != "REDLINE"
+            assert not b.get("redline_keywords")
+        assert any(
+            b.get("ball_type") == "REDLINE" for b in boss_map.get("balls", [])
+        ) or any(
+            n.get("node_id") == front_node["node_id"] for n in boss_map["nodes"]
+        )
+
+        # 撤回火把 -> 回退为 SCOUTED / DEHYDRATED，不能对 ASPECT_NODE 撤火
+        aspect_node = next(n for n in torch_res.json()["nodes"] if n["node_type"] == "ASPECT_NODE")
+        bad_wd = client.post("/api/v1/exploration/withdraw-torch", json={"target_node_id": aspect_node["node_id"]})
+        assert bad_wd.status_code == 400
+
+        wd_res = client.post("/api/v1/exploration/withdraw-torch", json={"target_node_id": front_node["node_id"]})
+        assert wd_res.status_code == 200
+        wd_node = next(n for n in wd_res.json()["nodes"] if n["node_id"] == front_node["node_id"])
+        assert wd_node["exploration_state"] == "SCOUTED"
+        assert wd_node["torch_planted"] is False
+        assert wd_node["status"] == "DEHYDRATED"
 

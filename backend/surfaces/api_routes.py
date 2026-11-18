@@ -22,6 +22,7 @@ from core.particles import ParticleEngine
 from core.runtime_transactions import RuntimeTransactions, RuntimeWriterLease
 from core.runtime_state import (
     clear_workspace_runtime,
+    export_extension_state,
     export_runtime_state,
     restore_runtime_state,
 )
@@ -41,6 +42,7 @@ from core.topology_resolver import (
     resolve_executive_slots,
     resolve_frontline_user_and_slot,
     resolve_leader_user_and_slot,
+    resolve_legal_user_and_slot,
 )
 from database import HotStateStore
 from seed_demo.commerce_dept_seed import (
@@ -81,6 +83,7 @@ class ArachneRuntime:
     cave_explorer: Optional[CaveExplorationEngine] = None
     connectors: Optional[ExternalConnectorRegistry] = None
     restored_from_persistence: bool = False
+    simulation_runtime: Optional[Any] = None
 
     def __post_init__(self) -> None:
         self._transactions = RuntimeTransactions(self)
@@ -149,7 +152,7 @@ class ArachneRuntime:
                 else {}
             ),
             "sessions": auth_payload.get("sessions", {}),
-            "runtime_state": self.export_runtime_state(),
+            "runtime_state": export_extension_state(self),
         }
         balls_with_src = self.particles.export_balls_with_source(
             self.settings.sandbox_workspace_dir
@@ -170,11 +173,14 @@ class ArachneRuntime:
 def _bind_dynamic_human_tool_slots(rt: ArachneRuntime) -> None:
     if not hasattr(rt.human_tools, "bind_role_slots"):
         return
-    _, leader_slot_id = resolve_leader_user_and_slot(rt.containers)
-    _, finance_slot_id = resolve_blackbox_user_and_slot(rt.containers)
+    account_dir = getattr(getattr(rt, "auth_custody", None), "account_directory", None)
+    _, leader_slot_id = resolve_leader_user_and_slot(rt.containers, account_dir=account_dir)
+    _, finance_slot_id = resolve_blackbox_user_and_slot(rt.containers, account_dir=account_dir)
+    _, legal_slot_id = resolve_legal_user_and_slot(rt.containers, account_dir=account_dir)
     rt.human_tools.bind_role_slots(
         leader_slot_id=leader_slot_id,
         finance_slot_id=finance_slot_id,
+        legal_slot_id=legal_slot_id,
     )
 
 
@@ -340,15 +346,36 @@ async def _build_arachne_runtime(settings: ArachneSettings, writer_lease: Runtim
             async with rt._transactions.lock:
                 resolve_wecom_user(external_user_id)
 
-        async def inbound_wecom_message(external_user_id: str, content: str, chat_type: str) -> str:
+        async def inbound_wecom_message(
+            external_user_id: str,
+            content: str,
+            chat_type: str,
+            facade_bot: Optional[FacadeBotType] = None,
+        ) -> str:
             async with rt.mutation_scope():
                 mapped = resolve_wecom_user(external_user_id)
                 profile = containers.get_profile(mapped)
+                effective_facade: FacadeBotType = (
+                    facade_bot
+                    if facade_bot in ("COPILOT", "GOVERNANCE", "BOARD_INSIDER")
+                    else (
+                        "BOARD_INSIDER"
+                        if profile.role_view == "boss"
+                        else "GOVERNANCE"
+                        if profile.role_view in ("manager", "leader", "finance_tool")
+                        else "COPILOT"
+                    )
+                )
                 result = await _process_chat_message(rt, ChatMessageRequest(
                     sender_id=mapped, role_view=profile.role_view,
+                    facade_bot=effective_facade,
                     content=content, chat_type=chat_type,
                 ))
-                return str(result["message"]["content"])
+                reply_text = str(result["message"]["content"])
+                delivery = (result.get("spawned_card") or {}).get("delivery")
+                if isinstance(delivery, dict) and delivery.get("status") == "PENDING_EXTERNAL_DELIVERY":
+                    reply_text += "\n⏳ [PENDING_EXTERNAL_DELIVERY] 审批卡片已投递至本地独立核销待办工作台（企微长连接模式不支持主动交互卡片直推）。"
+                return reply_text
 
         async def persist_wecom_state() -> None:
             async with rt.mutation_scope():
@@ -472,12 +499,13 @@ def _resolve_user_for_view(
         )
         if ldr:
             return ldr
+    account_dir = getattr(getattr(rt, "auth_custody", None), "account_directory", None)
     if role_view == "employee":
-        uid, _ = resolve_frontline_user_and_slot(rt.containers)
+        uid, _ = resolve_frontline_user_and_slot(rt.containers, account_dir=account_dir)
         if uid:
             return uid
     if role_view == "finance_tool":
-        uid, _ = resolve_blackbox_user_and_slot(rt.containers)
+        uid, _ = resolve_blackbox_user_and_slot(rt.containers, account_dir=account_dir)
         if uid:
             return uid
     return profiles[0].user_id if profiles else ""
@@ -525,10 +553,17 @@ async def get_state_overview(
         )
         return resp.model_dump()
 
-    # 物理级 RBAC 裁剪出口 2：财务/法务黑盒节点视角（仅见最小开票契约与裁剪后的四要素卡片）
+    # 物理级 RBAC 裁剪出口 2：财务/法务黑盒节点视角（仅见最小契约与裁剪后的要素卡片）
     if role_view == "finance_tool":
         fin_cards = rt.human_tools.list_cards(target_slot_id=profile.slot_id)
-        fin_contract = rt.human_tools.get_contract("CONTRACT_FINANCE_TAX_DISK")
+        legal_contract = rt.human_tools.get_contract("CONTRACT_LEGAL_COMPLIANCE")
+        fin_contract = (
+            legal_contract
+            if profile.slot_id == legal_contract.slot_id
+            or "legal" in profile.slot_id.lower()
+            or "法务" in profile.title
+            else rt.human_tools.get_contract("CONTRACT_FINANCE_TAX_DISK")
+        )
         if not fin_cards and not fin_contract.slot_id.startswith("ROLE_"):
             fin_cards = rt.human_tools.list_cards(target_slot_id=fin_contract.slot_id)
         resp_fin = FinanceBlackBoxOverviewResponse(
@@ -650,8 +685,8 @@ async def _process_chat_message(rt: ArachneRuntime, req: ChatMessageRequest) -> 
             natural_instruction=req.content,
         )
         reply_summary = (
-            f"🛠️【工匠自动锻造 & 净室沙箱擂台结案】\n"
-            f"• 技能球：《{report.skill_title}》\n"
+            f"🛠️【自动构建 & 净室沙箱擂台结案】\n"
+            f"• 计算工具：《{report.skill_title}》\n"
             f"• AST 静态安检：{'通过' if report.ast_passed else '拦截'}\n"
             f"• 黄金样本回放：{report.total_samples} 组样本 | 成功率 {report.success_rate*100:.0f}% | 吻合度 {report.match_rate*100:.1f}%\n"
             f"• 技能状态：{'已通过独立基准并挂载为 ACTIVE' if report.promoted else '候选待审核，需补充独立业务样本'}"
@@ -701,8 +736,10 @@ async def _process_chat_message(rt: ArachneRuntime, req: ChatMessageRequest) -> 
     )
 
     spawned_card = turn_res.get("spawned_card")
+    spawned_card_payload = spawned_card.model_dump() if spawned_card else None
     if spawned_card is not None:
-        fallback_leader_uid, _ = resolve_leader_user_and_slot(rt.containers)
+        account_dir = getattr(getattr(rt, "auth_custody", None), "account_directory", None)
+        fallback_leader_uid, _ = resolve_leader_user_and_slot(rt.containers, account_dir=account_dir)
         target_uid = fallback_leader_uid
         try:
             slot_obj = rt.containers.get_slot(spawned_card.target_slot_id)
@@ -711,11 +748,14 @@ async def _process_chat_message(rt: ArachneRuntime, req: ChatMessageRequest) -> 
         except KeyError:
             pass
         if target_uid:
-            await rt.wecom.push_interactive_card(
+            card_msg = await rt.wecom.push_interactive_card(
                 target_user_id=target_uid,
                 facade_bot="GOVERNANCE",
                 card=spawned_card,
             )
+            delivery = (card_msg.structured_card or {}).get("delivery")
+            if isinstance(delivery, dict) and spawned_card_payload is not None:
+                spawned_card_payload["delivery"] = delivery
         if rt.connectors is not None:
             await rt.connectors.dispatch_card_for_slot(spawned_card)
 
@@ -724,7 +764,7 @@ async def _process_chat_message(rt: ArachneRuntime, req: ChatMessageRequest) -> 
         "message": out_msg.model_dump(),
         "ticket": turn_res["ticket"].model_dump(),
         "l1_report": turn_res["l1_report"],
-        "spawned_card": spawned_card.model_dump() if spawned_card else None,
+        "spawned_card": spawned_card_payload,
     }
 
 
@@ -741,6 +781,7 @@ async def submit_human_tool_card(
     )
     if not res["accepted"]:
         await rt.sync_persistence()
+        request.state.preserve_human_tool_422_commit = True
         return JSONResponse(
             status_code=422,
             content={
@@ -752,8 +793,10 @@ async def submit_human_tool_card(
         )
 
     next_card = res.get("next_card")
+    next_card_payload = next_card.model_dump() if next_card else None
     if next_card is not None and not res.get("idempotent_replay"):
-        fallback_fin_uid, _ = resolve_blackbox_user_and_slot(rt.containers)
+        account_dir = getattr(getattr(rt, "auth_custody", None), "account_directory", None)
+        fallback_fin_uid, _ = resolve_blackbox_user_and_slot(rt.containers, account_dir=account_dir)
         target_uid = fallback_fin_uid
         try:
             slot_obj = rt.containers.get_slot(next_card.target_slot_id)
@@ -762,11 +805,14 @@ async def submit_human_tool_card(
         except KeyError:
             pass
         if target_uid:
-            await rt.wecom.push_interactive_card(
+            card_msg = await rt.wecom.push_interactive_card(
                 target_user_id=target_uid,
                 facade_bot="GOVERNANCE",
                 card=next_card,
             )
+            delivery = (card_msg.structured_card or {}).get("delivery")
+            if isinstance(delivery, dict) and next_card_payload is not None:
+                next_card_payload["delivery"] = delivery
         if rt.connectors is not None:
             await rt.connectors.dispatch_card_for_slot(next_card)
 
@@ -776,7 +822,7 @@ async def submit_human_tool_card(
         "validation_errors": [],
         "card": res["card"].model_dump(),
         "ticket": res["ticket"].model_dump(),
-        "next_card": next_card.model_dump() if next_card else None,
+        "next_card": next_card_payload,
     }
 
 
@@ -801,8 +847,8 @@ async def propose_skill_evolution(
     )
 
     reply_summary = (
-        f"🛠️【工匠锻造 & 影子擂台结案】\n"
-        f"• 技能球：《{report.skill_title}》\n"
+        f"🛠️【自动构建 & 影子擂台结案】\n"
+        f"• 计算工具：《{report.skill_title}》\n"
         f"• AST 静态安检：{'✅ 通过' if report.ast_passed else '❌ 拦截 (' + '；'.join(report.ast_violations) + ')'}\n"
         f"• 沙箱回放：{report.total_samples} 组真实/边界基准样本 | 成功率 {report.success_rate*100:.0f}% | 归一化吻合度 {report.match_rate*100:.1f}%\n"
         f"• 技能状态：{'已通过独立基准并挂载为 ACTIVE' if report.promoted else '候选待审核，需补充独立业务样本'}"
@@ -947,8 +993,9 @@ async def trigger_swarm_drill(
         lender_sid = req.lender_slot_id
         target_bid = req.ball_id
         if not (borrower_sid and lender_sid and target_bid):
-            _, auto_frontline_sid = resolve_frontline_user_and_slot(rt.containers)
-            _, auto_leader_sid = resolve_leader_user_and_slot(rt.containers)
+            account_dir = getattr(getattr(rt, "auth_custody", None), "account_directory", None)
+            _, auto_frontline_sid = resolve_frontline_user_and_slot(rt.containers, account_dir=account_dir)
+            _, auto_leader_sid = resolve_leader_user_and_slot(rt.containers, account_dir=account_dir)
             auto_auth_ball = resolve_active_authority_ball(rt.particles)
             all_slots = [s for s in rt.containers.list_slots() if s.slot_id != "SLOT_BOSS"]
             for s_lend in all_slots:

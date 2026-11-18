@@ -304,3 +304,48 @@ async def test_finance_relay_rollback_does_not_resurrect_ticket_and_replay_is_st
         assert await store.get_ticket('T1') is None
     finally:
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_legal_commitment_routes_to_legal_review_blackbox_and_completes(tmp_path, monkeypatch):
+    """回归验证：LEGAL_COMMITMENT 高压线派发 LEGAL_REVIEW 卡片并由法务黑盒合规结单。"""
+    from core.schemas import ExplorerDecision, HumanBlackBoxContract
+    spider, store, vault, pulse = await _build_m3_fixture(tmp_path)
+    try:
+        spider._human_tools.register_contract(
+            HumanBlackBoxContract(
+                contract_id='CONTRACT_LEGAL_COMPLIANCE',
+                slot_id='SLOT_FINANCE_BOX',
+                task_name='法务合规审查黑盒',
+                allowed_input_fields=['ticket_id', 'initiator_name', 'customer_name', 'product_summary', 'high_voltage_category', 'high_voltage_reason', 'clause_summary', 'requested_amount'],
+                required_output_schema={'decision': 'APPROVE | REJECT', 'comment': 'non_empty_string'},
+            )
+        )
+        async def legal_decision(**kwargs):
+            return ExplorerDecision(
+                reply_to_user='触发法务合规条款审查，已转交法务黑盒。',
+                high_voltage_triggered=True,
+                high_voltage_category='LEGAL_COMMITMENT',
+                high_voltage_reason='客户要求签署补充免责及无限连带条款',
+                context_complete=True,
+            )
+        monkeypatch.setattr(spider._llm, 'analyze_explorer_turn', legal_decision)
+        res = await spider.process_inbound_turn(
+            sender_id='emp_chen',
+            facade_bot='GOVERNANCE',
+            content='星火科技要求签署补充免责协议，合同金额 50000 元，请走法务审查',
+        )
+        card = res['spawned_card']
+        assert card is not None and card.card_kind == 'LEGAL_REVIEW'
+        assert res['ticket'].status in ('PENDING_LEGAL_BLACKBOX', 'PENDING_LEADER_APPROVAL')
+        target_slot = spider._containers.get_slot(card.target_slot_id)
+        submitted = await spider.handle_human_tool_submission(
+            target_slot.occupant_id,
+            card.card_id,
+            {'decision': 'APPROVE', 'legal_seal_no': 'LEG-2026-001', 'comment': '合规条款已核验放行'},
+        )
+        assert submitted['accepted'] is True
+        assert submitted['ticket'].status == 'COMPLETED'
+        assert any(r.event_kind == 'LEGAL_BLACKBOX_REVIEWED' for r in vault.read_records())
+    finally:
+        await store.close()

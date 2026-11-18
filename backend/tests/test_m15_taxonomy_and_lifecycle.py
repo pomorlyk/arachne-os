@@ -27,11 +27,10 @@ def test_catalog_taxonomy_and_redline_rbac_isolation(tmp_path: Path) -> None:
         assert emp_res.status_code == 200
         emp_data = emp_res.json()
         assert emp_data["business_categories"] == [
-            "销售与报价",
-            "仓储与物流",
-            "采购与品控",
-            "财务与法务",
-            "风控与管理",
+            "询价签约域",
+            "物流财税履约域",
+            "智能仓储与供应链域",
+            "通用与风控管理",
         ]
         assert len(emp_data["modules"]) > 0
         for mod in emp_data["modules"]:

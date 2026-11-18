@@ -95,13 +95,35 @@ class PulseBus:
         return evt
 
     def _project_event(self, event: SwarmPulseEvent, user_id: str | None) -> dict[str, Any]:
-        # Every client fetches business details through its authorized overview.
+        role_view = "employee"
+        if user_id and self._runtime is not None and getattr(self._runtime, "containers", None) is not None:
+            try:
+                role_view = self._runtime.containers.get_profile(user_id).role_view
+            except KeyError:
+                role_view = "employee"
+
+        if role_view not in ("manager", "boss"):
+            return {
+                "event_id": event.event_id,
+                "event_type": "STATE_UPDATED",
+                "severity": "INFO",
+                "summary": "工作台状态已更新",
+                "payload": {},
+            }
+
+        safe_payload = dict(event.payload or {})
+        if role_view != "boss":
+            safe_payload.pop("violated_ball_id", None)
+            safe_payload.pop("redline_keywords", None)
         return {
             "event_id": event.event_id,
-            "event_type": "STATE_UPDATED",
-            "severity": "INFO",
-            "summary": "工作台状态已更新",
-            "payload": {},
+            "event_type": event.event_type,
+            "node_id": event.node_id,
+            "subtree_root_id": event.subtree_root_id,
+            "severity": event.severity,
+            "summary": event.summary,
+            "payload": safe_payload,
+            "created_at": event.created_at,
         }
 
     def schedule_background(self, coro: Awaitable[Any]) -> asyncio.Task[Any]:

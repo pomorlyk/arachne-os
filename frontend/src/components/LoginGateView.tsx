@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Building2,
   GitBranch,
@@ -32,6 +32,7 @@ export const LoginGateView: React.FC<Props> = ({ onLoginSuccess, notice }) => {
   const [error, setError] = useState<string | null>(null);
   const [provisioningRequired, setProvisioningRequired] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const passwordInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     fetchAuthAccounts()
@@ -75,12 +76,19 @@ export const LoginGateView: React.FC<Props> = ({ onLoginSuccess, notice }) => {
     }
     const found = accounts.find((a) => a.user_id === acc.supervisor_id);
     if (found?.name) return found.name;
-    return acc.supervisor_id;
+    return /^[a-zA-Z0-9_-]+$/.test(acc.supervisor_id)
+      ? "部门主管"
+      : acc.supervisor_id;
   };
 
   const resolveMountedBallCount = (acc: ExtendedAccountEntry): number => {
     return typeof acc.mounted_ball_count === "number" ? acc.mounted_ball_count : 0;
   };
+
+  const hasUnprovisionedAccounts = useMemo(
+    () => accounts.some((a) => a.has_password === false),
+    [accounts]
+  );
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -90,7 +98,24 @@ export const LoginGateView: React.FC<Props> = ({ onLoginSuccess, notice }) => {
       const res = await loginAccount(username, password);
       onLoginSuccess(res.token, res.account);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "登录失败");
+      const rawMsg = err instanceof Error ? err.message : "登录失败";
+      if (
+        rawMsg.includes("未设置密码") ||
+        rawMsg.includes("未配置") ||
+        rawMsg.toLowerCase().includes("provision")
+      ) {
+        setError(
+          `${rawMsg}（若刚完成企业切换或新岗位生成，请先由管理员账号登录并在「经营后台 → 岗位概览」中为该成员设置初始口令）`
+        );
+      } else if (
+        rawMsg.includes("401") ||
+        rawMsg.toLowerCase().includes("invalid") ||
+        rawMsg.includes("密码错误")
+      ) {
+        setError("账号或登录口令不匹配，请核对当前企业专属口令后重试。");
+      } else {
+        setError(rawMsg);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -99,7 +124,20 @@ export const LoginGateView: React.FC<Props> = ({ onLoginSuccess, notice }) => {
   const quickLogin = (acc: ExtendedAccountEntry) => {
     setUsername(acc.username);
     setPassword("");
-    setError("已选择账号，请输入该账号密码后登录。");
+    if (acc.is_disabled) {
+      setError(`账号「${acc.name}」当前处于停用状态，请联系管理员恢复启用后再登录。`);
+      return;
+    }
+    if (acc.has_password === false) {
+      setError(
+        `成员「${acc.name}」尚未配置登录密码（常见于企业快照切换或新设岗位）。请先使用管理员账号登录，在「经营后台 → 岗位概览」中为其设置初始口令后再登录。`
+      );
+      return;
+    }
+    setError(`已选择「${acc.name}（${acc.title}）」，请输入该账号密码后登录。`);
+    setTimeout(() => {
+      passwordInputRef.current?.focus();
+    }, 0);
   };
 
   return (
@@ -118,7 +156,14 @@ export const LoginGateView: React.FC<Props> = ({ onLoginSuccess, notice }) => {
               按部门与岗位隔离工作空间：员工直接调取本岗资料与计算工具，部门主管负责审批权限申请与管理本组能力模块。
             </p>
 
-            {provisioningRequired && <p role="status" className="text-xs text-[#fdd663]">当前企业需要配置登录密码。请由管理员配置初始化密码或为账号设置新密码，再使用实际密码登录。</p>}
+            {(provisioningRequired || hasUnprovisionedAccounts) && (
+              <p
+                role="status"
+                className="text-xs text-[#fdd663] p-2.5 rounded-lg bg-[#fdd663]/10 border border-[#fdd663]/30 leading-relaxed"
+              >
+                当前企业存在待配密岗位成员（如企业切换或新生成岗位后尚未设定初始口令）。请先由管理员登录并在「经营后台 → 岗位概览」中为成员设置专属密码后再登录。
+              </p>
+            )}
             <form onSubmit={handleSubmit} className="space-y-3 pt-2">
               <div>
                 <label className="block text-[11px] text-[#9aa0a6] mb-1">
@@ -128,7 +173,7 @@ export const LoginGateView: React.FC<Props> = ({ onLoginSuccess, notice }) => {
                   required
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
-                  placeholder="请输入当前企业工号 / 账号 ID"
+                  placeholder="请输入当前企业工号或登录账号"
                   className="w-full bg-[#131314] border border-[#3c4043] focus:border-[#a8c7fa] outline-none rounded-lg px-3 py-2 text-xs font-mono text-[#e3e3e3]"
                 />
               </div>
@@ -138,6 +183,7 @@ export const LoginGateView: React.FC<Props> = ({ onLoginSuccess, notice }) => {
                 </label>
                 <div className="relative">
                   <input
+                    ref={passwordInputRef}
                     required
                     type="password"
                     value={password}

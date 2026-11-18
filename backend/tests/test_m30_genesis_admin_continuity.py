@@ -130,8 +130,12 @@ def test_redeploy_continues_current_occupant_password_after_handover(
         assert _login(client, uid, ORIGINAL_PASSWORD).status_code == 401
         assert _login(client, "boss_lin", ORIGINAL_PASSWORD).status_code == 401
         assert client.get("/api/v1/genesis/templates", headers=old_headers).status_code == 401
-        assert client.get("/api/v1/genesis/templates", headers=current_headers).status_code == 401
-        assert client.get("/api/v1/genesis/templates", headers=actor_headers).status_code == 401
+        if actor == "boss":
+            # Acting boss session is preserved across cross-enterprise redeploy (Contract 4 / R1-ISSUE-16)
+            assert client.get("/api/v1/genesis/templates", headers=actor_headers).status_code == 200
+        else:
+            assert client.get("/api/v1/genesis/templates", headers=current_headers).status_code == 401
+            assert client.get("/api/v1/genesis/templates", headers=actor_headers).status_code == 401
 
 
 def test_authenticated_boss_selects_own_password_among_live_administrators(tmp_path: Path) -> None:

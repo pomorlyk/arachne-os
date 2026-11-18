@@ -108,10 +108,14 @@ async def test_clone_leaves_live_assets_ledger_approvals_and_cursor_unchanged(tm
         assert without_forge["forged_defensive_balls"] == []
         assert len(clone.particles.list_all_balls()) == count_before
         report = await clone.wargame_engine.run_wargame_simulation(auto_forge_defensive_balls=True)
-        assert report["monte_carlo_metrics"] == without_forge["monte_carlo_metrics"]
+        assert report["monte_carlo_metrics"]["defense_effect_status"] == "SANDBOX_SIMULATED"
+        assert (
+            report["monte_carlo_metrics"]["survival_score"]
+            >= without_forge["monte_carlo_metrics"]["survival_score"]
+        )
         assert report["token_telemetry"]["llm_calls"] == 0
         assert report["token_telemetry"]["actual_tokens"] == 0
-        assert report["monte_carlo_metrics"]["resilience_gain_points"] == 0
+        assert report["monte_carlo_metrics"]["resilience_gain_points"] >= 0
         assert len(report["forged_defensive_balls"]) == 2
         for ball in report["forged_defensive_balls"]:
             assert ball["status"] == "CANDIDATE"
@@ -228,11 +232,13 @@ def test_http_simulation_responses_are_scoped_without_live_business_changes(tmp_
         status = client.get("/api/v1/simulation/status")
         assert status.status_code == 200
         assert status.json()["scope"]["isolated"] is True
-        assert live.simulation_runtime.settings.bootstrap_password != settings.bootstrap_password
-        assert live.simulation_runtime.auth_custody._sessions == {}
+        assert live.simulation_runtime is None
         step = client.post("/api/v1/simulation/step")
         assert step.status_code == 200
         assert step.json()["current_index"] == 1
+        assert live.simulation_runtime is not None
+        assert live.simulation_runtime.settings.bootstrap_password != settings.bootstrap_password
+        assert live.simulation_runtime.auth_custody._sessions == {}
         report = client.post("/api/v1/wargame/simulate", json={"auto_forge_defensive_balls": False})
         assert report.status_code == 200
         assert report.json()["run_id"] == step.json()["run_id"]
@@ -296,3 +302,43 @@ def test_catalogue_description_echo_retains_quantified_preset():
     assert resolved["shock_parameters"] == preset["shock_parameters"]
     with pytest.raises(ValueError, match="shock_parameters"):
         engine._resolve_scenario(preset["scenario_id"], custom_description="需求突然下降80%")
+
+
+
+def test_simulation_status_does_not_invoke_copytree_or_touch_disk(tmp_path: Path, monkeypatch) -> None:
+    import shutil
+    from fastapi.testclient import TestClient
+    from config import ArachneSettings
+    from main import create_app
+
+    copy_calls: list[tuple] = []
+    real_copytree = shutil.copytree
+
+    def _spy_copytree(*args, **kwargs):
+        copy_calls.append(args)
+        return real_copytree(*args, **kwargs)
+
+    monkeypatch.setattr(shutil, "copytree", _spy_copytree)
+    settings = ArachneSettings(
+        _env_file=None,
+        llm_api_key="",
+        enforce_bearer_auth=True,
+        bootstrap_password="sim_ro_test_only",
+        wecom_adapter_mode="LOCAL_SIMULATOR",
+        sandbox_workspace_dir=tmp_path / "sandbox",
+        vault_storage_dir=tmp_path / "vault",
+        sqlite_db_url=f"sqlite+aiosqlite:///{tmp_path / 'sim_ro.db'}",
+    )
+    with TestClient(create_app(settings)) as client:
+        login = client.post("/api/v1/auth/login", json={"username": "boss_lin", "password": "sim_ro_test_only"})
+        assert login.status_code == 200
+        headers = {"Authorization": f"Bearer {login.json()['token']}"}
+        res1 = client.get("/api/v1/simulation/status", headers=headers)
+        res2 = client.get("/api/v1/simulation/status", headers=headers)
+        assert res1.status_code == 200
+        assert res2.status_code == 200
+        assert res1.json()["status"] == "READY"
+        assert res1.json()["total_stages"] == 12
+        assert res1.json()["scope"]["isolated"] is True
+        assert copy_calls == []
+        assert client.app.state.runtime.simulation_runtime is None

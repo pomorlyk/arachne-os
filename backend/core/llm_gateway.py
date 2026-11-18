@@ -2,10 +2,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import ast
+import ipaddress
 import json
 from pathlib import Path
 import re
+import time
 from typing import Any, Callable, Optional, TypeVar
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel
 
@@ -104,6 +107,100 @@ def _skill_input_fields(source: str) -> list[str]:
     return sorted(fields)
 
 
+_SKILL_ALIAS_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("weight_kg", "weight", "重量", "公斤", "kg"),
+    ("order_amount", "订单金额", "货款"),
+    ("amount", "order_amount", "金额", "订单金额", "基数", "货款"),
+    ("quantity", "qty", "tons", "数量", "件数", "吨数"),
+    ("unit_price", "price", "单价"),
+    ("sku", "part_no", "model", "型号", "编码", "物料"),
+    ("discount_rate", "discount", "折扣", "折扣率"),
+    ("overdue_days", "逾期天数"),
+    ("solder_joints", "smt_joints", "smd_points", "焊点", "贴片焊点"),
+    ("dip_joints", "dip_points", "插件焊点"),
+    ("boards", "板数", "套数"),
+)
+
+_SKILL_ALIAS_TABLE: dict[str, tuple[str, ...]] = {
+    name: group
+    for group in _SKILL_ALIAS_GROUPS
+    for name in group
+}
+
+
+def extract_skill_io_contract(source: str) -> dict[str, Any]:
+    """Read explicit SKILL_CONTRACT literal if declared, or infer public input/output fields."""
+    explicit_inputs: dict[str, dict[str, Any]] = {}
+    explicit_outputs: dict[str, Any] = {}
+    try:
+        tree = ast.parse(source)
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name) and target.id == "SKILL_CONTRACT":
+                        parsed = ast.literal_eval(stmt.value)
+                        if isinstance(parsed, dict):
+                            raw_in = parsed.get("inputs")
+                            if isinstance(raw_in, dict):
+                                for fname, spec in raw_in.items():
+                                    if isinstance(fname, str):
+                                        explicit_inputs[fname] = dict(spec) if isinstance(spec, dict) else {}
+                            raw_out = parsed.get("outputs")
+                            if isinstance(raw_out, dict):
+                                explicit_outputs = dict(raw_out)
+    except Exception:
+        pass
+
+    ast_fields = _skill_input_fields(source)
+    inputs: dict[str, dict[str, Any]] = {}
+    for field in ast_fields:
+        spec = dict(explicit_inputs.get(field, {}))
+        aliases = list(spec.get("aliases") or _SKILL_ALIAS_TABLE.get(field, ()))
+        spec.setdefault("aliases", aliases)
+        spec.setdefault("default", None)
+        inputs[field] = spec
+    for field, spec in explicit_inputs.items():
+        if field not in inputs:
+            s = dict(spec)
+            s.setdefault("aliases", list(_SKILL_ALIAS_TABLE.get(field, ())))
+            s.setdefault("default", None)
+            inputs[field] = s
+    return {"inputs": inputs, "outputs": explicit_outputs}
+
+
+def _normalize_skill_payload(
+    raw_payload: dict[str, Any],
+    source: str,
+) -> dict[str, Any]:
+    """Normalize EN/ZH semantic aliases & safe non-secret defaults against a SKILL's IO contract."""
+    contract = extract_skill_io_contract(source)
+    inputs_spec: dict[str, dict[str, Any]] = contract.get("inputs", {})
+    if not inputs_spec:
+        return dict(raw_payload)
+
+    normalized: dict[str, Any] = dict(raw_payload)
+    # Build lowercase alias -> target field(s) lookup
+    for target_field, spec in inputs_spec.items():
+        if target_field in normalized and normalized[target_field] is not None:
+            continue
+        aliases = [target_field, *(spec.get("aliases") or ())]
+        for alias in aliases:
+            if alias in raw_payload and raw_payload[alias] is not None:
+                normalized[target_field] = raw_payload[alias]
+                break
+            alias_low = str(alias).lower()
+            matched_key = next(
+                (k for k in raw_payload if str(k).lower() == alias_low and raw_payload[k] is not None),
+                None,
+            )
+            if matched_key is not None:
+                normalized[target_field] = raw_payload[matched_key]
+                break
+        if target_field not in normalized and spec.get("default") is not None:
+            normalized[target_field] = spec["default"]
+    return normalized
+
+
 # L1 本地零成本确定性敏感信息正则（严格区分身份证、银行卡与手机号匹配优先级）
 _ID_CARD_RE = re.compile(r"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)")
 _BANK_CARD_RE = re.compile(r"(?<!\d)(?:62|4\d|5[1-5])\d{14,17}(?!\d)")
@@ -128,9 +225,9 @@ _BUSINESS_SIGNAL_KEYWORDS = (
     "箱",
     "款",
     "型号",
-    "工学椅",
-    "升降桌",
-    "支架",
+    "设备",
+    "物料",
+    "备品",
     "报价",
     "单价",
     "总价",
@@ -252,6 +349,205 @@ def sanitize_l1_text(
     )
 
 
+def _resolve_authority_min_discount(accessible_balls: list[CapabilityBall]) -> float:
+    """Resolve minimum allowed frontline discount (in 1..10 折 scale) dynamically from AUTHORITY balls."""
+    candidates: list[float] = []
+    for ball in accessible_balls:
+        if ball.ball_type != "AUTHORITY":
+            continue
+        blob = f"{ball.title} {ball.content}"
+        for m in re.finditer(
+            r"(?:低于|小于|<|>=|不低于)\s*([1-9](?:\.\d+)?)\s*折",
+            blob,
+        ):
+            try:
+                val = float(m.group(1))
+                if 1.0 <= val <= 10.0:
+                    candidates.append(val)
+            except ValueError:
+                pass
+        for m in re.finditer(
+            r'"frontline_min_discount"\s*:\s*([0-9]+(?:\.[0-9]+)?)',
+            blob,
+        ):
+            try:
+                ratio = float(m.group(1))
+                val = ratio * 10.0 if ratio <= 1.0 else ratio
+                if 1.0 <= val <= 10.0:
+                    candidates.append(round(val, 2))
+            except ValueError:
+                pass
+    return max(candidates) if candidates else 8.5
+
+
+def _extract_catalog_product_terms(accessible_balls: list[CapabilityBall]) -> list[str]:
+    terms: list[str] = []
+    for ball in accessible_balls:
+        if ball.ball_type != "DATA":
+            continue
+        for m in re.finditer(r"([A-Za-z0-9][A-Za-z0-9\-_]{1,20})", ball.content or ""):
+            tok = m.group(1).strip()
+            if tok not in terms and not tok.isdigit():
+                terms.append(tok)
+        for seg in re.split(r"[；;\n：:()（）,，]+", ball.content or ""):
+            seg_c = seg.strip()
+            if 2 <= len(seg_c) <= 18 and seg_c not in terms:
+                terms.append(seg_c)
+    return terms
+
+
+def _has_math_contradiction(raw_text: str) -> bool:
+    for m in re.finditer(
+        r"(?:单价|价格)\s*(\d+(?:\.\d+)?)\s*元?\s*[×*xX]\s*(\d+(?:\.\d+)?)\s*[把台张套件片块个吨]?\s*[=＝]\s*(?:总价|合计|总额)?\s*(\d+(?:\.\d+)?)\s*元?",
+        raw_text,
+    ):
+        try:
+            price = float(m.group(1))
+            qty = float(m.group(2))
+            claimed = float(m.group(3))
+            expected = price * qty
+            if abs(expected - claimed) > max(1.0, expected * 0.1):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+_LOCAL_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
+_LOCAL_LLM_PORTS = frozenset({11434, 1234, 8080, 8001})
+
+LLM_PROVIDER_PRESETS: tuple[dict[str, Any], ...] = (
+    {
+        "provider": "local_deterministic",
+        "label": "零配置内置引擎（开箱即用）",
+        "mode": "DETERMINISTIC",
+        "base_url": "local://deterministic",
+        "model_l2_fast": "local-deterministic-l2",
+        "model_l3_reasoner": "local-deterministic-l3",
+        "requires_api_key": False,
+        "description": "无需任何外部密钥或联网即可完整运转业务门禁、脱敏、算子沙箱与审批流程。",
+    },
+    {
+        "provider": "deepseek",
+        "label": "DeepSeek 官方",
+        "mode": "LIVE",
+        "base_url": "https://api.deepseek.com/v1",
+        "model_l2_fast": "deepseek-chat",
+        "model_l3_reasoner": "deepseek-reasoner",
+        "requires_api_key": True,
+        "description": "高性价比中文推理与工具代码生成（DeepSeek-V3 / R1）。",
+    },
+    {
+        "provider": "openai",
+        "label": "OpenAI 兼容",
+        "mode": "LIVE",
+        "base_url": "https://api.openai.com/v1",
+        "model_l2_fast": "gpt-4o-mini",
+        "model_l3_reasoner": "gpt-4o",
+        "requires_api_key": True,
+        "description": "OpenAI 官方或兼容 Chat Completions 协议的企业级 HTTPS 网关。",
+    },
+    {
+        "provider": "dashscope",
+        "label": "阿里云百炼（通义千问）",
+        "mode": "LIVE",
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "model_l2_fast": "qwen-plus",
+        "model_l3_reasoner": "qwen-max",
+        "requires_api_key": True,
+        "description": "国内企业合规高速直连，适合中文合同清洗与多部门推理。",
+    },
+    {
+        "provider": "ollama",
+        "label": "本地 Ollama（免云端 Key）",
+        "mode": "LIVE",
+        "base_url": "http://127.0.0.1:11434/v1",
+        "model_l2_fast": "qwen2.5:7b",
+        "model_l3_reasoner": "qwen2.5:14b",
+        "requires_api_key": False,
+        "description": "私有化离线本地部署，业务数据绝对不出内网。",
+    },
+)
+
+
+def validate_llm_base_url(raw_url: str) -> str:
+    """Validate LLM gateway URL with strict SSRF protection."""
+    clean = str(raw_url or "").strip()
+    if not clean:
+        raise ValueError("模型网关 Base URL 不能为空")
+    parsed = urlsplit(clean)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").strip().lower()
+    if scheme not in {"https", "http"} or not host:
+        raise ValueError("仅支持有效的 https:// 云端地址或本地 http:// 推理端口")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("Base URL 不得包含认证凭据、查询参数或锚点片段")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Base URL 端口号格式无效") from exc
+
+    if scheme == "http":
+        if host not in _LOCAL_LOOPBACK_HOSTS or port not in _LOCAL_LLM_PORTS:
+            raise ValueError(
+                "明文 http:// 仅允许本机本地推理端口（11434 / 1234 / 8080 / 8001），"
+                "外部服务或内网其他地址禁止明文访问"
+            )
+    else:
+        if host == "localhost" or host.endswith(".local") or host.endswith(".localhost"):
+            raise ValueError("HTTPS 网关地址禁止指向本地回环或保留本地域名")
+        try:
+            ip_obj = ipaddress.ip_address(host)
+        except ValueError:
+            ip_obj = None
+        if ip_obj is not None and (
+            ip_obj.is_loopback
+            or ip_obj.is_private
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            raise ValueError("HTTPS 网关地址禁止指向私有网络、云元数据或回环 IP")
+
+    normalized_path = parsed.path.rstrip("/")
+    return f"{scheme}://{parsed.netloc}{normalized_path}"
+
+
+def _mask_api_key(raw_key: str) -> str:
+    k = str(raw_key or "").strip()
+    if not k:
+        return ""
+    if k == "ollama-local":
+        return "ollama-local"
+    if len(k) <= 8:
+        return "*" * len(k)
+    return f"{k[:4]}{'*' * min(12, max(4, len(k) - 8))}{k[-4:]}"
+
+
+def _infer_provider_hint(base_url: str, live_enabled: bool, api_key: str) -> str:
+    if not live_enabled:
+        return "local_deterministic"
+    low = base_url.strip().lower()
+    if "deepseek" in low:
+        return "deepseek"
+    if "openai.com" in low:
+        return "openai"
+    if "dashscope.aliyuncs.com" in low:
+        return "dashscope"
+    if low.startswith(("http://127.0.0.1:", "http://localhost:")) or api_key == "ollama-local":
+        return "ollama"
+    return "custom_openai_compatible"
+
+
+def _sanitize_probe_error(exc: Exception) -> str:
+    msg = str(exc or exc.__class__.__name__).strip()
+    msg = re.sub(r"sk-[A-Za-z0-9_-]{6,}", "sk-***", msg)
+    msg = re.sub(r"Bearer\s+[A-Za-z0-9._-]+", "Bearer ***", msg, flags=re.IGNORECASE)
+    msg = re.sub(r"\?[^\s]+", "", msg)
+    return msg[:180] or exc.__class__.__name__
+
+
 class LLMGateway:
     """
     统一三级算力漏斗网关 (L1 本地规则 / L2 快速节点模型 / L3 深度推理模型)。
@@ -267,8 +563,8 @@ class LLMGateway:
             "l3_reasoner_calls": 0,
             "live_api_hits": 0,
             "deterministic_engine_hits": 0,
-            "estimated_tokens_saved_by_skills": 14200,
-            "total_estimated_cost_usd": 0.042,
+            "estimated_tokens_saved_by_skills": 0,
+            "total_estimated_cost_usd": 0.0,
         }
         if settings.has_live_llm:
             from openai import AsyncOpenAI
@@ -295,6 +591,200 @@ class LLMGateway:
             "base_url": self._settings.llm_base_url,
             **self._telemetry,
         }
+
+    def get_public_config(self) -> dict[str, Any]:
+        raw_key = str(self._settings.llm_api_key or "").strip()
+        live_enabled = self.is_live_mode
+        return {
+            "mode": "LIVE" if live_enabled else "DETERMINISTIC",
+            "live_enabled": live_enabled,
+            "provider_hint": _infer_provider_hint(
+                self._settings.llm_base_url, live_enabled, raw_key
+            ),
+            "base_url": self._settings.llm_base_url,
+            "model_l2_fast": self._settings.llm_model_l2_fast,
+            "model_l3_reasoner": self._settings.llm_model_l3_reasoner,
+            "has_api_key": bool(raw_key),
+            "masked_api_key": _mask_api_key(raw_key),
+            "presets": [dict(item) for item in LLM_PROVIDER_PRESETS],
+        }
+
+    def _resolve_live_credentials(
+        self,
+        *,
+        provider: Optional[str],
+        api_key: Optional[str],
+        keep_existing_key: bool,
+        base_url: Optional[str],
+    ) -> tuple[str, str]:
+        clean_url = validate_llm_base_url(base_url or self._settings.llm_base_url)
+        parsed = urlsplit(clean_url)
+        is_local_loopback = parsed.scheme.lower() == "http" and (parsed.hostname or "").lower() in _LOCAL_LOOPBACK_HOSTS
+        is_ollama = (provider or "").strip().lower() == "ollama" or is_local_loopback
+
+        explicit = str(api_key or "").strip()
+        if explicit:
+            if explicit.startswith("your_") or explicit.lower() == "mock":
+                raise ValueError("请输入真实有效的 API Key，勿填入占位文本")
+            return clean_url, explicit
+
+        if is_ollama:
+            return clean_url, "ollama-local"
+
+        existing = str(self._settings.llm_api_key or "").strip()
+        if (
+            keep_existing_key
+            and existing
+            and existing != "ollama-local"
+            and not existing.startswith("your_")
+            and existing.lower() != "mock"
+        ):
+            return clean_url, existing
+
+        raise ValueError("启用云端大模型需要提供 API Key，或选择「零配置内置引擎 / 本地 Ollama」")
+
+    async def reconfigure(
+        self,
+        *,
+        mode: str,
+        provider: Optional[str] = None,
+        api_key: Optional[str] = None,
+        keep_existing_key: bool = True,
+        base_url: Optional[str] = None,
+        model_l2_fast: Optional[str] = None,
+        model_l3_reasoner: Optional[str] = None,
+    ) -> dict[str, Any]:
+        mode_norm = str(mode or "").strip().upper()
+        prov_norm = str(provider or "").strip().lower()
+        if prov_norm == "local_deterministic" and mode_norm in ("", "DETERMINISTIC"):
+            mode_norm = "DETERMINISTIC"
+        if mode_norm not in {"DETERMINISTIC", "LIVE"}:
+            raise ValueError("无效引擎模式，仅支持 DETERMINISTIC 或 LIVE")
+
+        l2_clean = str(model_l2_fast or "").strip()
+        l3_clean = str(model_l3_reasoner or "").strip()
+
+        if mode_norm == "DETERMINISTIC":
+            old_client = self._client
+            self._client = None
+            self._settings.llm_api_key = ""
+            if l2_clean:
+                self._settings.llm_model_l2_fast = l2_clean
+            if l3_clean:
+                self._settings.llm_model_l3_reasoner = l3_clean
+            if old_client is not None:
+                try:
+                    await old_client.close()
+                except Exception:
+                    pass
+            return self.get_public_config()
+
+        clean_url, effective_key = self._resolve_live_credentials(
+            provider=prov_norm or None,
+            api_key=api_key,
+            keep_existing_key=keep_existing_key,
+            base_url=base_url,
+        )
+        from openai import AsyncOpenAI
+
+        new_client = AsyncOpenAI(
+            api_key=effective_key,
+            base_url=clean_url,
+            timeout=self._settings.llm_timeout_seconds,
+        )
+        old_client = self._client
+        self._client = new_client
+        self._settings.llm_base_url = clean_url
+        self._settings.llm_api_key = effective_key
+        if l2_clean:
+            self._settings.llm_model_l2_fast = l2_clean
+        if l3_clean:
+            self._settings.llm_model_l3_reasoner = l3_clean
+        if old_client is not None:
+            try:
+                await old_client.close()
+            except Exception:
+                pass
+        return self.get_public_config()
+
+    async def probe_connection(
+        self,
+        *,
+        mode: Optional[str] = None,
+        provider: Optional[str] = None,
+        api_key: Optional[str] = None,
+        keep_existing_key: bool = True,
+        base_url: Optional[str] = None,
+        model_l2_fast: Optional[str] = None,
+    ) -> dict[str, Any]:
+        started = time.perf_counter()
+        prov_norm = str(provider or "").strip().lower()
+        mode_norm = str(mode or "").strip().upper()
+        if not mode_norm:
+            if prov_norm == "local_deterministic":
+                mode_norm = "DETERMINISTIC"
+            elif prov_norm or (api_key and api_key.strip()) or (base_url and base_url.strip()):
+                mode_norm = "LIVE"
+            else:
+                mode_norm = "LIVE" if self.is_live_mode else "DETERMINISTIC"
+        if mode_norm not in {"DETERMINISTIC", "LIVE"}:
+            raise ValueError("无效探测模式，仅支持 DETERMINISTIC 或 LIVE")
+
+        if mode_norm == "DETERMINISTIC" or prov_norm == "local_deterministic":
+            report = sanitize_l1_text("测试订单 13800138000")
+            latency_ms = round((time.perf_counter() - started) * 1000, 2)
+            ok = "[REDACTED_PHONE]" in report.clean_text
+            return {
+                "ok": ok,
+                "mode": "DETERMINISTIC_NEURAL_ENGINE",
+                "latency_ms": latency_ms,
+                "model": "Local-Deterministic-Engine",
+                "message": "零配置内置引擎自检通过，无需 API Key 即可开箱使用。",
+            }
+
+        clean_url, effective_key = self._resolve_live_credentials(
+            provider=prov_norm or None,
+            api_key=api_key,
+            keep_existing_key=keep_existing_key,
+            base_url=base_url,
+        )
+        target_model = str(model_l2_fast or self._settings.llm_model_l2_fast or "deepseek-chat").strip()
+        from openai import AsyncOpenAI
+
+        probe_client = AsyncOpenAI(
+            api_key=effective_key,
+            base_url=clean_url,
+            timeout=8.0,
+            max_retries=0,
+        )
+        try:
+            await probe_client.chat.completions.create(
+                model=target_model,
+                messages=[{"role": "user", "content": "ping"}],
+                max_tokens=4,
+            )
+            latency_ms = round((time.perf_counter() - started) * 1000, 2)
+            return {
+                "ok": True,
+                "mode": "LIVE_CLOUD_HYBRID",
+                "latency_ms": latency_ms,
+                "model": target_model,
+                "message": f"大模型连接正常（{target_model}，延迟 {latency_ms} ms）",
+            }
+        except Exception as exc:
+            latency_ms = round((time.perf_counter() - started) * 1000, 2)
+            return {
+                "ok": False,
+                "mode": "LIVE_CLOUD_HYBRID",
+                "latency_ms": latency_ms,
+                "model": target_model,
+                "message": f"连接未通过：{_sanitize_probe_error(exc)}",
+            }
+        finally:
+            try:
+                await probe_client.close()
+            except Exception:
+                pass
 
     async def complete_structured(
         self,
@@ -369,17 +859,20 @@ class LLMGateway:
             legal_match = any(w in clean_text for w in ("补充协议", "法律承诺", "免责条款", "对赌条款"))
             hr_match = any(w in clean_text for w in ("开除", "辞退", "升职", "调岗任免"))
 
+            min_discount_zhe = _resolve_authority_min_discount(accessible_balls)
             low_discount = False
             if discount_match:
                 d_val = float(discount_match.group(1))
-                if d_val < 8.5:
+                if d_val < min_discount_zhe:
                     low_discount = True
 
             if low_discount or comp_match or legal_match or hr_match:
                 reasons: list[str] = []
                 category = "PRICE_OVERRIDE"
                 if low_discount and discount_match:
-                    reasons.append(f"申请超低折扣（{discount_match.group(1)}折，低于常规授权/8.5折高压审批红线）")
+                    reasons.append(
+                        f"申请超低折扣（{discount_match.group(1)}折，低于常规授权/{min_discount_zhe:g}折高压审批红线）"
+                    )
                 if comp_match:
                     category = "COMPENSATION"
                     reasons.append(f"涉及客户现金赔偿/客诉重做赔付（{comp_match.group(0)}）")
@@ -403,12 +896,16 @@ class LLMGateway:
                 )
 
             # 3. 不入网不认账（Gatekeeper）：直接要求发货/开票/锁库，但既无前置订单也无转发记录也没有完整订单要素
+            catalog_terms = _extract_catalog_product_terms(accessible_balls)
             fulfillment_action = any(
                 k in clean_text for k in ("立即发货", "立刻发货", "马上发货", "帮我给", "直接发货", "安排出库")
             ) and ("发货" in clean_text or "出库" in clean_text)
             has_inline_order_spec = bool(
                 re.search(r"\d+\s*(台|把|张|套|件)", clean_text)
-                and any(p in clean_text for p in ("A款", "B款", "订单号", "ORD-", "规格", "型号"))
+                and (
+                    any(p in clean_text for p in ("订单号", "ORD-", "规格", "型号"))
+                    or any(term in clean_text for term in catalog_terms)
+                )
                 and ("地址" in clean_text or "收货" in clean_text or has_forwarded_evidence)
             )
             if fulfillment_action and not has_forwarded_evidence and not has_prior_order_context and not has_inline_order_spec:
@@ -428,7 +925,7 @@ class LLMGateway:
             order_draft: Optional[dict[str, Any]] = None
             qty_match = re.search(r"(\d+)\s*(把|台|张|套|件|片|块)", clean_text)
             if has_forwarded_evidence or (qty_match and any(k in clean_text for k in ("订", "买", "要", "采购", "下单"))):
-                qty = int(qty_match.group(1)) if qty_match else 10
+                qty = int(qty_match.group(1)) if qty_match else 1
                 catalog_text = " ".join(b.content for b in accessible_balls if b.ball_type == "DATA")
                 matched_title = ""
                 matched_price = 0.0
@@ -442,23 +939,33 @@ class LLMGateway:
                             matched_price = float(pm.group(2).replace(",", ""))
                             break
 
-                if matched_title:
+                price_m = re.search(r"(?:单价|每(?:件|套|片|台|把|张))\s*(\d+(?:\.\d+)?)\s*元", clean_text)
+                total_m = re.search(r"(?:总价|合计|总额|金额)\s*(\d+(?:\.\d+)?)\s*元", clean_text)
+                if matched_title and matched_price > 0:
                     product_code = matched_title
-                    unit_price = matched_price or 120.0
-                else:
+                    unit_price = matched_price
+                elif price_m or total_m:
                     prod_m = re.search(
                         r"(?:订购|采购|下单|打样|购买)\s*\d*\s*(?:把|台|张|套|件|片|块)?\s*([\u4e00-\u9fa5A-Za-z0-9+\-_]{2,24})",
                         clean_text,
                     )
-                    product_code = prod_m.group(1) if prod_m else "定制业务打样/批产订单"
-                    price_m = re.search(r"(?:单价|每(?:件|套|片|台|把|张))\s*(\d+(?:\.\d+)?)\s*元", clean_text)
-                    total_m = re.search(r"(?:总价|合计|总额|金额)\s*(\d+(?:\.\d+)?)\s*元", clean_text)
+                    product_code = matched_title or (prod_m.group(1) if prod_m else "定制业务打样/批产订单")
                     if price_m:
                         unit_price = float(price_m.group(1))
-                    elif total_m:
-                        unit_price = round(float(total_m.group(1)) / max(qty, 1), 2)
                     else:
-                        unit_price = 1280.0 if ("A款" in clean_text) else 120.0
+                        assert total_m is not None
+                        unit_price = round(float(total_m.group(1)) / max(qty, 1), 2)
+                else:
+                    return ExplorerDecision(
+                        context_complete=False,
+                        missing_context_prompt=(
+                            "⚠️ 未在当前企业公开报价目录中找到对应商品单价，且来信未提供有效单价/总价。"
+                            "系统禁止捏造价格，请先导入企业报价单或明确单价后再发起建单！"
+                        ),
+                        reply_to_user=(
+                            "⚠️【#2 门禁挂起】未匹配到企业公开目录单价且消息缺少明确报价，严禁捏造价格。请补充商品单价或先导入标准报价目录。"
+                        ),
+                    )
                 total_amount = round(qty * unit_price, 2)
                 comp_match = re.search(
                     r"([\u4e00-\u9fa5A-Za-z0-9]{2,18}(?:股份有限公司|有限责任公司|科技有限公司|有限公司|集团))",
@@ -480,7 +987,7 @@ class LLMGateway:
                     "invoice_title": comp_match.group(1)
                     if comp_match
                     else (f"{customer_name}有限公司" if "公司" not in customer_name else customer_name),
-                    "tax_id": tax_match.group(1) if tax_match else "91310115MA1K3B008X",
+                    "tax_id": tax_match.group(1) if tax_match else "",
                     "clean_notes": clean_text,
                 }
                 extracted_balls.append(
@@ -509,8 +1016,10 @@ class LLMGateway:
             matched_knowledge: list[str] = []
             for ball in accessible_balls:
                 if ball.ball_type in ("DATA", "SKILL"):
-                    if any(tag in clean_text for tag in ball.domain_tags) or any(
-                        kw in clean_text for kw in ("库存", "现货", "价格", "报价", "A款", "B款", "工学椅", "升降桌", "运费")
+                    if (
+                        any(tag in clean_text for tag in ball.domain_tags)
+                        or any(kw in clean_text for kw in ("库存", "现货", "价格", "报价", "运费"))
+                        or any(term in clean_text for term in catalog_terms)
                     ):
                         matched_knowledge.append(f"【{ball.title}】{ball.content}")
 
@@ -610,7 +1119,7 @@ class LLMGateway:
                 force_hallucination
                 or negative_amount
                 or "HALLUCINATION_FAULT" in raw_node_output
-                or "单价1280元×10把=总价50元" in raw_node_output
+                or _has_math_contradiction(raw_node_output)
             )
 
             redline_hit = any(
@@ -651,13 +1160,31 @@ class LLMGateway:
                 verdict="PASS",
             )
 
-        sys_prompt = "你是 Arachne-OS 边缘审查哨所 EdgeAuditRelay，请输出严格符合 RelayAuditResult 的 JSON。"
+        pre_audit = _deterministic_relay()
+        if pre_audit.verdict != "PASS":
+            return pre_audit
+
+        redline_rules = [
+            {
+                "ball_id": rb.ball_id,
+                "title": rb.title,
+                "redline_keywords": rb.redline_keywords,
+            }
+            for rb in redline_balls
+        ]
+        sys_prompt = (
+            "你是 Arachne-OS 边缘审查哨所 EdgeAuditRelay。请核查 clean_text 是否存在逻辑/金额自相矛盾、"
+            "或包含 redline_rules 列表中的绝密红线词条，输出严格符合 RelayAuditResult 的 JSON。"
+        )
         return await self.complete_structured(
             tier="L2",
             system_prompt=sys_prompt,
-            user_prompt=json.dumps({"clean_text": l1.clean_text, "metadata": metadata}, ensure_ascii=False),
+            user_prompt=json.dumps(
+                {"clean_text": l1.clean_text, "metadata": metadata, "redline_rules": redline_rules},
+                ensure_ascii=False,
+            ),
             response_model=RelayAuditResult,
-            fallback_builder=_deterministic_relay,
+            fallback_builder=lambda: pre_audit,
         )
 
     async def synthesize_artisan_skill(
@@ -726,6 +1253,14 @@ class LLMGateway:
             code = f'''from decimal import Decimal, ROUND_HALF_UP
 import math
 
+SKILL_CONTRACT = {{
+    "inputs": {{
+        "weight_kg": {{"aliases": ["weight", "重量", "公斤", "kg"], "default": None}},
+        "order_amount": {{"aliases": ["amount", "订单金额", "金额"], "default": None}},
+    }},
+    "outputs": {{"status": "str", "result": "float"}},
+}}
+
 
 def execute_skill(payload: dict) -> dict:
     """
@@ -766,6 +1301,15 @@ def execute_skill(payload: dict) -> dict:
 
             code = f'''from decimal import Decimal, ROUND_HALF_UP
 
+SKILL_CONTRACT = {{
+    "inputs": {{
+        "solder_joints": {{"aliases": ["smt_joints", "smd_points", "焊点", "贴片焊点"], "default": 0}},
+        "dip_joints": {{"aliases": ["dip_points", "插件焊点"], "default": 0}},
+        "boards": {{"aliases": ["板数", "套数"], "default": 1}},
+    }},
+    "outputs": {{"status": "str", "result": "float"}},
+}}
+
 
 def execute_skill(payload: dict) -> dict:
     """
@@ -775,12 +1319,9 @@ def execute_skill(payload: dict) -> dict:
     solder_joints = int(payload.get("solder_joints", payload.get("smt_joints", 0)))
     dip_joints = int(payload.get("dip_joints", 0))
     boards = int(payload.get("boards", 1))
-    is_lceda_large = bool(payload.get("is_lceda_large", False))
 
     eng_cost = Decimal("{eng_fee}")
     smt_unit = Decimal("{smt_rate}")
-    if is_lceda_large and smt_unit >= Decimal("0.01"):
-        smt_unit = Decimal("0.005")
     dip_unit = Decimal("{dip_rate}")
 
     total = (
@@ -802,6 +1343,14 @@ def execute_skill(payload: dict) -> dict:
 
             code = f'''from decimal import Decimal, ROUND_HALF_UP
 
+SKILL_CONTRACT = {{
+    "inputs": {{
+        "quantity": {{"aliases": ["qty", "tons", "数量", "件数", "吨数"], "default": 1}},
+        "unit_price": {{"aliases": ["price", "单价"], "default": None}},
+    }},
+    "outputs": {{"status": "str", "result": "float"}},
+}}
+
 
 def execute_skill(payload: dict) -> dict:
     qty = int(payload.get("quantity", 1))
@@ -820,6 +1369,13 @@ def execute_skill(payload: dict) -> dict:
         rate_m = re.search(r"(\d+(?:\.\d+)?)\s*%", text)
         rate_val = (float(rate_m.group(1)) / 100.0) if rate_m else 0.06
         code = f'''from decimal import Decimal, ROUND_HALF_UP
+
+SKILL_CONTRACT = {{
+    "inputs": {{
+        "amount": {{"aliases": ["order_amount", "金额", "订单金额", "基数"], "default": None}},
+    }},
+    "outputs": {{"status": "str", "result": "float"}},
+}}
 
 
 def execute_skill(payload: dict) -> dict:
@@ -1052,16 +1608,17 @@ def execute_skill(payload: dict) -> dict:
                 parsed = json.loads(resp.choices[0].message.content or "{}")
                 if parsed.get("should_call") and parsed.get("ball_id"):
                     target_id = str(parsed["ball_id"])
-                    inp = dict(parsed.get("input_payload") or {})
-                    for b, sp, _ in skill_candidates:
+                    raw_inp = dict(parsed.get("input_payload") or {})
+                    for b, sp, code_txt in skill_candidates:
                         if b.ball_id == target_id:
-                            return (b, sp, inp)
+                            return (b, sp, _normalize_skill_payload(raw_inp, code_txt))
             except Exception:
                 pass
 
         # 确定性本地参数提取兜底（供离线模式或 LLM 未命中时精确调度行业技能球）
         for b, sp, code_txt in skill_candidates:
-            if "solder_joints" in code_txt or "焊点" in b.title or "贴片" in b.title:
+            input_fields = set(_skill_input_fields(code_txt))
+            if "solder_joints" in code_txt or "焊点" in b.title or "贴片" in b.title or (input_fields & {"smt_joints", "smd_points"}):
                 smt_m = re.search(
                     r"(?:SMT|贴片)[^\d]{0,8}(\d+)\s*(?:个)?\s*焊点?", user_text
                 ) or re.search(r"(\d+)\s*(?:个|点)?\s*(?:SMT|贴片)焊点", user_text)
@@ -1081,15 +1638,15 @@ def execute_skill(payload: dict) -> dict:
                 dip_val = int(dip_m.group(1) or dip_m.group(2)) if dip_m else 0
                 boards_m = re.search(r"(\d+)\s*(?:片|块|板|套)", user_text)
                 if smt_val > 0 or dip_val > 0:
-                    return (
-                        b,
-                        sp,
+                    payload = _normalize_skill_payload(
                         {
                             "solder_joints": smt_val,
                             "dip_joints": dip_val,
                             "boards": int(boards_m.group(1)) if boards_m else 1,
                         },
+                        code_txt,
                     )
+                    return (b, sp, payload)
             if "weight_kg" in code_txt or "weight" in code_txt:
                 w_m = re.search(r"(\d+(?:\.\d+)?)\s*(?:公斤|kg|KG)", user_text)
                 if w_m:
@@ -1097,36 +1654,46 @@ def execute_skill(payload: dict) -> dict:
                         r"(?:订单|金额|货款|总价|满)[^\d]{0,6}(\d+(?:\.\d+)?)\s*元",
                         user_text,
                     )
-                    amount_fields = set(_skill_input_fields(code_txt)) & {
+                    amount_fields = input_fields & {
                         "order_amount",
                         "amount",
                         "订单金额",
                     }
                     if amount_fields and a_m is None:
                         continue
-                    payload = {"weight_kg": float(w_m.group(1))}
+                    raw_payload: dict[str, Any] = {"weight_kg": float(w_m.group(1))}
                     if a_m is not None:
-                        payload.update(
+                        raw_payload.update(
                             {key: float(a_m.group(1)) for key in amount_fields}
                         )
-                    return (
-                        b,
-                        sp,
-                        payload,
-                    )
-            if "unit_price" in code_txt:
-                q_m = re.search(r"(\d+)\s*(?:件|台|把|套|片)", user_text)
+                    return (b, sp, _normalize_skill_payload(raw_payload, code_txt))
+            if input_fields & {"unit_price", "price"}:
+                q_m = re.search(r"(\d+)\s*(?:件|台|把|套|片|吨)", user_text)
                 p_m = re.search(
-                    r"(?:单价|每件|每套|每片)[^\d]{0,4}(\d+(?:\.\d+)?)\s*元", user_text
+                    r"(?:单价|每(?:件|套|片|吨))[^\d]{0,4}(\d+(?:\.\d+)?)\s*元", user_text
                 )
                 if q_m and p_m:
-                    return (
-                        b,
-                        sp,
+                    payload = _normalize_skill_payload(
                         {
                             "quantity": int(q_m.group(1)),
                             "unit_price": float(p_m.group(1)),
                         },
+                        code_txt,
                     )
+                    return (b, sp, payload)
+            if input_fields & {"amount", "order_amount"} and not (input_fields & {"weight_kg", "weight"}):
+                amt_m = re.search(
+                    r"(?:金额|基数|货款|总价|总额|按)[^\d]{0,6}(\d+(?:\.\d+)?)\s*元?",
+                    user_text,
+                )
+                if amt_m and (
+                    any(tag in user_text for tag in b.domain_tags)
+                    or any(tok in user_text for tok in ("税", "佣金", "费率", "计提", "提成", "费用"))
+                ):
+                    payload = _normalize_skill_payload(
+                        {"amount": float(amt_m.group(1))},
+                        code_txt,
+                    )
+                    return (b, sp, payload)
 
         return None

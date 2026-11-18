@@ -43,7 +43,7 @@ class HumanBlackBoxManager:
             HumanBlackBoxContract(
                 contract_id="CONTRACT_LEADER_HV_APPROVAL",
                 slot_id="ROLE_LEADER",
-                task_name="基层组长高压线风控拍板",
+                task_name="主管风控审批",
                 allowed_input_fields=[
                     "ticket_id",
                     "initiator_name",

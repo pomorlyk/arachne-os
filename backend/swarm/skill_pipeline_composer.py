@@ -14,6 +14,7 @@ from core.topology_resolver import (
     resolve_leader_user_and_slot,
     resolve_slot_by_role_keywords,
 )
+from seed_demo import ensure_seed_skill_script
 from swarm.evolution_arena import run_skill_in_isolated_subprocess, sandbox_ast_guard
 
 
@@ -56,8 +57,8 @@ PIPELINE_PRESETS: list[dict[str, Any]] = [
         "default_test_payload": {
             "sku": "SKU-STD-01",
             "quantity": 50,
-            "unit_price": 1280.0,
-            "cost_unit_price": 760.0,
+            "unit_price": 500.0,
+            "cost_unit_price": 300.0,
             "weight_kg": 18.5,
         },
     },
@@ -121,6 +122,48 @@ PIPELINE_PRESETS: list[dict[str, Any]] = [
 ]
 
 
+def _resolve_dynamic_source_balls(
+    particles: Any, seed_ids: list[str]
+) -> list[str]:
+    """Seed 球在当前企业不存在时，按类型/语义动态映射到当前企业 ACTIVE 球（如新创世企业）。"""
+    if particles is None:
+        return list(seed_ids)
+    active_balls = [
+        b
+        for b in particles.list_all_balls()
+        if b.status == "ACTIVE" and b.ball_type in ("DATA", "SKILL", "AUTHORITY")
+    ]
+    resolved: list[str] = []
+    used: set[str] = set()
+    for idx, bid in enumerate(seed_ids):
+        existing = particles.get_ball(bid)
+        if (
+            existing is not None
+            and existing.status == "ACTIVE"
+            and existing.ball_type in ("DATA", "SKILL", "AUTHORITY")
+            and bid not in used
+        ):
+            resolved.append(bid)
+            used.add(bid)
+            continue
+        preferred_type = (
+            "AUTHORITY"
+            if "AUTH" in bid
+            else ("SKILL" if "SKILL" in bid else "DATA")
+        )
+        candidate = next(
+            (b for b in active_balls if b.ball_type == preferred_type and b.ball_id not in used),
+            None,
+        ) or next((b for b in active_balls if b.ball_id not in used), None)
+        if candidate is not None:
+            resolved.append(candidate.ball_id)
+            used.add(candidate.ball_id)
+        else:
+            resolved.append(bid)
+            used.add(bid)
+    return resolved
+
+
 def get_pipeline_presets(state: Any = None) -> list[dict[str, Any]]:
     presets = []
     containers = getattr(state, "containers", None) if state is not None else None
@@ -141,10 +184,11 @@ def get_pipeline_presets(state: Any = None) -> list[dict[str, Any]]:
                 copy["target_slot_id"] = ld_slot
             else:
                 copy["target_slot_id"] = fl_slot
-        copy["source_skill_ball_ids"] = [
+        raw_sources = [
             auth_ball if bid == "AUTH_GATE_GUARD" else bid
             for bid in copy["source_skill_ball_ids"]
         ]
+        copy["source_skill_ball_ids"] = _resolve_dynamic_source_balls(particles, raw_sources)
         presets.append(copy)
     return presets
 
@@ -186,11 +230,14 @@ class SkillPipelineComposer:
         source_ids: list[str],
         preset_id: Optional[str] = None,
     ) -> str:
-        if preset_id:
+        if preset_id and preset_id != "custom_dynamic_chain":
             for p in PIPELINE_PRESETS:
                 if p["preset_id"] == preset_id:
                     return str(p["domain_mode"])
-        raise ValueError("An explicit supported preset is required; arbitrary source composition is unavailable")
+            raise ValueError("An explicit supported preset is required; unknown preset_id")
+        if len(source_ids) >= 2:
+            return "DYNAMIC_CHAIN"
+        raise ValueError("An explicit supported preset or at least 2 ACTIVE source balls are required")
 
     def _collect_source_balls_info(
         self, source_skill_ball_ids: list[str]
@@ -206,6 +253,22 @@ class SkillPipelineComposer:
                 raise ValueError(f"Source ball must exist and be ACTIVE: {bid}")
             if ball.ball_type not in ("DATA", "SKILL", "AUTHORITY"):
                 raise ValueError(f"Unsupported source ball type: {bid}")
+            source_code_text: Optional[str] = None
+            if ball.ball_type == "SKILL" and ball.executable_code_path:
+                materialized = ensure_seed_skill_script(
+                    ball.executable_code_path, self.sandbox_dir
+                )
+                candidate = materialized or Path(ball.executable_code_path)
+                if not candidate.is_absolute():
+                    candidate = self.sandbox_dir / candidate
+                if candidate.exists():
+                    try:
+                        raw_code = candidate.read_text(encoding="utf-8")
+                        sandbox_ast_guard(raw_code)
+                        if "def execute_skill" in raw_code:
+                            source_code_text = raw_code
+                    except Exception:
+                        source_code_text = None
             info_list.append({
                 "ball_id": ball.ball_id,
                 "title": ball.title,
@@ -214,10 +277,46 @@ class SkillPipelineComposer:
                 "domain_tags": list(ball.domain_tags),
                 "executable_code_path": ball.executable_code_path,
                 "content_hash": hashlib.sha256(ball.model_dump_json().encode()).hexdigest(),
-                "used_as": "REFERENCE_ONLY",
-                "code_executed": False,
+                "used_as": "SANDOX_COMPOSED_EXEC" if source_code_text else "REFERENCE_ONLY",
+                "code_executed": bool(source_code_text),
+                "_source_code": source_code_text,
             })
         return info_list
+
+    def _compile_embedded_skill_helpers(
+        self, source_balls: list[dict[str, Any]]
+    ) -> tuple[str, list[tuple[int, str, str]]]:
+        """将源 SKILL 球的真实 execute_skill 函数内联编译为沙箱安全子函数。"""
+        import re as _re
+
+        helper_blocks: list[str] = []
+        hooked: list[tuple[int, str, str]] = []
+        for idx, sb in enumerate(source_balls):
+            raw_code = sb.get("_source_code")
+            if not raw_code:
+                continue
+            fn_name = f"_embedded_skill_{idx}"
+            cleaned_lines = []
+            for line in raw_code.splitlines():
+                stripped = line.strip()
+                if stripped.startswith(("import ", "from ")):
+                    # 沙箱脚本顶部已安全导入 math/json，过滤重复 import，且禁止额外非白名单导入
+                    if stripped in ("import math", "import json"):
+                        continue
+                    continue
+                cleaned_lines.append(line)
+            body = "\n".join(cleaned_lines)
+            if not _re.search(r"\bdef\s+execute_skill\s*\(", body):
+                continue
+            body = _re.sub(
+                r"\bdef\s+execute_skill\s*\(",
+                f"def {fn_name}(",
+                body,
+                count=1,
+            )
+            helper_blocks.append(body)
+            hooked.append((idx, sb["ball_id"], fn_name))
+        return "\n\n".join(helper_blocks), hooked
 
     def _generate_composite_pipeline_code(
         self,
@@ -225,17 +324,51 @@ class SkillPipelineComposer:
         pipeline_title: str,
         source_balls: list[dict[str, Any]],
     ) -> str:
-        s1_id = source_balls[0]["ball_id"] if len(source_balls) > 0 else "STAGE_1_BALL"
-        s2_id = source_balls[1]["ball_id"] if len(source_balls) > 1 else "STAGE_2_BALL"
-        s3_id = source_balls[2]["ball_id"] if len(source_balls) > 2 else "STAGE_3_BALL"
+        stage_ball_ids = [sb["ball_id"] for sb in source_balls]
+        while len(stage_ball_ids) < 3:
+            stage_ball_ids.append(stage_ball_ids[-1] if stage_ball_ids else "STAGE_BALL")
+        embedded_code, hooked_skills = self._compile_embedded_skill_helpers(source_balls)
+        hook_calls_code = "\n".join(
+            f'''    try:
+        _sub_res_{idx} = {fn_name}(dict(payload))
+        _embedded_results[{json.dumps(bid)}] = _sub_res_{idx}
+    except Exception as _exc:
+        _embedded_results[{json.dumps(bid)}] = {{"status": "handled_fallback", "error": str(_exc)}}'''
+            for idx, bid, fn_name in hooked_skills
+        )
+        dynamic_stages_meta = [
+            {
+                "stage_index": i + 1,
+                "stage_id": f"stage_{i + 1}_{sb['ball_type'].lower()}",
+                "stage_name": sb["title"],
+                "source_ball_id": sb["ball_id"],
+                "ball_type": sb["ball_type"],
+                "has_embedded_skill": bool(sb.get("_source_code")),
+            }
+            for i, sb in enumerate(source_balls)
+        ]
+        hook_map_entries = ", ".join(
+            f"{json.dumps(bid)}: {fn_name}" for _idx, bid, fn_name in hooked_skills
+        )
 
         # 严格符合 sandbox_ast_guard：仅导入 math，严禁任何双下划线属性与禁止内置函数
         return f'''import math
 
 PIPELINE_DOMAIN_MODE = {json.dumps(domain_mode)}
 PIPELINE_TITLE = {json.dumps(pipeline_title, ensure_ascii=False)}
-STAGE_SOURCE_BALLS = [None, None, None]
-SOURCE_REFERENCE_BALLS = [{json.dumps(s1_id)}, {json.dumps(s2_id)}, {json.dumps(s3_id)}]
+STAGE_SOURCE_BALLS = {repr(stage_ball_ids)}
+SOURCE_REFERENCE_BALLS = {repr([sb["ball_id"] for sb in source_balls])}
+DYNAMIC_STAGE_SPECS = {repr(dynamic_stages_meta)}
+
+{embedded_code}
+
+EMBEDDED_SKILL_HOOKS = {{{hook_map_entries}}}
+
+
+def _run_embedded_hooks(payload: dict) -> dict:
+    _embedded_results = {{}}
+{hook_calls_code if hook_calls_code else "    pass"}
+    return _embedded_results
 
 
 def _number(payload, key, default, alias=None):
@@ -255,7 +388,7 @@ def _number(payload, key, default, alias=None):
 
 def _run_order_profit_pipeline(payload: dict) -> dict:
     quantity = _number(payload, "quantity", 50.0, "qty")
-    unit_price = _number(payload, "unit_price", 1280.0, "price")
+    unit_price = _number(payload, "unit_price", 500.0, "price")
     cost_unit_price = _number(payload, "cost_unit_price", round(unit_price * 0.60, 2))
     weight_kg = _number(payload, "weight_kg", round(quantity * 0.35, 2))
 
@@ -587,15 +720,70 @@ def _run_contract_rebate_pipeline(payload: dict) -> dict:
     }}
 
 
+def _run_dynamic_chain_pipeline(payload: dict) -> dict:
+    current = dict(payload)
+    stage_breakdown = []
+    numeric_total = 0.0
+    for spec in DYNAMIC_STAGE_SPECS:
+        bid = spec["source_ball_id"]
+        fn = EMBEDDED_SKILL_HOOKS.get(bid)
+        if fn is not None:
+            try:
+                stage_out = fn(dict(current))
+            except Exception as exc:
+                stage_out = {{"status": "error", "error": str(exc)}}
+            if isinstance(stage_out, dict):
+                val = stage_out.get("result")
+                if isinstance(val, (int, float)):
+                    numeric_total += float(val)
+                current.update({{k: v for k, v in stage_out.items() if k not in ("status",)}})
+            else:
+                stage_out = {{"result": stage_out}}
+        else:
+            stage_out = {{
+                "reference_ball_id": bid,
+                "ball_type": spec["ball_type"],
+                "context_applied": True,
+            }}
+        stage_breakdown.append({{
+            "stage_index": spec["stage_index"],
+            "stage_id": spec["stage_id"],
+            "stage_name": spec["stage_name"],
+            "source_ball_id": bid,
+            "inputs": dict(payload),
+            "outputs": stage_out,
+        }})
+    final_output = {{
+        "stage_count": len(stage_breakdown),
+        "executed_skill_count": len(EMBEDDED_SKILL_HOOKS),
+        "aggregated_metric": round(numeric_total, 2),
+        "stage_results": [s["outputs"] for s in stage_breakdown],
+    }}
+    return {{
+        "status": "ok",
+        "pipeline_mode": "DYNAMIC_CHAIN",
+        "result": round(numeric_total, 2),
+        "stage_breakdown": stage_breakdown,
+        "final_output": final_output,
+    }}
+
+
 def execute_skill(payload: dict) -> dict:
     if "pipeline_mode" in payload and payload["pipeline_mode"] != PIPELINE_DOMAIN_MODE:
         raise ValueError("Preset domain cannot be overridden")
     mode = PIPELINE_DOMAIN_MODE
+    if mode == "DYNAMIC_CHAIN":
+        return _run_dynamic_chain_pipeline(payload)
+    embedded_outputs = _run_embedded_hooks(payload)
     if mode == "SUPPLY_REPLENISH":
-        return _run_supply_replenish_pipeline(payload)
-    if mode == "CONTRACT_REBATE":
-        return _run_contract_rebate_pipeline(payload)
-    return _run_order_profit_pipeline(payload)
+        res = _run_supply_replenish_pipeline(payload)
+    elif mode == "CONTRACT_REBATE":
+        res = _run_contract_rebate_pipeline(payload)
+    else:
+        res = _run_order_profit_pipeline(payload)
+    if embedded_outputs:
+        res["embedded_skill_outputs"] = embedded_outputs
+    return res
 '''
 
     def _resolve_target_slot_id(
@@ -628,10 +816,12 @@ def execute_skill(payload: dict) -> dict:
     ) -> DualSyncAsyncDict:
         presets = self.get_pipeline_presets()
         matched_preset = None
-        if preset_id:
+        if preset_id and preset_id != "custom_dynamic_chain":
             matched_preset = next(
                 (p for p in presets if p["preset_id"] == preset_id), None
             )
+            if matched_preset is None:
+                raise ValueError(f"Unknown preset_id: {preset_id}")
         elif pipeline_title:
             matched_preset = next(
                 (
@@ -642,9 +832,6 @@ def execute_skill(payload: dict) -> dict:
                 ),
                 None,
             )
-
-        if matched_preset is None:
-            raise ValueError("An explicit supported preset is required; arbitrary source composition is unavailable")
 
         if matched_preset is not None:
             pipeline_title = pipeline_title or matched_preset["pipeline_title"]
@@ -661,16 +848,20 @@ def execute_skill(payload: dict) -> dict:
             pipeline_title or "多球联立复合求解技能链 (Master Pipeline)"
         ).strip()
         resolved_source_ids = list(source_skill_ball_ids if source_skill_ball_ids is not None else [])
-        if len(resolved_source_ids) != 3 or len(set(resolved_source_ids)) != 3:
-            raise ValueError("Exactly three distinct ACTIVE source references are required")
+        if matched_preset is None and not resolved_source_ids:
+            raise ValueError("An explicit supported preset or 2~5 distinct ACTIVE source balls are required")
+        if not (2 <= len(resolved_source_ids) <= 5) or len(set(resolved_source_ids)) != len(resolved_source_ids):
+            raise ValueError("Between 2 and 5 distinct ACTIVE source references are required")
+        effective_preset_id = matched_preset["preset_id"] if matched_preset else "custom_dynamic_chain"
         domain_mode = self._detect_domain_mode(
-            clean_title, pipeline_instruction, resolved_source_ids, preset_id=matched_preset["preset_id"]
+            clean_title, pipeline_instruction, resolved_source_ids, preset_id=effective_preset_id
         )
 
         default_payload_by_mode = {
             "ORDER_PROFIT": PIPELINE_PRESETS[0]["default_test_payload"],
             "SUPPLY_REPLENISH": PIPELINE_PRESETS[1]["default_test_payload"],
             "CONTRACT_REBATE": PIPELINE_PRESETS[2]["default_test_payload"],
+            "DYNAMIC_CHAIN": {"quantity": 25, "unit_price": 100.0, "weight_kg": 8.0, "order_amount": 2500.0},
         }
         effective_test_payload = dict(
             test_payload if test_payload is not None else default_payload_by_mode.get(domain_mode, {})
@@ -686,8 +877,14 @@ def execute_skill(payload: dict) -> dict:
             if creator.role_view not in ("manager", "boss"):
                 raise ValueError("A management creator identity is required")
         self._validate_payload(effective_test_payload)
-        bridge_summary = "Preset template arithmetic; source balls are references and their code is not composed or executed."
-        token_telemetry = {"llm_calls": 0, "estimated_tokens": 0, "total_latency_ms": 0, "mode": "PRESET_TEMPLATE"}
+        source_code_executed = any(bool(sb.get("code_executed")) for sb in source_balls_info)
+        implementation_kind = "COMPOSED_SANDBOX_CHAIN" if source_code_executed else "PRESET_TEMPLATE"
+        bridge_summary = (
+            f"已将 {len(resolved_source_ids)} 颗源能力球（含 {sum(bool(sb.get('code_executed')) for sb in source_balls_info)} 个真实 Python SKILL 算子）联立编译为复合沙箱技能链。"
+            if source_code_executed
+            else "Preset template arithmetic; source balls are referenced per stage."
+        )
+        token_telemetry = {"llm_calls": 0, "estimated_tokens": 0, "total_latency_ms": 0, "mode": implementation_kind}
 
         pipeline_id = f"PIPE_{uuid.uuid4().hex[:8].upper()}"
         short_id = pipeline_id.replace("PIPE_", "")
@@ -699,6 +896,10 @@ def execute_skill(payload: dict) -> dict:
             pipeline_title=clean_title,
             source_balls=source_balls_info,
         )
+        public_source_balls_info = [
+            {k: v for k, v in sb.items() if k != "_source_code"}
+            for sb in source_balls_info
+        ]
         sandbox_ast_guard(code)
 
         script_filename = f"skill_{proposal_id.lower()}.py"
@@ -731,7 +932,7 @@ def execute_skill(payload: dict) -> dict:
         }
 
         merged_tags = ["复合技能链", "多球联立", "报价", "物流", "财税"]
-        for sb in source_balls_info:
+        for sb in public_source_balls_info:
             for t in sb.get("domain_tags", []):
                 if t not in merged_tags:
                     merged_tags.append(t)
@@ -746,7 +947,7 @@ def execute_skill(payload: dict) -> dict:
             if resolved_slot_id != "SLOT_BOSS"
             else ["SLOT_BOSS"],
             content=(
-                f"Unvalidated {matched_preset['preset_id']} preset template. "
+                f"Unvalidated {effective_preset_id} composite pipeline. "
                 f"Source references: {', '.join(resolved_source_ids)}. {bridge_summary}"
             ),
             executable_code_path=script_filename,
@@ -786,7 +987,7 @@ def execute_skill(payload: dict) -> dict:
                         "domain_mode": domain_mode,
                         "sandbox_process_passed": True,
                         "validation_status": "UNVALIDATED",
-                        "implementation": "PRESET_TEMPLATE",
+                        "implementation": implementation_kind,
                     },
                 )
 
@@ -795,15 +996,15 @@ def execute_skill(payload: dict) -> dict:
             "proposal_id": proposal_id,
             "proposer_id": proposer_id,
             "source_hash": hashlib.sha256(code.encode()).hexdigest(),
-            "preset_id": matched_preset["preset_id"],
+            "preset_id": effective_preset_id,
             "candidate_status": "CANDIDATE",
             "validation_status": "UNVALIDATED",
             "promoted": False,
             "evidence_provenance": {
-                "implementation": "PRESET_TEMPLATE",
-                "source_code_executed": False,
+                "implementation": implementation_kind,
+                "source_code_executed": source_code_executed,
                 "independent_business_validation": False,
-                "source_references": source_balls_info,
+                "source_references": public_source_balls_info,
             },
             "pipeline_title": clean_title,
             "domain_mode": domain_mode,
@@ -811,7 +1012,7 @@ def execute_skill(payload: dict) -> dict:
             "master_ball": master_ball.model_dump(),
             "created_ball": master_ball.model_dump(),
             "source_skill_ball_ids": resolved_source_ids,
-            "source_balls": source_balls_info,
+            "source_balls": public_source_balls_info,
             "pipeline_instruction": pipeline_instruction,
             "bridge_summary": bridge_summary,
             "mounted_to_slot_id": None,

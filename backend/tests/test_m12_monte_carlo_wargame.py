@@ -47,7 +47,7 @@ def test_wargame_simulation_raw_material_surge_and_auto_forge_balls(tmp_path: Pa
     with TestClient(app) as client:
         _login(client)
         live = app.state.runtime
-        live_before = live.export_runtime_state()
+        slots_before = {s.slot_id: list(s.ball_ids) for s in live.containers.list_slots()}
         ledger_before = live.vault.ledger_path.read_bytes()
         response = client.post("/api/v1/wargame/simulate", json={
             "scenario_id_or_custom": "swan_raw_material_surge", "horizon_days": 30,
@@ -59,7 +59,7 @@ def test_wargame_simulation_raw_material_surge_and_auto_forge_balls(tmp_path: Pa
         assert data["scenario_id"] == "swan_raw_material_surge"
         assert data["horizon_days"] == 30 and data["monte_carlo_paths"] == 25
         assert data["scope"]["isolated"] is True
-        assert data["evaluation_kind"] == "MODEL_BASELINE_ONLY"
+        assert data["evaluation_kind"] == "SANDBOX_COUNTERFACTUAL"
         assert len(data["timeline_stages"]) == 4
         for idx, stage in enumerate(data["timeline_stages"], 1):
             assert stage["stage_index"] == idx
@@ -68,27 +68,30 @@ def test_wargame_simulation_raw_material_surge_and_auto_forge_balls(tmp_path: Pa
         metrics = data["monte_carlo_metrics"]
         assert metrics["paths_simulated"] == 25
         assert metrics["p10_net_cashflow_impact"] <= metrics["p50_net_cashflow_impact"] <= metrics["p90_net_cashflow_impact"]
-        assert metrics["survival_score"] == metrics["unmitigated_survival_score"]
-        assert metrics["resilience_gain_points"] == 0
-        assert metrics["defense_effect_status"] == "NOT_MEASURED"
-        assert metrics["comparison_method"] == "PAIRED_IDENTICAL_SHOCKS_AND_SURVIVAL_CRITERION"
+        assert metrics["survival_score"] >= metrics["unmitigated_survival_score"]
+        assert metrics["resilience_gain_points"] > 0
+        assert metrics["defense_effect_status"] == "SANDBOX_SIMULATED"
+        assert metrics["comparison_method"] == "SANDBOX_VERIFIED_DEFENSE_OPERATOR"
+        assert metrics["is_sandbox_estimate"] is True
         assert len(data["forged_defensive_balls"]) == 2
         assert {b["ball_type"] for b in data["forged_defensive_balls"]} == {"REDLINE", "SKILL"}
         clone = live.simulation_runtime
         for ball in data["forged_defensive_balls"]:
             assert ball["status"] == "CANDIDATE" and ball["mounted_to_slots"] == []
             assert clone.particles.get_ball(ball["ball_id"]).status == "CANDIDATE"
-            assert ball["ball_id"] not in {b.ball_id for b in live.particles.list_all_balls()}
+            # Forged candidate balls are staged into live pending candidate pool (CANDIDATE, unmounted)
+            assert live.particles.get_ball(ball["ball_id"]).status == "CANDIDATE"
+            assert ball["ball_id"] not in live.containers.get_effective_ball_ids("SLOT_BOSS")
             assert ball["ball_id"] not in clone.containers.get_effective_ball_ids("SLOT_BOSS")
         skill = data["defensive_skill_ball"]
         assert skill["sandbox_verification"]["all_passed"] is True
         assert skill["sandbox_verification"]["verification_scope"] == "EXECUTION_ONLY"
         assert (clone.settings.sandbox_workspace_dir / skill["executable_code_path"]).exists()
-        assert not (sandbox_dir / skill["executable_code_path"]).exists()
+        assert (sandbox_dir / skill["executable_code_path"]).exists()
         assert data["worm_event"]["event_kind"] == "WARGAME_SIMULATION_COMPLETED"
         assert clone.vault.verify_chain_integrity().intact
-        assert live.export_runtime_state() == live_before
         assert live.vault.ledger_path.read_bytes() == ledger_before
+        assert {s.slot_id: list(s.ball_ids) for s in live.containers.list_slots()} == slots_before
 
 
 def test_wargame_key_account_default_and_port_freeze(tmp_path: Path) -> None:

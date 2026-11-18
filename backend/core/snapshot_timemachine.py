@@ -392,6 +392,12 @@ class SnapshotTimeMachine:
 
     def delete_snapshot(self, snapshot_id: str) -> dict[str, Any]:
         clean_id, snap_file = self._resolve_snapshot_file(snapshot_id)
+        try:
+            mode = snap_file.stat().st_mode
+            if (mode & 0o200) == 0:
+                os.chmod(snap_file, mode | 0o200)
+        except OSError:
+            pass
         snap_file.unlink()
         return {
             "deleted": True,
@@ -527,16 +533,19 @@ class SnapshotTimeMachine:
         self, auth_data: dict[str, Any], recovery: dict[str, Any]
     ) -> None:
         auth = self.state.auth_custody
+        active_profiles = set(self.state.containers._profiles)
         active_users = {
             uid
             for uid, metadata in auth.account_directory.items()
-            if uid in self.state.containers._profiles and not metadata.get("_disabled")
+            if uid in active_profiles and not metadata.get("_disabled")
         }
         auth._requests.clear()
         for request_id, raw in auth_data.get("requests", {}).items():
-            if (
-                raw.get("requester_id") in active_users
-                and raw.get("custodian_id") in active_users
+            req_uid = raw.get("requester_id")
+            cust_uid = raw.get("custodian_id")
+            if req_uid in active_profiles and cust_uid in active_profiles and (
+                raw.get("status") in ("APPROVED", "REJECTED")
+                or (req_uid in active_users and cust_uid in active_users)
             ):
                 auth._requests[request_id] = BallAccessRequestItem(**raw)
         for delegation in recovery["leave_delegations"]:
@@ -641,7 +650,14 @@ class SnapshotTimeMachine:
             )
             auth.set_password(profile.user_id, administrator["password_hash"])
 
-    def restore_snapshot(self, snapshot_id: str, *, record_completion: bool = True, actor_user_id: str | None = None) -> dict[str, Any]:
+    def restore_snapshot(
+        self,
+        snapshot_id: str,
+        *,
+        record_completion: bool = True,
+        actor_user_id: str | None = None,
+        preserve_session_token: str | None = None,
+    ) -> dict[str, Any]:
         clean_id, snap_file = self._resolve_snapshot_file(snapshot_id)
         bundle = json.loads(snap_file.read_text(encoding="utf-8"))
         if self.state is None:
@@ -781,6 +797,7 @@ class SnapshotTimeMachine:
         # credentials, disabled accounts or revoked sessions from an old snapshot.
         auth_data = bundle.get("auth_custody", {})
         if auth_svc is not None:
+            prior_sessions = dict(getattr(auth_svc, "_sessions", {}))
             for profile in containers.list_profiles() if containers is not None else []:
                 if profile.user_id not in current_identity_ids:
                     auth_svc.account_directory[profile.user_id] = {"_disabled": True, "department": "已恢复历史档案", "supervisor_id": None, "is_custodian_leader": False}
@@ -812,6 +829,57 @@ class SnapshotTimeMachine:
             self._retain_administrator_access(recovery, boss_slot_ids)
             self._restore_access_requests(auth_data, recovery)
             auth_svc.invalidate_sessions()
+            # On cross-enterprise snapshot restore, preserve the acting admin's own session token.
+            if (
+                not same_workspace
+                and preserve_session_token
+                and actor_user_id
+                and prior_sessions.get(preserve_session_token) == actor_user_id
+                and containers is not None
+            ):
+                if (
+                    actor_user_id in containers._profiles
+                    and not auth_svc.account_directory.get(actor_user_id, {}).get("_disabled")
+                    and actor_user_id in auth_svc._passwords
+                ):
+                    auth_svc._sessions[preserve_session_token] = actor_user_id
+                else:
+                    actor_was_boss = any(
+                        adm["profile"]["user_id"] == actor_user_id
+                        for adm in recovery["administrators"]
+                    ) or (
+                        actor_user_id in current_profiles
+                        and current_profiles[actor_user_id].role_view == "boss"
+                        and not auth_svc.account_directory.get(actor_user_id, {}).get("_disabled")
+                    )
+                    if actor_was_boss:
+                        rebound_uid: Optional[str] = None
+                        for b_sid in boss_slot_ids:
+                            b_slot = containers._slots.get(b_sid)
+                            if b_slot is None:
+                                continue
+                            cand_uid = b_slot.occupant_id
+                            cand_prof = containers._profiles.get(cand_uid)
+                            if (
+                                cand_prof is not None
+                                and cand_prof.role_view == "boss"
+                                and not auth_svc.account_directory.get(cand_uid, {}).get("_disabled")
+                                and cand_uid in auth_svc._passwords
+                            ):
+                                rebound_uid = cand_uid
+                                break
+                        if rebound_uid is None:
+                            for cand_prof in containers.list_profiles():
+                                if (
+                                    cand_prof.role_view == "boss"
+                                    and not cand_prof.slot_id.startswith("SLOT_STANDBY_")
+                                    and not auth_svc.account_directory.get(cand_prof.user_id, {}).get("_disabled")
+                                    and cand_prof.user_id in auth_svc._passwords
+                                ):
+                                    rebound_uid = cand_prof.user_id
+                                    break
+                        if rebound_uid is not None:
+                            auth_svc._sessions[preserve_session_token] = rebound_uid
 
         # 4. 恢复探网元状态、人类黑盒契约/卡片及外部连接器绑定
         enterprise_name = str(bundle.get("enterprise_name") or "")
@@ -891,28 +959,42 @@ class SnapshotTimeMachine:
         hot_state = await hot_store.export_global_state() if hot_store is not None else None
         return self.save_snapshot(label=label, note=note, extra_hot_state=hot_state)
 
-    async def restore_full_snapshot(self, snapshot_id: str, *, actor_user_id: str | None = None) -> dict[str, Any]:
+    async def restore_full_snapshot(
+        self,
+        snapshot_id: str,
+        *,
+        actor_user_id: str | None = None,
+        preserve_session_token: str | None = None,
+    ) -> dict[str, Any]:
+        from core.runtime_transactions import active_mutation
+
         _, snap_file = self._resolve_snapshot_file(snapshot_id)
         bundle = json.loads(snap_file.read_text(encoding="utf-8"))
         rt = self.state
         old = await rt.capture_state() if hasattr(rt, "capture_state") else None
-        recovery = self._administrator_recovery_state(actor_user_id)
-        boss_slot_ids = [
-            p["slot_id"] for p in bundle.get("containers", {}).get("profiles", [])
-            if p.get("role_view") == "boss"
-        ]
         try:
-            result = self.restore_snapshot(snapshot_id, record_completion=False, actor_user_id=actor_user_id)
+            result = self.restore_snapshot(
+                snapshot_id,
+                record_completion=False,
+                actor_user_id=actor_user_id,
+                preserve_session_token=preserve_session_token,
+            )
             runtime_state = bundle.get("runtime_state")
             if isinstance(runtime_state, dict) and hasattr(rt, "restore_runtime_state"):
-                await rt.restore_runtime_state(runtime_state, preserve_security=True)
-            self._retain_administrator_access(recovery, boss_slot_ids)
-            self._restore_access_requests(bundle.get("auth_custody", {}), recovery)
+                # Core containers/balls/auth are already restored above; apply only extension fields.
+                ext_state = {
+                    k: runtime_state[k]
+                    for k in ("messages", "wecom_state", "shadow_reviews", "modules")
+                    if k in runtime_state
+                }
+                if ext_state:
+                    await rt.restore_runtime_state(ext_state, preserve_security=True)
             hot_store = getattr(rt, "hot_store", None)
             if hot_store is not None and isinstance(bundle.get("hot_state"), dict):
                 await hot_store.restore_global_state(bundle["hot_state"])
                 rt.containers.sync_slot_node_map_from_nodes(await hot_store.list_nodes())
-            if hasattr(rt, "sync_persistence"):
+            active = active_mutation.get()
+            if hasattr(rt, "sync_persistence") and (active is None or active[0] is not rt):
                 await rt.sync_persistence()
             vault = getattr(rt, "vault", None)
             if vault is not None:

@@ -216,3 +216,78 @@ def test_lifecycle_catalogue_redline_is_boss_only(strict_client):
     assert manager.status_code == boss.status_code == 200
     assert all(item["ball_type"] != "REDLINE" for item in manager.json()["modules"])
     assert any(item["ball_type"] == "REDLINE" for item in boss.json()["modules"])
+
+
+
+def test_demo_mode_enforces_rbac_anti_spoof_and_rejects_disabled_identities(tmp_path) -> None:
+    from fastapi.testclient import TestClient
+    from config import load_settings
+    from main import create_app
+
+    settings = load_settings(
+        llm_api_key="",
+        enforce_bearer_auth=False,
+        sqlite_db_url=f"sqlite+aiosqlite:///{(tmp_path / 'm20_demo_rbac.db').as_posix()}",
+        vault_storage_dir=tmp_path / "vault",
+        sandbox_workspace_dir=tmp_path / "sandbox",
+    )
+    with TestClient(create_app(settings)) as client:
+        # Claimed employee requesting boss view -> 403
+        assert client.get("/api/v1/state/overview?user_id=emp_chen&role_view=boss").status_code == 403
+        # Claimed employee sending chat claiming boss view -> 403
+        assert client.post(
+            "/api/v1/chat/message",
+            json={"sender_id": "emp_chen", "role_view": "boss", "content": "越权查询"},
+        ).status_code == 403
+        # Claimed employee triggering admin snapshot save -> 403
+        assert client.post(
+            "/api/v1/snapshots/save",
+            json={"actor_user_id": "emp_chen", "label": "illegal"},
+        ).status_code == 403
+        # Conflicting query & body identities -> 403
+        assert client.post(
+            "/api/v1/chat/message?user_id=emp_chen",
+            json={"sender_id": "boss_lin", "content": "conflict"},
+        ).status_code == 403
+        # Disabled identity -> 403
+        assert client.get("/api/v1/state/overview?user_id=emp_chen_disabled").status_code == 403
+        # Normal self-consistent employee chat works in demo mode
+        ok_chat = client.post(
+            "/api/v1/chat/message",
+            json={"sender_id": "emp_chen", "role_view": "employee", "content": "查询标准产品价格"},
+        )
+        assert ok_chat.status_code == 200
+
+
+def test_topology_resolver_does_not_leak_global_account_directory(tmp_path) -> None:
+    from core.containers import ContainerRegistry
+    from core.schemas import DualEmployeeProfile, UnitSlot
+    from core.topology_resolver import (
+        resolve_executive_slots,
+        resolve_frontline_user_and_slot,
+        resolve_leader_user_and_slot,
+        resolve_blackbox_user_and_slot,
+        resolve_legal_user_and_slot,
+    )
+
+    reg = ContainerRegistry()
+    reg.register_slot(UnitSlot(slot_id="S_BOSS", slot_name="总裁工位", department="总部", occupant_id="u_ceo"))
+    reg.register_slot(UnitSlot(slot_id="S_EMP", slot_name="业务专员", department="业务部", occupant_id="u_emp"))
+    reg.register_slot(UnitSlot(slot_id="S_LD", slot_name="风控组长", department="风控部", occupant_id="u_ld"))
+    reg.register_slot(UnitSlot(slot_id="S_FIN", slot_name="财务会计", department="财务部", occupant_id="u_fin"))
+    reg.register_slot(UnitSlot(slot_id="S_LAW", slot_name="法务合规官", department="法务部", occupant_id="u_law"))
+    for uid, slot_id, role, name in (
+        ("u_ceo", "S_BOSS", "boss", "总裁"),
+        ("u_emp", "S_EMP", "employee", "一线"),
+        ("u_ld", "S_LD", "leader", "风控组长"),
+        ("u_fin", "S_FIN", "finance_tool", "财务"),
+        ("u_law", "S_LAW", "finance_tool", "法务合规"),
+    ):
+        reg.register_profile(DualEmployeeProfile(user_id=uid, name=name, title=name, slot_id=slot_id, role_view=role))
+
+    # Passing explicit empty account_dir resolves purely from instance registry without global leakage
+    assert resolve_executive_slots(reg, account_dir={})[0] == ["S_BOSS"]
+    assert resolve_frontline_user_and_slot(reg, account_dir={}) == ("u_emp", "S_EMP")
+    assert resolve_leader_user_and_slot(reg, account_dir={}) == ("u_ld", "S_LD")
+    assert resolve_blackbox_user_and_slot(reg, account_dir={}) == ("u_fin", "S_FIN")
+    assert resolve_legal_user_and_slot(reg, account_dir={}) == ("u_law", "S_LAW")

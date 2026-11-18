@@ -55,7 +55,7 @@ class BallRequestPayload(BaseModel):
     ball_id: str
     grant_mode: Literal["LEASE_TTL", "PERMANENT"] = "LEASE_TTL"
     ttl_minutes: int = 120
-    reason: str = "跨岗业务协同需要调用该权能球"
+    reason: str = "跨岗业务协同需要调用该能力模块"
 
 
 class DecideBallRequestPayload(BaseModel):
@@ -199,10 +199,10 @@ async def create_ball_request(
             user_name=item.requester_name,
             facade_bot="GOVERNANCE",
             chat_type="SINGLE",
-            inbound_text=f"申请挂载权能球 [{item.ball_title}]（{mode_label}）：{item.reason}",
+            inbound_text=f"申请挂载能力模块 [{item.ball_title}]（{mode_label}）：{item.reason}",
             outbound_reply=(
-                f"📨【用球申请已提交 · {item.request_id}】\n"
-                f"• 目标权能球：{item.ball_title} ({item.ball_id})\n"
+                f"📨【权限申请已提交 · {item.request_id}】\n"
+                f"• 目标能力模块：{item.ball_title} ({item.ball_id})\n"
                 f"• 分管负责人：{item.custodian_name}\n"
                 f"• 状态：等待分管负责人审批通过后自动挂载至你的岗位容器 ({item.requester_slot_id})。"
             ),
@@ -258,8 +258,8 @@ async def decide_ball_request(
                 chat_type="SINGLE",
                 direction="OUTBOUND",
                 content=(
-                    f"{'✅【用球申请已批准】' if payload.approve else '❌【用球申请已驳回】'} ({item.request_id})\n"
-                    f"• 权能球：{item.ball_title} ({item.ball_id})\n"
+                    f"{'✅【权限申请已批准】' if payload.approve else '❌【权限申请已驳回】'} ({item.request_id})\n"
+                    f"• 能力模块：{item.ball_title} ({item.ball_id})\n"
                     f"• 审批人：{item.custodian_name} · {item.decision_comment}"
                 ),
                 structured_card={
@@ -341,17 +341,12 @@ async def handover_slot_occupant(
             ),
         )
     try:
-        normalized_mode: Literal["LEAVE_DELEGATION", "RESIGN_HANDOVER"] = (
-            "LEAVE_DELEGATION"
-            if payload.handover_mode in ("LEAVE_DELEGATION", "TEMP_RELIEF")
-            else "RESIGN_HANDOVER"
-        )
         res = svc.handover_slot_occupant(
             actor_user_id=actor_uid,
             target_slot_id=payload.target_slot_id,
             new_user_id=payload.new_user_id,
             new_person_name=payload.new_person_name,
-            handover_mode=normalized_mode,
+            handover_mode=payload.handover_mode,
             reason=payload.reason,
             initial_password=payload.initial_password,
         )
@@ -373,7 +368,7 @@ async def handover_slot_occupant(
                     summary=(
                         f"🔄 岗人分离换人交接：[{res['target_slot_id']}] 由 {res['previous_user_id']} "
                         f"移交至 {res['new_person_name']} ({res['new_user_id']})，"
-                        f"零损耗继承 {res['inherited_ball_count']} 颗权能球"
+                        f"零损耗继承 {res['inherited_ball_count']} 项能力模块"
                     ),
                     payload={**res, "rehydrated_node_ids": rehydrated_ids},
                 )

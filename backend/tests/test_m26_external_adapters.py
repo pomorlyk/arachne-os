@@ -333,3 +333,102 @@ async def test_webhook_network_error_metadata_does_not_expose_secret_url(tmp_pat
     msg = await adapter.push_interactive_card('fin_wang', 'GOVERNANCE', card)
     assert msg.structured_card['delivery']['status'] == 'FAILED'
     assert 'test-secret-never-export' not in json.dumps(adapter.export_state())
+
+
+
+import pytest
+
+
+@pytest.mark.asyncio
+async def test_wecom_ws_multi_facade_delivery_and_legal_review_contract(tmp_path) -> None:
+    import json
+    from pathlib import Path
+    from config import ArachneSettings
+    from core.schemas import BlackBoxTaskCard, WorkTicket
+    from surfaces.wecom_gateway import WeComBotWSAdapter
+
+    settings = ArachneSettings(
+        _env_file=None,
+        llm_api_key="",
+        wecom_adapter_mode="WECOM_BOT_WS",
+        wecom_bot_id="bot-main",
+        wecom_bot_secret="",
+        sqlite_db_url=f"sqlite+aiosqlite:///{(Path(tmp_path) / 'm26_multi_facade.db').as_posix()}",
+        vault_storage_dir=Path(tmp_path) / "vault",
+        sandbox_workspace_dir=Path(tmp_path) / "sandbox",
+    )
+    adapter = WeComBotWSAdapter(
+        settings,
+        facade_bot="COPILOT",
+        bot_facade_map={"bot-governance": "GOVERNANCE"},
+    )
+    captured_calls: list[tuple] = []
+
+    async def _handler_with_facade(user_id: str, content: str, chat_type: str, facade_bot=None) -> str:
+        captured_calls.append((user_id, content, chat_type, facade_bot))
+        return f"reply:{facade_bot}"
+
+    adapter.bind_inbound_handler(_handler_with_facade)
+
+    class _AckWs:
+        def __init__(self):
+            self.frames = []
+
+        async def send(self, raw):
+            outgoing = json.loads(raw)
+            self.frames.append(outgoing)
+            await adapter._handle_ws_frame({"headers": outgoing["headers"], "errcode": 0}, self)
+
+    ws = _AckWs()
+    await adapter._process_callback(
+        {
+            "headers": {"req_id": "req-bb-1"},
+            "body": {
+                "msgid": "msg-bb-1",
+                "aibotid": "bot-governance",
+                "chattype": "single",
+                "from": {"userid": "emp_chen"},
+                "msgtype": "text",
+                "text": {"content": "法务审查"},
+            },
+        },
+        ws,
+    )
+    assert captured_calls == [("emp_chen", "法务审查", "SINGLE", "GOVERNANCE")]
+
+    card = BlackBoxTaskCard(
+        card_id="CARD_LEGAL_01",
+        ticket_id="TKT_LEGAL_01",
+        contract_id="LEGAL_CONTRACT_01",
+        target_slot_id="SLOT_LEGAL_01",
+        card_kind="LEGAL_REVIEW",
+        minimized_payload={"reason": "非标条款"},
+    )
+    msg = await adapter.push_interactive_card("fin_wang", "GOVERNANCE", card)
+    assert msg.structured_card is not None
+    assert msg.structured_card["delivery"]["status"] == "PENDING_EXTERNAL_DELIVERY"
+    assert "⚖️" in msg.content
+
+    await adapter.record_conversation_pair(
+        user_id="emp_chen",
+        user_name="陈",
+        facade_bot="COPILOT",
+        chat_type="SINGLE",
+        inbound_text="你好",
+        outbound_reply="您好",
+    )
+    status = adapter.get_transport_status()
+    assert status["last_card_delivery"]["card_id"] == "CARD_LEGAL_01"
+    assert status["last_card_delivery"]["status"] == "PENDING_EXTERNAL_DELIVERY"
+
+    wt = WorkTicket(
+        ticket_id="TKT_LEGAL_STATUS",
+        subtree_root_id="SUBTREE_TEST",
+        node_id="NODE_TEST",
+        initiator_id="emp_chen",
+        slot_id="SLOT_LEGAL_01",
+        facade_bot="COPILOT",
+        status="PENDING_LEGAL_BLACKBOX",
+        summary="Legal review ticket",
+    )
+    assert wt.status == "PENDING_LEGAL_BLACKBOX"

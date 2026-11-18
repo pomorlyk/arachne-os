@@ -52,6 +52,8 @@ class ArachneSettings(BaseSettings):
     # Secure by default; False is an explicit local-demo compatibility mode.
     enforce_bearer_auth: bool = Field(default=True)
     bootstrap_password: str = Field(default="")
+    # Disabled by default to avoid silent macOS Keychain lookups unless explicitly enabled.
+    allow_keychain_llm_key: bool = Field(default=False)
 
     @property
     def has_live_llm(self) -> bool:
@@ -59,18 +61,42 @@ class ArachneSettings(BaseSettings):
         return bool(key and not key.startswith("your_") and key != "mock")
 
 
+def _clean_env_api_key(name: str) -> str:
+    val = os.environ.get(name, "").strip()
+    if val and not val.startswith("your_") and val.lower() != "mock":
+        return val
+    return ""
+
+
 def load_settings(**overrides) -> ArachneSettings:
     explicit_key_passed = "llm_api_key" in overrides
     settings = ArachneSettings(**overrides)
+    if "allow_keychain_llm_key" not in overrides and os.environ.get("ARACHNE_ALLOW_KEYCHAIN_LLM_KEY"):
+        raw_kc = os.environ["ARACHNE_ALLOW_KEYCHAIN_LLM_KEY"].strip().lower()
+        settings.allow_keychain_llm_key = raw_kc in ("1", "true", "yes", "on")
     if explicit_key_passed:
         settings.llm_api_key = str(overrides["llm_api_key"] or "").strip()
         return settings
 
     if not settings.has_live_llm:
-        env_key = os.environ.get("LLM_API_KEY", "").strip()
-        if env_key and not env_key.startswith("your_") and env_key != "mock":
+        env_key = _clean_env_api_key("LLM_API_KEY")
+        deepseek_key = _clean_env_api_key("DEEPSEEK_API_KEY")
+        openai_key = _clean_env_api_key("OPENAI_API_KEY")
+        if env_key:
             settings.llm_api_key = env_key
-        else:
+        elif deepseek_key:
+            settings.llm_api_key = deepseek_key
+            if "llm_base_url" not in overrides and not os.environ.get("LLM_BASE_URL"):
+                settings.llm_base_url = "https://api.deepseek.com/v1"
+        elif openai_key:
+            settings.llm_api_key = openai_key
+            if "llm_base_url" not in overrides and not os.environ.get("LLM_BASE_URL"):
+                settings.llm_base_url = "https://api.openai.com/v1"
+            if "llm_model_l2_fast" not in overrides and not os.environ.get("LLM_MODEL_L2_FAST"):
+                settings.llm_model_l2_fast = "gpt-4o-mini"
+            if "llm_model_l3_reasoner" not in overrides and not os.environ.get("LLM_MODEL_L3_REASONER"):
+                settings.llm_model_l3_reasoner = "gpt-4o"
+        elif settings.allow_keychain_llm_key:
             try:
                 keychain_key = subprocess.check_output(
                     ["security", "find-generic-password", "-s", "deepseek-api-key", "-w"],

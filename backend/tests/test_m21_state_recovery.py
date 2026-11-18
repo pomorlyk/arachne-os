@@ -128,7 +128,7 @@ def test_vault_serializes_process_writers(tmp_path):
     import sys
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
     script = 'from core.blackbox_vault import BlackBoxVault; import sys; v=BlackBoxVault(sys.argv[1]); [v.append_event("PROCESS", "root", "actor", {"i": i}) for i in range(12)]'
-    writers = [subprocess.Popen([sys.executable, '-c', script, str(tmp_path)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(4)]
+    writers = [subprocess.Popen([sys.executable, '-c', script, str(tmp_path)], cwd=str(Path(__file__).resolve().parent.parent), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(4)]
     for proc in writers:
         _, err = proc.communicate(timeout=30)
         assert proc.returncode == 0, err.decode()
@@ -279,3 +279,47 @@ def test_workspace_reset_clears_callback_receipts_metadata_and_old_principal_rep
         client.portal.call(adapter._process_callback, frame, restored_replay_socket)
         assert restored_replay_socket.frames == []
         assert adapter.export_state()['delivery_metadata']['last_error']['kind'] == 'INBOUND_UNAUTHORIZED'
+
+
+
+@pytest.mark.asyncio
+async def test_persist_workspace_state_preserves_audit_counter_and_uses_extension_runtime_state(tmp_path: Path) -> None:
+    import json
+    from sqlalchemy import select
+    from config import load_settings
+    from database import ORMImmutableAuditCounter, ORMWorkspaceStateMeta
+    from surfaces.api_routes import create_arachne_runtime
+
+    settings = load_settings(
+        enforce_bearer_auth=False,
+        llm_api_key="",
+        sqlite_db_url=f"sqlite+aiosqlite:///{(tmp_path / 'm21_upsert.db').as_posix()}",
+        vault_storage_dir=tmp_path / "vault",
+        sandbox_workspace_dir=tmp_path / "sandbox",
+    )
+    rt = await create_arachne_runtime(settings)
+    try:
+        async with rt.hot_store._session_factory() as session:
+            session.add(
+                ORMImmutableAuditCounter(
+                    user_id="emp_probe_counter",
+                    boundary_probes=42,
+                )
+            )
+            await session.commit()
+
+        await rt.sync_persistence()
+        await rt.sync_persistence()
+
+        async with rt.hot_store._session_factory() as session:
+            counter = await session.get(ORMImmutableAuditCounter, "emp_probe_counter")
+            assert counter is not None
+            assert counter.boundary_probes == 42
+
+            meta_row = (await session.execute(select(ORMWorkspaceStateMeta))).scalar_one()
+            meta_payload = json.loads(meta_row.payload_json)
+            runtime_state = meta_payload["runtime_state"]
+            assert runtime_state["schema_version"] == 2
+            assert set(runtime_state.keys()) <= {"schema_version", "messages", "wecom_state", "shadow_reviews", "modules"}
+    finally:
+        await rt.close()

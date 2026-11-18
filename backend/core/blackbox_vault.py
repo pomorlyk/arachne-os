@@ -239,9 +239,15 @@ class BlackBoxVault:
             return results
 
     def list_golden_benchmarks(self, domain_tag: Optional[str] = None) -> list[dict[str, Any]]:
-        records = self.read_records(event_kind="GOLDEN_BENCHMARK_SEALED")
+        all_records = self.read_records()
+        epoch_start_idx = 0
+        for idx, rec in enumerate(all_records):
+            if rec.event_kind == "WORKSPACE_EPOCH_STARTED":
+                epoch_start_idx = idx + 1
         samples: list[dict[str, Any]] = []
-        for rec in records:
+        for rec in all_records[epoch_start_idx:]:
+            if rec.event_kind != "GOLDEN_BENCHMARK_SEALED":
+                continue
             tags = rec.payload.get("domain_tags", [])
             if domain_tag is None or domain_tag in tags:
                 samples.append(rec.payload)

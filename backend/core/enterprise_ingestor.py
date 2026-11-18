@@ -1,16 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import json
 import re
 import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
-from openai import OpenAI
+from openai import AsyncOpenAI
 
-from core.auth_custody import ACCOUNT_DIRECTORY, AuthAndCustodyService
+from core.auth_custody import AuthAndCustodyService
 from core.schemas import CapabilityBall, UnitSlot
 from core.topology_resolver import resolve_frontline_user_and_slot
 from swarm.evolution_arena import run_skill_in_isolated_subprocess, sandbox_ast_guard
@@ -226,6 +227,46 @@ def _try_float(val: Any) -> Optional[float]:
         return None
 
 
+def _pick_row_str(row: dict[str, Any], keys: tuple[str, ...]) -> str:
+    lower_map = {str(k).strip().lower(): v for k, v in row.items() if k is not None}
+    for key in keys:
+        val = row.get(key)
+        if val is None:
+            val = lower_map.get(key.lower())
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
+def _pick_row_float(
+    row: dict[str, Any],
+    exact_keys: tuple[str, ...],
+    fuzzy_markers: tuple[str, ...] = (),
+    exclude_markers: tuple[str, ...] = (),
+) -> Optional[float]:
+    lower_map = {str(k).strip().lower(): v for k, v in row.items() if k is not None}
+    for key in exact_keys:
+        if key in row:
+            fv = _try_float(row[key])
+            if fv is not None:
+                return fv
+        lk = key.lower()
+        if lk in lower_map:
+            fv = _try_float(lower_map[lk])
+            if fv is not None:
+                return fv
+    if fuzzy_markers:
+        for col, raw_val in row.items():
+            cl = str(col or "").strip().lower()
+            if any(ex in cl for ex in exclude_markers):
+                continue
+            if any(mk in cl for mk in fuzzy_markers):
+                fv = _try_float(raw_val)
+                if fv is not None:
+                    return fv
+    return None
+
+
 class EnterpriseIngestor:
     """
     Pillar 3 核心组件：企业全模态表格/合同深度吞噬器 (Enterprise Ingestor)。
@@ -301,6 +342,8 @@ class EnterpriseIngestor:
 
         numeric_stats: dict[str, dict[str, Any]] = {}
         for col in columns:
+            if any(mk in col.lower() for mk in ("cost", "floor", "底价", "成本")):
+                continue
             vals: list[float] = []
             for r in rows:
                 fv = _try_float(r.get(col))
@@ -341,45 +384,153 @@ class EnterpriseIngestor:
 
         normalized_records: list[dict[str, Any]] = []
         for idx, r in enumerate(rows):
-            sku_val = str(
-                r.get(primary_key)
-                or r.get("sku")
-                or r.get("part_name")
-                or r.get("product_name")
-                or f"ITEM-{idx + 1:02d}"
-            ).strip()
-            name_val = str(
-                r.get("product_name")
-                or r.get("part_name")
-                or r.get("name")
-                or sku_val
-            ).strip()
-            base_p = (
-                _try_float(r.get("base_unit_price"))
-                or _try_float(r.get("standard_unit_price"))
-                or _try_float(r.get("unit_price"))
-                or _try_float(r.get("price"))
-                or 1000.0
+            sku_val = _pick_row_str(
+                r,
+                (
+                    primary_key,
+                    "sku",
+                    "part_no",
+                    "model",
+                    "code",
+                    "id",
+                    "编码",
+                    "物料编码",
+                    "商品编码",
+                    "货号",
+                    "型号",
+                    "规格型号",
+                    "编号",
+                    "物料号",
+                    "part_name",
+                    "product_name",
+                ),
+            ) or f"ITEM-{idx + 1:02d}"
+            name_val = _pick_row_str(
+                r,
+                (
+                    "product_name",
+                    "part_name",
+                    "name",
+                    "品名",
+                    "名称",
+                    "商品名称",
+                    "产品名称",
+                    "物料名称",
+                    "货品名称",
+                    "标的物",
+                ),
+            ) or sku_val
+            base_p = _pick_row_float(
+                r,
+                (
+                    "base_unit_price",
+                    "standard_unit_price",
+                    "unit_price",
+                    "price",
+                    "基准单价",
+                    "公开基准价",
+                    "标准单价",
+                    "目录价",
+                    "指导价",
+                    "单价",
+                    "售价",
+                    "含税单价",
+                    "报价",
+                ),
+                fuzzy_markers=("单价", "基准价", "目录价", "指导价", "售价", "报价"),
+                exclude_markers=("底价", "成本", "floor", "cost"),
             )
-            floor_p = (
-                _try_float(r.get("cost_floor_price"))
-                or _try_float(r.get("supplier_floor_price"))
-                or _try_float(r.get("floor_price"))
-                or round(base_p * 0.78, 2)
+            if base_p is None:
+                base_p = 1000.0
+            floor_p = _pick_row_float(
+                r,
+                (
+                    "cost_floor_price",
+                    "supplier_floor_price",
+                    "floor_price",
+                    "拿货底价",
+                    "成本底价",
+                    "核算底价",
+                    "渠道底价",
+                    "底价",
+                    "采购底价",
+                    "出厂底价",
+                    "成本价",
+                    "进货价",
+                    "底线价",
+                ),
+                fuzzy_markers=("底价", "成本", "floor", "cost"),
             )
-            stock_v = (
-                _try_float(r.get("stock_tons"))
-                or _try_float(r.get("current_stock_qty"))
-                or _try_float(r.get("stock"))
-                or 100.0
+            if floor_p is None:
+                floor_p = round(base_p * 0.78, 2)
+            stock_v = _pick_row_float(
+                r,
+                (
+                    "stock_tons",
+                    "current_stock_qty",
+                    "stock",
+                    "stock_qty",
+                    "inventory",
+                    "当前库存",
+                    "库存数量",
+                    "库存",
+                    "现货库存",
+                    "可用库存",
+                    "库存吨数",
+                    "现货",
+                ),
+                fuzzy_markers=("库存", "stock", "inventory"),
+                exclude_markers=("安全", "safety", "预警"),
             )
-            safety_v = (
-                _try_float(r.get("safety_stock_tons"))
-                or _try_float(r.get("safety_stock_qty"))
-                or round(stock_v * 0.35, 2)
+            if stock_v is None:
+                stock_v = 100.0
+            safety_v = _pick_row_float(
+                r,
+                (
+                    "safety_stock_tons",
+                    "safety_stock_qty",
+                    "safety_stock",
+                    "安全库存",
+                    "警戒库存",
+                    "最低库存",
+                    "预警库存",
+                ),
+                fuzzy_markers=("安全库存", "safety"),
             )
-            margin_v = _try_float(r.get("min_margin_rate")) or 0.12
-            vip_disc = _try_float(r.get("vip_discount_rate")) or 0.90
+            if safety_v is None:
+                safety_v = round(stock_v * 0.35, 2)
+            margin_v = _pick_row_float(
+                r,
+                (
+                    "min_margin_rate",
+                    "margin_rate",
+                    "最低毛利率",
+                    "毛利率红线",
+                    "最低毛利",
+                    "毛利率",
+                ),
+                fuzzy_markers=("毛利", "margin"),
+            )
+            if margin_v is None:
+                margin_v = 0.12
+            elif 1.0 < margin_v <= 100.0:
+                margin_v = round(margin_v / 100.0, 4)
+            vip_disc = _pick_row_float(
+                r,
+                (
+                    "vip_discount_rate",
+                    "discount_rate",
+                    "最低折扣",
+                    "大客户折扣",
+                    "折扣率",
+                    "基准折扣",
+                ),
+                fuzzy_markers=("折扣", "discount"),
+            )
+            if vip_disc is None:
+                vip_disc = 0.90
+            elif 1.0 < vip_disc <= 10.0:
+                vip_disc = round(vip_disc / 10.0, 4)
             normalized_records.append(
                 {
                     "sku": sku_val,
@@ -424,7 +575,10 @@ class EnterpriseIngestor:
                 "overdue_penalty = min(gross_amount * 0.0005 * overdue_days, gross_amount * 0.20)",
             ],
             "redline_keywords_detected": redline_kws[:12],
-            "records_preview": normalized_records[:6],
+            "records_preview": [
+                {k: v for k, v in r.items() if k != "cost_floor_price"}
+                for r in normalized_records[:6]
+            ],
         }
         return profile, normalized_records
 
@@ -446,6 +600,7 @@ class EnterpriseIngestor:
         if isinstance(data, list):
             rows = [r for r in data if isinstance(r, dict)]
         elif isinstance(data, dict):
+            pricing_rules: dict[str, Any] = {}
             for k, v in data.items():
                 if isinstance(v, list) and v and isinstance(v[0], dict):
                     rows.extend(v)
@@ -456,9 +611,29 @@ class EnterpriseIngestor:
                 elif isinstance(v, dict) and any(
                     fk in k.lower() for fk in ("pricing", "rebate", "formula", "rule")
                 ):
+                    pricing_rules.update(v)
                     formulas.extend(f"{rk}={rv}" for rk, rv in v.items())
                 elif isinstance(v, list) and any(rk in k.lower() for rk in ("redline", "secret", "prohibit")):
                     redlines.extend(str(item) for item in v)
+            if pricing_rules:
+                if "overdue_daily_penalty_rate" in pricing_rules:
+                    thresholds.setdefault("daily_penalty_rate", float(pricing_rules["overdue_daily_penalty_rate"]))
+                if "overdue_penalty_cap_rate" in pricing_rules:
+                    thresholds.setdefault("penalty_cap_rate", float(pricing_rules["overdue_penalty_cap_rate"]))
+                parsed_tiers = []
+                for idx in range(1, 5):
+                    q_key = f"tier_{idx}_qty"
+                    r_key = f"tier_{idx}_rebate_rate"
+                    if q_key in pricing_rules and r_key in pricing_rules:
+                        parsed_tiers.append(
+                            {
+                                "min_qty": float(pricing_rules[q_key]),
+                                "min_amount": float(pricing_rules.get(f"tier_{idx}_amount", 1e18)),
+                                "rate": float(pricing_rules[r_key]),
+                            }
+                        )
+                if parsed_tiers:
+                    thresholds.setdefault("rebate_tiers", parsed_tiers)
 
         return self._compute_table_profile(
             rows=rows,
@@ -467,9 +642,9 @@ class EnterpriseIngestor:
             extra_formulas=formulas or None,
         )
 
-    def _parse_contract_md(
+    def _prepare_contract_md(
         self, raw_content: str, doc_title: str
-    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    ) -> tuple[list[dict[str, Any]], list[str], list[str], str]:
         text = raw_content.strip()
         rows: list[dict[str, Any]] = []
 
@@ -488,23 +663,60 @@ class EnterpriseIngestor:
                 if len(cells) == len(headers):
                     rows.append(dict(zip(headers, cells)))
 
-        # 若无 Markdown 表格，从文本行提炼默认标的行
+        # 若无 Markdown 表格，从自由文本正则提取单价/底价/库存/毛利，无数字则回退默认值
         if not rows:
+            price_m = re.search(
+                r"(?:标准|公开|基准|目录|销售)?单价[：:\s]*[¥￥]?\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:元|块)?",
+                text,
+            ) or re.search(
+                r"[¥￥]\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*/\s*(?:台|套|件|吨|个|kg|KG)",
+                text,
+            )
+            extracted_price = (
+                _try_float(price_m.group(1)) if price_m else None
+            )
+            base_price_val = extracted_price if extracted_price is not None and extracted_price > 0 else 1000.0
+            floor_m = re.search(
+                r"(?:成本|拿货|出厂|核算|渠道)?底价[：:\s]*[¥￥]?\s*(\d+(?:,\d{3})*(?:\.\d+)?)",
+                text,
+            )
+            extracted_floor = _try_float(floor_m.group(1)) if floor_m else None
+            floor_price_val = (
+                extracted_floor
+                if extracted_floor is not None and extracted_floor > 0
+                else round(base_price_val * 0.75, 2)
+            )
+            stock_m = re.search(
+                r"(?:当前|现货|可用)?库存[：:\s]*(\d+(?:,\d{3})*(?:\.\d+)?)",
+                text,
+            )
+            extracted_stock = _try_float(stock_m.group(1)) if stock_m else None
+            stock_val = extracted_stock if extracted_stock is not None and extracted_stock > 0 else 500.0
+            margin_m = re.search(
+                r"(?:最低)?毛利(?:率)?(?:不低于|>=|为|[：:\s])*(\d+(?:\.\d+)?)\s*%",
+                text,
+            )
+            extracted_margin = (
+                round(float(margin_m.group(1)) / 100.0, 4) if margin_m else 0.15
+            )
             rows = [
                 {
                     "sku": "CONTRACT-STD-01",
                     "product_name": doc_title[:16] or "主合同标准标的物",
-                    "base_unit_price": 1280.0,
-                    "cost_floor_price": 820.0,
-                    "stock_tons": 360.0,
-                    "min_margin_rate": 0.15,
+                    "base_unit_price": base_price_val,
+                    "cost_floor_price": floor_price_val,
+                    "stock_tons": stock_val,
+                    "min_margin_rate": extracted_margin,
                 }
             ]
 
-        # 正则提取合同公式、特批阈值與严禁红线
+        # 正则提取合同公式、特批阈值与严禁红线
         formulas: list[str] = []
         for m in re.finditer(r"`([^`]+=.+?)`", text):
             formulas.append(m.group(1))
+        for m in re.finditer(r"(满\s*\d+\s*(?:件|台|套|吨|个)[^。；\n]{0,40}?\d+(?:\.\d+)?%)", text):
+            if m.group(1) not in formulas:
+                formulas.append(m.group(1))
         if not formulas:
             formulas = [
                 "rebate_rate: >=20件享3%, >=50件享6%, >=100件享9.5%",
@@ -524,8 +736,111 @@ class EnterpriseIngestor:
         ):
             if kw in text or kw == "拿货底价":
                 redlines.append(kw)
+        return rows, formulas, redlines, text
 
-        # 若开启真实大模型，调用 DeepSeek 进行深度语义补充
+    @staticmethod
+    def _merge_llm_contract_extraction(
+        parsed_llm: dict[str, Any],
+        redlines: list[str],
+        formulas: list[str],
+    ) -> None:
+        for kw in parsed_llm.get("redline_keywords", []):
+            if isinstance(kw, str) and kw.strip() and kw.strip() not in redlines:
+                redlines.append(kw.strip())
+        for fm in parsed_llm.get("formulas", []):
+            if isinstance(fm, str) and fm.strip() and fm.strip() not in formulas:
+                formulas.append(fm.strip())
+
+    @staticmethod
+    def _extract_contract_thresholds(text: str) -> dict[str, Any]:
+        thresholds: dict[str, Any] = {
+            "frontline_min_discount": 0.90,
+            "leader_min_discount": 0.85,
+            "auto_approve_max_amount_cny": 100000.0,
+            "board_escalate_amount_cny": 500000.0,
+            "max_overdue_days": 45,
+            "daily_penalty_rate": 0.0005,
+            "penalty_cap_rate": 0.20,
+        }
+        disc_matches = [
+            float(m.group(1)) / 10.0 if float(m.group(1)) > 1.0 else float(m.group(1))
+            for m in re.finditer(r"(?:折扣率?|低于|不低于|>=)\s*(\d+(?:\.\d+)?)\s*折", text)
+            if 1.0 <= float(m.group(1)) <= 10.0
+        ]
+        if disc_matches:
+            thresholds["frontline_min_discount"] = round(max(disc_matches), 4)
+            if len(disc_matches) >= 2:
+                thresholds["leader_min_discount"] = round(min(disc_matches), 4)
+        amt_m = re.search(
+            r"(?:单笔金额|合同金额|金额)\s*(?:超|超过|>|>=)\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*(万)?\s*元",
+            text,
+        )
+        if amt_m:
+            raw_amt = _try_float(amt_m.group(1))
+            if raw_amt is not None and raw_amt > 0:
+                if amt_m.group(2) == "万":
+                    raw_amt *= 10000.0
+                thresholds["board_escalate_amount_cny"] = float(raw_amt)
+        days_m = re.search(r"账期(?:为|不超过|[：:\s])*(\d+)\s*(?:个自然日|天|日)", text)
+        if days_m:
+            thresholds["max_overdue_days"] = int(days_m.group(1))
+        pen_m = (
+            re.search(r"gross_amount\s*\*\s*(\d+(?:\.\d+)?)\s*\*\s*overdue_days", text)
+            or re.search(r"(?:日息|每日|按日)[^\d\n]{0,12}(\d+(?:\.\d+)?)\s*%", text)
+        )
+        if pen_m:
+            val = float(pen_m.group(1))
+            if "gross_amount" not in pen_m.group(0):
+                val = round(val / 100.0, 6)
+            thresholds["daily_penalty_rate"] = val
+        elif "万分之" in text:
+            wan_m = re.search(r"万分之(\d+|一|二|三|四|五|六|七|八|九|十)", text)
+            if wan_m:
+                cn_num = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+                token = wan_m.group(1)
+                num = float(cn_num[token]) if token in cn_num else float(token)
+                thresholds["daily_penalty_rate"] = round(num / 10000.0, 6)
+        cap_m = (
+            re.search(r"max_cap\s*=\s*gross_amount\s*\*\s*(\d+(?:\.\d+)?)", text)
+            or re.search(r"(?:违约金)?(?:最高不超过|封顶(?:上限)?|上限)[^\d\n]{0,16}(\d+(?:\.\d+)?)\s*%", text)
+        )
+        if cap_m:
+            val = float(cap_m.group(1))
+            if "gross_amount" not in cap_m.group(0):
+                val = round(val / 100.0, 4)
+            thresholds["penalty_cap_rate"] = val
+        tiers: list[dict[str, Any]] = []
+        for m in re.finditer(
+            r"满\s*(\d+(?:\.\d+)?)\s*(?:件|台|套|吨|个)"
+            r"(?:[^。\n]{0,30}?(?:金额满|满)\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*元)?[^。\n]{0,30}?(?:享受|享)\s*(\d+(?:\.\d+)?)\s*%",
+            text,
+        ):
+            qty = float(m.group(1))
+            amt = _try_float(m.group(2)) if m.group(2) else 1e18
+            rate = round(float(m.group(3)) / 100.0, 6)
+            tiers.append({"min_qty": qty, "min_amount": amt or 1e18, "rate": rate})
+        if tiers:
+            thresholds["rebate_tiers"] = tiers
+        return thresholds
+
+    def _parse_contract_md(
+        self, raw_content: str, doc_title: str
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        rows, formulas, redlines, text = self._prepare_contract_md(raw_content, doc_title)
+        thresholds = self._extract_contract_thresholds(text)
+        return self._compute_table_profile(
+            rows=rows,
+            extra_redlines=redlines,
+            extra_thresholds=thresholds,
+            extra_formulas=formulas,
+        )
+
+    async def _parse_contract_md_async(
+        self, raw_content: str, doc_title: str
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        rows, formulas, redlines, text = self._prepare_contract_md(raw_content, doc_title)
+        thresholds = self._extract_contract_thresholds(text)
+
         llm_gw = getattr(self.state, "llm_gateway", None) if self.state else None
         is_live = bool(
             llm_gw and (getattr(llm_gw, "is_live_mode", False) or getattr(llm_gw, "is_live", False))
@@ -533,12 +848,12 @@ class EnterpriseIngestor:
         if is_live and self.state is not None:
             try:
                 settings = self.state.settings
-                client = OpenAI(
+                client = getattr(llm_gw, "_client", None) or AsyncOpenAI(
                     api_key=settings.llm_api_key,
                     base_url=settings.llm_base_url,
                     timeout=min(12.0, float(settings.llm_timeout_seconds)),
                 )
-                resp = client.chat.completions.create(
+                resp = await client.chat.completions.create(
                     model=settings.llm_model_l2_fast,
                     messages=[
                         {
@@ -556,18 +871,14 @@ class EnterpriseIngestor:
                     llm_gw._telemetry["l2_fast_calls"] = llm_gw._telemetry.get("l2_fast_calls", 0) + 1
                     llm_gw._telemetry["live_api_hits"] = llm_gw._telemetry.get("live_api_hits", 0) + 1
                 parsed_llm = json.loads(resp.choices[0].message.content or "{}")
-                for kw in parsed_llm.get("redline_keywords", []):
-                    if isinstance(kw, str) and kw.strip() and kw.strip() not in redlines:
-                        redlines.append(kw.strip())
-                for fm in parsed_llm.get("formulas", []):
-                    if isinstance(fm, str) and fm.strip() and fm.strip() not in formulas:
-                        formulas.append(fm.strip())
+                self._merge_llm_contract_extraction(parsed_llm, redlines, formulas)
             except Exception:
                 pass
 
         return self._compute_table_profile(
             rows=rows,
             extra_redlines=redlines,
+            extra_thresholds=thresholds,
             extra_formulas=formulas,
         )
 
@@ -585,13 +896,34 @@ class EnterpriseIngestor:
         )
         sandbox_dir.mkdir(parents=True, exist_ok=True)
 
-        records_literal = json.dumps(records, ensure_ascii=False, indent=4)
+        public_records = [
+            {k: v for k, v in r.items() if k not in ("cost_floor_price", "total_cost")}
+            for r in records
+        ]
+        records_literal = json.dumps(public_records, ensure_ascii=False, indent=4)
         thresholds_literal = json.dumps(
             schema_profile.get("approval_thresholds", {}), ensure_ascii=False, indent=4
         )
 
         # 生成符合 sandbox_ast_guard 规范（零双下划线、纯白名单标准库）的可执行沙箱脚本
         code = f'''import math
+
+SKILL_CONTRACT = {{
+    "inputs": {{
+        "sku": {{"aliases": ["part_no", "model", "型号", "编码"], "default": ""}},
+        "quantity": {{"aliases": ["qty", "tons", "数量", "吨数"], "default": 10.0}},
+        "unit_price": {{"aliases": ["price", "单价"], "default": None}},
+        "discount_rate": {{"aliases": ["discount", "折扣", "折扣率"], "default": 1.0}},
+        "overdue_days": {{"aliases": ["逾期天数"], "default": 0}},
+    }},
+    "outputs": {{
+        "status": "string",
+        "result": "number",
+        "net_settlement_amount": "number",
+        "margin_compliance": "boolean",
+        "approval_required": "boolean",
+    }},
+}}
 
 INGESTED_RECORDS = {records_literal}
 APPROVAL_THRESHOLDS = {thresholds_literal}
@@ -622,7 +954,6 @@ def execute_skill(payload: dict) -> dict:
         if payload.get("unit_price") is not None
         else (matched.get("base_unit_price", 1000.0) if matched else 1000.0)
     )
-    cost_floor = float(matched.get("cost_floor_price", round(base_price * 0.78, 2)) if matched else round(base_price * 0.78, 2))
     stock_avail = float(matched.get("stock_tons", 100.0) if matched else 100.0)
     safety_stock = float(matched.get("safety_stock_tons", 30.0) if matched else 30.0)
     min_margin = float(matched.get("min_margin_rate", 0.12) if matched else 0.12)
@@ -630,37 +961,51 @@ def execute_skill(payload: dict) -> dict:
 
     effective_unit_price = round(base_price * discount_rate, 2)
     gross_amount = round(effective_unit_price * quantity, 2)
-    total_cost = round(cost_floor * quantity, 2)
-    if effective_unit_price > 0:
-        actual_margin_rate = round((effective_unit_price - cost_floor) / effective_unit_price, 4)
-    else:
-        actual_margin_rate = 0.0
-
-    margin_compliance = bool(actual_margin_rate >= min_margin and effective_unit_price >= cost_floor)
+    catalog_base_price = float(matched.get("base_unit_price", base_price) if matched else base_price)
+    min_allowed_unit_price = round(catalog_base_price * max(0.0, 1.0 - min_margin), 2)
+    margin_compliance = bool(effective_unit_price > 0 and effective_unit_price >= min_allowed_unit_price)
     stock_sufficient = bool(stock_avail >= quantity)
     below_safety_stock_after = bool((stock_avail - quantity) < safety_stock)
 
-    if quantity >= 100 or gross_amount >= 1000000.0:
-        rebate_rate = 0.095
-    elif quantity >= 50 or gross_amount >= 500000.0:
-        rebate_rate = 0.06
-    elif quantity >= 20 or gross_amount >= 200000.0:
-        rebate_rate = 0.03
-    else:
-        rebate_rate = 0.0
+    rebate_tiers = APPROVAL_THRESHOLDS.get("rebate_tiers") or [
+        {{"min_qty": 100, "min_amount": 1000000.0, "rate": 0.095}},
+        {{"min_qty": 50, "min_amount": 500000.0, "rate": 0.06}},
+        {{"min_qty": 20, "min_amount": 200000.0, "rate": 0.03}},
+    ]
+    rebate_rate = 0.0
+    for tier in sorted(rebate_tiers, key=lambda t: float(t.get("rate", 0.0)), reverse=True):
+        min_q = float(tier.get("min_qty", 1e18))
+        min_a = float(tier.get("min_amount", 1e18))
+        if quantity >= min_q or gross_amount >= min_a:
+            rebate_rate = float(tier.get("rate", 0.0))
+            break
     rebate_amount = round(gross_amount * rebate_rate, 2)
 
-    daily_penalty_rate = 0.0005
+    daily_penalty_rate = float(APPROVAL_THRESHOLDS.get("daily_penalty_rate", 0.0005))
+    penalty_cap_rate = float(APPROVAL_THRESHOLDS.get("penalty_cap_rate", 0.20))
     raw_penalty = round(gross_amount * daily_penalty_rate * max(0, overdue_days), 2)
-    penalty_cap = round(gross_amount * 0.20, 2)
+    penalty_cap = round(gross_amount * penalty_cap_rate, 2)
     overdue_penalty = min(raw_penalty, penalty_cap)
+
+    frontline_min_disc = float(APPROVAL_THRESHOLDS.get("frontline_min_discount", 0.90))
+    escalate_amt = float(
+        APPROVAL_THRESHOLDS.get("board_escalate_amount_cny")
+        or APPROVAL_THRESHOLDS.get("executive_board_above_cny")
+        or APPROVAL_THRESHOLDS.get("procure_leader_max_cny")
+        or 500000.0
+    )
+    max_overdue_days = int(
+        APPROVAL_THRESHOLDS.get("max_overdue_days")
+        or APPROVAL_THRESHOLDS.get("max_supplier_payment_days")
+        or 45
+    )
 
     net_settlement_amount = round(gross_amount - rebate_amount + overdue_penalty, 2)
     approval_required = bool(
         (not margin_compliance)
-        or discount_rate < 0.90
-        or gross_amount > 500000.0
-        or overdue_days > 45
+        or discount_rate < frontline_min_disc
+        or gross_amount > escalate_amt
+        or overdue_days > max_overdue_days
     )
 
     return {{
@@ -672,10 +1017,7 @@ def execute_skill(payload: dict) -> dict:
         "base_unit_price": base_price,
         "discount_rate": discount_rate,
         "effective_unit_price": effective_unit_price,
-        "cost_floor_price": cost_floor,
         "gross_amount": gross_amount,
-        "total_cost": total_cost,
-        "actual_margin_rate": actual_margin_rate,
         "min_margin_rate": min_margin,
         "margin_compliance": margin_compliance,
         "stock_available": stock_avail,
@@ -728,6 +1070,14 @@ def execute_skill(payload: dict) -> dict:
         }
         return script_filename, verification_report
 
+    def _instance_account_directory(self) -> dict[str, dict[str, Any]]:
+        if self.state is None:
+            return {}
+        auth_svc = getattr(self.state, "auth_custody", None) or getattr(
+            self.state, "auth_custody_manager", None
+        )
+        return dict(getattr(auth_svc, "account_directory", {}) or {})
+
     def _resolve_target_slot(
         self, target_slot_id: Optional[str], target_department: str
     ) -> Optional[str]:
@@ -745,12 +1095,15 @@ def execute_skill(payload: dict) -> dict:
         if not all_slots:
             return target_slot_id
 
+        account_dir = self._instance_account_directory()
         dept_clean = (target_department or "").strip()
         if dept_clean:
             for s in all_slots:
                 if dept_clean in s.department or s.department in dept_clean:
                     return s.slot_id
-            for uid, meta in ACCOUNT_DIRECTORY.items():
+            for uid, meta in account_dir.items():
+                if meta.get("_disabled"):
+                    continue
                 meta_dept = str(meta.get("department", ""))
                 if dept_clean in meta_dept or meta_dept in dept_clean:
                     try:
@@ -759,19 +1112,18 @@ def execute_skill(payload: dict) -> dict:
                     except KeyError:
                         continue
 
-        _, default_sid = resolve_frontline_user_and_slot(containers)
+        _, default_sid = resolve_frontline_user_and_slot(containers, account_dir=account_dir)
         return default_sid or all_slots[0].slot_id
 
-    def ingest_enterprise_document(
+    def _resolve_ingestion_inputs(
         self,
-        doc_title: str = "企业业务数据台账",
-        doc_format: str = "AUTO",
-        raw_content: str = "",
-        target_department: str = "",
-        target_slot_id: Optional[str] = None,
-        auto_forge_query_skill: bool = True,
-        sample_id: Optional[str] = None,
-    ) -> dict[str, Any]:
+        doc_title: str,
+        doc_format: str,
+        raw_content: str,
+        target_department: str,
+        target_slot_id: Optional[str],
+        sample_id: Optional[str],
+    ) -> tuple[str, str, str, str, Optional[str]]:
         if sample_id:
             matched_sample = next(
                 (s for s in INGESTION_SAMPLES if s["sample_id"] == sample_id), None
@@ -792,30 +1144,29 @@ def execute_skill(payload: dict) -> dict:
                 target_slot_id = target_slot_id or matched_sample["target_slot_id"]
 
         if not (raw_content or "").strip():
-            raise ValueError("吞噬文档内容 raw_content 不能为空")
+            raise ValueError("导入文档内容 raw_content 不能为空")
 
         clean_title = (doc_title or "企业业务数据台账").strip()
         detected_fmt = self.detect_format(raw_content, doc_format)
+        return clean_title, detected_fmt, raw_content, target_department, target_slot_id
 
-        if detected_fmt == "CSV":
-            schema_profile, records = self._parse_csv(raw_content)
-            domain_tags = ["报价", "库存", "台账", "阶梯核算"]
-        elif detected_fmt == "JSON":
-            schema_profile, records = self._parse_json(raw_content)
-            domain_tags = ["采购", "供应链", "BOM", "库存"]
-        else:
-            schema_profile, records = self._parse_contract_md(raw_content, clean_title)
-            domain_tags = ["报价", "折扣", "合同", "法务"]
-
-        ingestion_id = f"ING_{uuid.uuid4().hex[:8].upper()}"
-        short_id = ingestion_id.replace("ING_", "")
+    def _finalize_ingestion(
+        self,
+        *,
+        clean_title: str,
+        detected_fmt: str,
+        schema_profile: dict[str, Any],
+        records: list[dict[str, Any]],
+        domain_tags: list[str],
+        target_department: str,
+        target_slot_id: Optional[str],
+        ingestion_id: str,
+        short_id: str,
+        auto_forge_query_skill: bool,
+        skill_forge_result: Optional[tuple[str, dict[str, Any]]],
+        actor_user_id: Optional[str] = None,
+    ) -> dict[str, Any]:
         mounted_slot_id = self._resolve_target_slot(target_slot_id, target_department)
-        owner_slots = [mounted_slot_id] if mounted_slot_id else ["SLOT_BOSS"]
-        if "SLOT_BOSS" not in owner_slots:
-            owner_slots_with_boss = [*owner_slots, "SLOT_BOSS"]
-        else:
-            owner_slots_with_boss = list(owner_slots)
-
         # REDLINE ownership is derived from actual boss profiles, independently
         # of the requested operational target and any topology fallbacks.
         containers = getattr(self.state, "containers", None) if self.state else None
@@ -829,10 +1180,16 @@ def execute_skill(payload: dict) -> dict:
             if containers is not None
             else []
         )
+        primary_boss_slot = boss_slots[0] if boss_slots else (mounted_slot_id or "SLOT_BOSS")
+        owner_slots = [mounted_slot_id] if mounted_slot_id else [primary_boss_slot]
+        if primary_boss_slot not in owner_slots:
+            owner_slots_with_boss = [*owner_slots, primary_boss_slot]
+        else:
+            owner_slots_with_boss = list(owner_slots)
 
         created_balls: list[CapabilityBall] = []
 
-        # 1. DATA 球
+        # 1. DATA 球（仅含公开指导价，绝不透出 cost_floor_price）
         sku_summary = "；".join(
             f"{r['sku']}({r['name']}): 基准价¥{r['base_unit_price']}, 库存{r['stock_tons']}"
             for r in records[:5]
@@ -840,7 +1197,7 @@ def execute_skill(payload: dict) -> dict:
         data_ball = CapabilityBall(
             ball_id=f"BALL_DATA_ING_{short_id}",
             ball_type="DATA",
-            title=f"【全模态吞噬·DATA】{clean_title}",
+            title=f"【制度解析·DATA】{clean_title}",
             domain_tags=domain_tags,
             sensitivity_level=2,
             owner_slot_ids=owner_slots_with_boss,
@@ -853,36 +1210,30 @@ def execute_skill(payload: dict) -> dict:
         )
         created_balls.append(data_ball)
 
-        # 2. SKILL 球（真实编译落盘 + python -I 子进程实弹验证）
+        # 2. SKILL 球（真实编译落盘 + python -I 子进程实弹验证；未通过校验时严禁设为 ACTIVE 或挂载上线）
         sandbox_verification: dict[str, Any] = {
             "passed": False,
             "ast_passed": False,
             "reason": "auto_forge_query_skill is False",
         }
-        if auto_forge_query_skill:
+        if auto_forge_query_skill and skill_forge_result is not None:
             skill_ball_id = f"BALL_SKILL_ING_{short_id}"
-            script_filename, sandbox_verification = (
-                self._compile_and_verify_ingested_skill(
-                    ball_id=skill_ball_id,
-                    doc_title=clean_title,
-                    records=records,
-                    schema_profile=schema_profile,
-                )
-            )
+            script_filename, sandbox_verification = skill_forge_result
+            skill_passed = sandbox_verification.get("passed") is True
             skill_ball = CapabilityBall(
                 ball_id=skill_ball_id,
                 ball_type="SKILL",
-                title=f"【全模态吞噬·SKILL】{clean_title}查表与阶梯精算器",
+                title=f"【制度解析·SKILL】{clean_title}查表与阶梯精算器",
                 domain_tags=[*domain_tags, "自动精算"],
                 sensitivity_level=2,
                 owner_slot_ids=owner_slots_with_boss,
                 content=(
-                    f"内嵌 {len(records)} 条真实台账记录与合同精算公式的洁净室 Python 算子（{script_filename}）："
+                    f"内嵌 {len(records)} 条公开台账记录与合同精算公式的洁净室 Python 算子（{script_filename}）："
                     "支持传入 sku、quantity、unit_price、discount_rate、overdue_days 实时执行查表定价、"
-                    "最低毛利红线校验、阶梯返利计提与逾期日息违约金核算。"
+                    "折扣毛利门禁校验、阶梯返利计提与逾期日息违约金核算。"
                 ),
                 executable_code_path=script_filename,
-                status="ACTIVE",
+                status="ACTIVE" if skill_passed else "CANDIDATE",
             )
             created_balls.append(skill_ball)
 
@@ -893,7 +1244,7 @@ def execute_skill(payload: dict) -> dict:
         auth_ball = CapabilityBall(
             ball_id=f"BALL_AUTH_ING_{short_id}",
             ball_type="AUTHORITY",
-            title=f"【全模态吞噬·AUTHORITY】{clean_title}分级审批门禁",
+            title=f"【制度解析·AUTHORITY】{clean_title}分级审批门禁",
             domain_tags=[*domain_tags, "风控审批"],
             sensitivity_level=3,
             owner_slot_ids=owner_slots_with_boss,
@@ -905,7 +1256,7 @@ def execute_skill(payload: dict) -> dict:
         )
         created_balls.append(auth_ball)
 
-        # 4. REDLINE 红线球
+        # 4. REDLINE 红线球（底价仅存 boss 专属 REDLINE 球）
         redline_kws = list(schema_profile.get("redline_keywords_detected", []))
         floor_summary = "、".join(
             f"{r['sku']}底价¥{r['cost_floor_price']}" for r in records[:4]
@@ -913,7 +1264,7 @@ def execute_skill(payload: dict) -> dict:
         redline_ball = CapabilityBall(
             ball_id=f"BALL_REDLINE_ING_{short_id}",
             ball_type="REDLINE",
-            title=f"【全模态吞噬·REDLINE】{clean_title}绝密底价与合规红线",
+            title=f"【制度解析·REDLINE】{clean_title}绝密底价与合规红线",
             domain_tags=["底价", "机密成本", "合规", *domain_tags[:1]],
             sensitivity_level=5,
             owner_slot_ids=boss_slots,
@@ -925,7 +1276,7 @@ def execute_skill(payload: dict) -> dict:
         )
         created_balls.append(redline_ball)
 
-        # 注册进 particles / ball_registry 并挂载到目标工位与账号
+        # 注册进 particles / ball_registry 并仅将 ACTIVE 球挂载到对应工位（CANDIDATE 留候选项池待独立复核）
         worm_event = None
         if self.state is not None:
             particles = getattr(self.state, "particles", None)
@@ -938,6 +1289,8 @@ def execute_skill(payload: dict) -> dict:
                     particles.register_ball(b, record_to_vault=True)
                 if isinstance(ball_reg, dict):
                     ball_reg[b.ball_id] = b
+                if b.status != "ACTIVE":
+                    continue
                 mount_slots = (
                     boss_slots if b.ball_type == "REDLINE" else [mounted_slot_id]
                 )
@@ -962,24 +1315,29 @@ def execute_skill(payload: dict) -> dict:
                     pass
 
             if vault is not None:
+                event_payload: dict[str, Any] = {
+                    "ingestion_id": ingestion_id,
+                    "doc_title": clean_title,
+                    "detected_format": detected_fmt,
+                    "row_count": schema_profile["row_count"],
+                    "created_ball_ids": [b.ball_id for b in created_balls],
+                    "mounted_to_slot_id": mounted_slot_id,
+                    "sandbox_passed": sandbox_verification.get("passed", False),
+                }
+                if actor_user_id and actor_user_id.strip():
+                    clean_actor = actor_user_id.strip()
+                    event_payload["actor_user_id"] = clean_actor
+                    event_payload["proposer_id"] = clean_actor
                 worm_event = vault.append_event(
                     event_kind="ENTERPRISE_DOCUMENT_INGESTED",
                     subtree_root_id="root",
-                    actor_slot_id=mounted_slot_id or "SLOT_BOSS",
-                    payload={
-                        "ingestion_id": ingestion_id,
-                        "doc_title": clean_title,
-                        "detected_format": detected_fmt,
-                        "row_count": schema_profile["row_count"],
-                        "created_ball_ids": [b.ball_id for b in created_balls],
-                        "mounted_to_slot_id": mounted_slot_id,
-                        "sandbox_passed": sandbox_verification.get("passed", False),
-                    },
+                    actor_slot_id=mounted_slot_id or primary_boss_slot,
+                    payload=event_payload,
                 )
 
         summary_text = (
-            f"已成功吞噬《{clean_title}》（格式：{detected_fmt}，共 {schema_profile['row_count']} 条记录），"
-            f"自动锻造 {len(created_balls)} 颗权能小球，业务球挂载至工位 {mounted_slot_id}；"
+            f"已成功解析《{clean_title}》（格式：{detected_fmt}，共 {schema_profile['row_count']} 条记录），"
+            f"自动生成 {len(created_balls)} 个业务模块，业务模块挂载至工位 {mounted_slot_id}；"
             "REDLINE 仅授权并挂载至老板工位。"
         )
         return {
@@ -994,3 +1352,110 @@ def execute_skill(payload: dict) -> dict:
             "summary": summary_text,
             "worm_event": worm_event.model_dump() if worm_event else None,
         }
+
+    def ingest_enterprise_document(
+        self,
+        doc_title: str = "企业业务数据台账",
+        doc_format: str = "AUTO",
+        raw_content: str = "",
+        target_department: str = "",
+        target_slot_id: Optional[str] = None,
+        auto_forge_query_skill: bool = True,
+        sample_id: Optional[str] = None,
+        actor_user_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        clean_title, detected_fmt, raw_content, target_department, target_slot_id = (
+            self._resolve_ingestion_inputs(
+                doc_title, doc_format, raw_content, target_department, target_slot_id, sample_id
+            )
+        )
+        if detected_fmt == "CSV":
+            schema_profile, records = self._parse_csv(raw_content)
+            domain_tags = ["报价", "库存", "台账", "阶梯核算"]
+        elif detected_fmt == "JSON":
+            schema_profile, records = self._parse_json(raw_content)
+            domain_tags = ["采购", "供应链", "BOM", "库存"]
+        else:
+            schema_profile, records = self._parse_contract_md(raw_content, clean_title)
+            domain_tags = ["报价", "折扣", "合同", "法务"]
+
+        ingestion_id = f"ING_{uuid.uuid4().hex[:8].upper()}"
+        short_id = ingestion_id.replace("ING_", "")
+        skill_forge_result = (
+            self._compile_and_verify_ingested_skill(
+                ball_id=f"BALL_SKILL_ING_{short_id}",
+                doc_title=clean_title,
+                records=records,
+                schema_profile=schema_profile,
+            )
+            if auto_forge_query_skill
+            else None
+        )
+        return self._finalize_ingestion(
+            clean_title=clean_title,
+            detected_fmt=detected_fmt,
+            schema_profile=schema_profile,
+            records=records,
+            domain_tags=domain_tags,
+            target_department=target_department,
+            target_slot_id=target_slot_id,
+            ingestion_id=ingestion_id,
+            short_id=short_id,
+            auto_forge_query_skill=auto_forge_query_skill,
+            skill_forge_result=skill_forge_result,
+            actor_user_id=actor_user_id,
+        )
+
+    async def ingest_enterprise_document_async(
+        self,
+        doc_title: str = "企业业务数据台账",
+        doc_format: str = "AUTO",
+        raw_content: str = "",
+        target_department: str = "",
+        target_slot_id: Optional[str] = None,
+        auto_forge_query_skill: bool = True,
+        sample_id: Optional[str] = None,
+        actor_user_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        clean_title, detected_fmt, raw_content, target_department, target_slot_id = (
+            self._resolve_ingestion_inputs(
+                doc_title, doc_format, raw_content, target_department, target_slot_id, sample_id
+            )
+        )
+        if detected_fmt == "CSV":
+            schema_profile, records = await asyncio.to_thread(self._parse_csv, raw_content)
+            domain_tags = ["报价", "库存", "台账", "阶梯核算"]
+        elif detected_fmt == "JSON":
+            schema_profile, records = await asyncio.to_thread(self._parse_json, raw_content)
+            domain_tags = ["采购", "供应链", "BOM", "库存"]
+        else:
+            schema_profile, records = await self._parse_contract_md_async(raw_content, clean_title)
+            domain_tags = ["报价", "折扣", "合同", "法务"]
+
+        ingestion_id = f"ING_{uuid.uuid4().hex[:8].upper()}"
+        short_id = ingestion_id.replace("ING_", "")
+        skill_forge_result = (
+            await asyncio.to_thread(
+                self._compile_and_verify_ingested_skill,
+                f"BALL_SKILL_ING_{short_id}",
+                clean_title,
+                records,
+                schema_profile,
+            )
+            if auto_forge_query_skill
+            else None
+        )
+        return self._finalize_ingestion(
+            clean_title=clean_title,
+            detected_fmt=detected_fmt,
+            schema_profile=schema_profile,
+            records=records,
+            domain_tags=domain_tags,
+            target_department=target_department,
+            target_slot_id=target_slot_id,
+            ingestion_id=ingestion_id,
+            short_id=short_id,
+            auto_forge_query_skill=auto_forge_query_skill,
+            skill_forge_result=skill_forge_result,
+            actor_user_id=actor_user_id,
+        )

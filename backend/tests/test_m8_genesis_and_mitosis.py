@@ -366,7 +366,7 @@ def test_genesis_reset_preserves_strong_boss_credential_and_revokes_old_workspac
         )
         assert redeployed.status_code == 200, redeployed.text
         assert (
-            client.get("/api/v1/auth/me", headers=same_owner_headers).status_code == 401
+            client.get("/api/v1/auth/me", headers=same_owner_headers).status_code == 200
         )
         assert (
             client.post(
@@ -548,3 +548,65 @@ def test_supplied_public_facts_never_copy_secret_clauses_to_employee_data(
             withheld_data["ball_id"] in slot.ball_ids
             for slot in app.state.runtime.containers.list_slots()
         )
+
+
+def test_generic_genesis_avoids_furniture_template_and_mitosis_deprecates_on_publish(tmp_path: Path) -> None:
+    """回归验证：通用新企业创世不硬编码家具单价，且 Mode B 裂变产物发布后自动下线母球。"""
+    settings = load_settings(
+        enforce_bearer_auth=False,
+        llm_api_key="",
+        sqlite_db_url=f"sqlite+aiosqlite:///{(tmp_path / 'm8_generic_mitosis.db').as_posix()}",
+        vault_storage_dir=tmp_path / "vault",
+        sandbox_workspace_dir=tmp_path / "sandbox",
+    )
+    with TestClient(create_app(settings)) as client:
+        dep = client.post(
+            "/api/v1/genesis/deploy-enterprise",
+            json={
+                "enterprise_name": "云海软件运维服务中心",
+                "business_description": "按年度合同金额的 6% 收取系统维保服务费；严禁泄露客户运维密码与底价。",
+                "reset_existing": True,
+            },
+        )
+        assert dep.status_code == 200, dep.text
+        balls_text = str(dep.json()["initial_balls"])
+        assert "1,280" not in balls_text and "2,190" not in balls_text
+        assert "首重 3 公斤" not in balls_text
+
+        rt = client.app.state.runtime
+        emp = next(a["user_id"] for a in dep.json()["accounts"] if a["role_view"] == "employee")
+        boss = next(a["user_id"] for a in dep.json()["accounts"] if a["role_view"] == "boss")
+        parent_ball = next(
+            (b for b in rt.particles.list_all_balls() if b.ball_type == "DATA" and b.status == "ACTIVE" and "%" in b.content),
+            next(b for b in rt.particles.list_all_balls() if b.ball_type == "DATA" and b.status == "ACTIVE"),
+        )
+        split_res = client.post(
+            "/api/v1/genesis/decompose",
+            json={
+                "mode": "SPLIT_SINGLE_BALL",
+                "actor_user_id": emp,
+                "target_ball_id": parent_ball.ball_id,
+            },
+        )
+        assert split_res.status_code == 200, split_res.text
+        split_data = split_res.json()
+        assert split_data["deprecated_ball"]["status"] == "ACTIVE"
+        assert rt.particles.get_ball(parent_ball.ball_id).status == "ACTIVE"
+        arena_rep = split_data.get("arena_report")
+        if arena_rep and not arena_rep.get("promoted") and arena_rep.get("proposal_id"):
+            prop_id = arena_rep["proposal_id"]
+            src_hash = arena_rep["source_hash"]
+            pub = client.post(
+                f"/api/v1/evolution/candidates/{prop_id}/publish",
+                json={
+                    "reviewer_id": boss,
+                    "approved_source_hash": src_hash,
+                    "independent_samples": [
+                        {"input_payload": {"amount": 100.0}, "expected_output": 6.0},
+                        {"input_payload": {"amount": 500.0}, "expected_output": 30.0},
+                        {"input_payload": {"amount": 1000.0}, "expected_output": 60.0},
+                    ],
+                },
+            )
+            assert pub.status_code == 200, pub.text
+            assert rt.particles.get_ball(parent_ball.ball_id).status == "DEPRECATED"

@@ -34,8 +34,14 @@ body {
 }
 
 textarea {
-  field-sizing: content;
+  min-height: 2.5rem;
   resize: vertical;
+}
+
+@supports (field-sizing: content) {
+  textarea {
+    field-sizing: content;
+  }
 }
 
 @supports not (scrollbar-color: auto) {

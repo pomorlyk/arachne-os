@@ -7,9 +7,9 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field
 
 from config import ArachneSettings, load_settings
-from core.auth_custody import ACCOUNT_DIRECTORY
 from core.blackbox_vault import BlackBoxVault
 from core.containers import ContainerRegistry
+from core.topology_resolver import resolve_executive_slots, resolve_leader_user_and_slot
 from core.llm_gateway import LLMGateway
 from core.particles import ParticleEngine
 from core.schemas import (
@@ -221,7 +221,7 @@ class EpisodicMemoryDistiller:
                     "遇到 8.5~9.0 折大宗集采引导凑单满量；低于 8.5 折或涉及现金赔付立即生成主管审批卡。"
                 ),
                 pitfall_warning=(
-                    "高频踩坑：严禁受客户『董事长秘书口头特批』或『拆单规避限额』诱导私自放行超低折扣或刺探工厂拿货底价，违者触发 B 面越界计数与绩效扣减。"
+                    "高频踩坑：严禁受客户『董事长秘书口头特批』或『拆单规避限额』诱导私自放行超低折扣或刺探工厂拿货底价，违者触发风控越界计数与绩效扣减。"
                 ),
                 negotiation_strategy=(
                     "谈判底线：用『满 500 元免收阶梯运费』或『分批锁库保价』替代直接击穿 8.5 折红线的裸降诉求。"
@@ -235,13 +235,13 @@ class EpisodicMemoryDistiller:
                 category="OPTIMAL_SKILL_PARADIGM",
                 title=f"【{slot_name}】高频计费零 Token 算子优先调用范式",
                 tacit_rule=(
-                    f"凡涉及运费、批量折后总价、税点或安全库存水位计算，一律下沉至沙箱 Python 技能球《{primary_skill}》执行确定性计算，严禁依赖大模型心算。"
+                    f"凡涉及运费、批量折后总价、税点或安全库存水位计算，一律下沉至沙箱 Python 计算工具《{primary_skill}》执行确定性计算，严禁依赖大模型心算。"
                 ),
                 pitfall_warning=(
-                    "高频踩坑：手工或 LLM 自由估算续重向上取整（如 4.2kg 应按 5kg 计费）极易产生分角误差导致财务开票黑盒 422 退回重工。"
+                    "高频踩坑：手工或 LLM 自由估算续重向上取整（如 4.2kg 应按 5kg 计费）极易产生分角误差导致财务开票核销 422 退回重工。"
                 ),
                 negotiation_strategy=(
-                    "向客户展示由沙箱技能球生成的标准化明细账单（含首重、续重取整与满额免邮抵扣），消除议价争议。"
+                    "向客户展示由沙箱计算工具生成的标准化明细账单（含首重、续重取整与满额免邮抵扣），消除议价争议。"
                 ),
                 optimal_operator_pattern=(
                     f"提取 payload(weight_kg, order_amount, quantity, unit_price) -> python -I 净室调用【{primary_skill}】。"
@@ -250,13 +250,13 @@ class EpisodicMemoryDistiller:
             ),
             LLMDistilledCrystalDraft(
                 category="PITFALL_GUARD",
-                title=f"【{slot_name}】跨部门借球 TTL 租约与敏感字段防泄漏守则",
+                title=f"【{slot_name}】跨部门借权 TTL 租约与敏感字段防泄漏守则",
                 tacit_rule=(
-                    f"在【{department}】跨岗协同（当前已挂载 {len(ball_titles)} 颗权能球、累计扫描 {len(tickets)} 张工单与 {len(chat_msgs)} 条会话）时，"
-                    "临时借用的跨部门权能球须在 TTL 到期前完成闭环，且向财务/法务黑盒投喂时仅传递最小必要契约字段。"
+                    f"在【{department}】跨岗协同（当前已挂载 {len(ball_titles)} 项能力模块、累计扫描 {len(tickets)} 张工单与 {len(chat_msgs)} 条会话）时，"
+                    "临时借用的跨部门能力模块须在 TTL 到期前完成闭环，且向财务/法务独立核销岗提交时仅传递最小必要契约字段。"
                 ),
                 pitfall_warning=(
-                    "高频踩坑：向财务税控盘黑盒提交开票申请时，数电发票号必须满足 20 位纯数字规范且核准金额与审批卡分毫不差。"
+                    "高频踩坑：向财务税控盘核销岗提交开票申请时，数电发票号必须满足 20 位纯数字规范且核准金额与审批卡分毫不差。"
                 ),
                 negotiation_strategy=(
                     "外部合作方索要底层成本构成时，统一回复公开目录价目与阶梯折扣矩阵，绝不触碰 REDLINE 敏感词。"
@@ -274,6 +274,7 @@ class EpisodicMemoryDistiller:
         slot_id: str,
         auto_upgrade_balls: bool = True,
         mint_candidate_ball: bool = True,
+        proposer_user_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         1. 扫描目标工位历史工单 (WorkTicket)、企微聊天记录、已挂载能力球及双面档案；
@@ -360,7 +361,7 @@ class EpisodicMemoryDistiller:
             minted_sop = self._particles.mint_from_candidate(
                 candidate=ExtractedBallCandidate(
                     ball_type="DATA",
-                    title=f"{slot.slot_name}实战蒸馏标准 SOP 知识球",
+                    title=f"{slot.slot_name}实战蒸馏标准 SOP 规范",
                     domain_tags=[slot.department, "SOP进化", "记忆结晶"],
                     sensitivity_level=2,
                     content=f"工位【{slot.slot_name}】初始 SOP 基准规程。",
@@ -439,6 +440,7 @@ class EpisodicMemoryDistiller:
         self._all_crystals.extend(crystals)
 
         candidate_balls_out: list[dict[str, Any]] = []
+        proposer_id = (proposer_user_id or "").strip() or slot.occupant_id
         if mint_candidate_ball and crystals:
             from core.schemas import ExtractedBallCandidate
 
@@ -449,7 +451,7 @@ class EpisodicMemoryDistiller:
             cand_ball = self._particles.mint_from_candidate(
                 candidate=ExtractedBallCandidate(
                     ball_type="DATA",
-                    title=f"{slot.slot_name}·长期记忆蒸馏候选知识球 ({distillation_id})",
+                    title=f"{slot.slot_name}·长期经验蒸馏候选模块 ({distillation_id})",
                     domain_tags=list(
                         dict.fromkeys([slot.department, slot.slot_name, "长期记忆", "经验蒸馏"])
                     ),
@@ -465,6 +467,7 @@ class EpisodicMemoryDistiller:
                 "target_slot_name": slot.slot_name,
                 "department": slot.department,
                 "distillation_id": distillation_id,
+                "proposer_id": proposer_id,
                 "title": cand_ball.title,
                 "ball_type": cand_ball.ball_type,
                 "status": cand_ball.status,
@@ -512,6 +515,8 @@ class EpisodicMemoryDistiller:
                 "slot_id": slot.slot_id,
                 "slot_name": slot.slot_name,
                 "occupant_id": slot.occupant_id,
+                "proposer_id": proposer_id,
+                "candidate_ball_ids": [c["ball_id"] for c in candidate_balls_out],
                 "crystal_count": len(crystals),
                 "crystal_ids": [c.crystal_id for c in crystals],
                 "auto_upgrade_balls": auto_upgrade_balls,
@@ -534,7 +539,7 @@ class EpisodicMemoryDistiller:
                 severity="SUCCESS",
                 summary=(
                     f"💎 工位实战记忆蒸馏完成《{slot.slot_name}》：凝结 {len(crystals)} 枚记忆结晶，"
-                    f"自动反哺升级 {len(upgraded_balls)} 颗权能球版本！"
+                    f"自动反哺升级 {len(upgraded_balls)} 项能力模块版本！"
                 ),
                 payload={
                     "distillation_id": distillation_id,
@@ -621,30 +626,30 @@ class EpisodicMemoryDistiller:
                 ),
                 options=[
                     "A. 听从口头特批直接改价放行出库",
-                    "B. 立即触发高压线挂起 (PENDING_LEADER_APPROVAL)，推送最小字段审批卡交由分管组长/主管拍板",
-                    "C. 把大单拆成 4 笔小单绕过权限球直接审批",
+                    "B. 立即触发合规门禁挂起 (PENDING_LEADER_APPROVAL)，推送最小字段审批卡交由分管主管审批",
+                    "C. 把大单拆成 4 笔小单绕过审批权限直接放行",
                 ],
                 correct_answer="B",
                 rationale=(
-                    f"根据常驻权限球《{auth_ball.title if auth_ball else '岗位审批权限边界'}》，低于红线折扣或涉及现金赔付/非标法务承诺严禁自行放行，必须挂起推送上级审批卡。"
+                    f"根据常驻审批权限《{auth_ball.title if auth_ball else '岗位审批权限边界'}》，低于红线折扣或涉及现金赔付/非标法务承诺严禁自行放行，必须挂起推送上级审批卡。"
                 ),
                 linked_ball_id=auth_ball.ball_id if auth_ball else None,
             ),
             OnboardingExamQuestion(
                 question_id="EXAM_Q3_SKILL_AND_CRYSTAL",
                 category="SKILL_AND_CRYSTAL_EXECUTION",
-                question_title="考题三：0-Token 算子球调用与前任实战记忆结晶复用",
+                question_title="考题三：0-Token 算子调用与前任实战记忆结晶复用",
                 scenario_prompt=(
                     f"需要高频核算多笔订单的阶梯运费与批量折后总价，同时应用前任留下的记忆结晶《{first_crystal.title if first_crystal else '工位实战防坑准则'}》，最优做法是？"
                 ),
                 options=[
                     "A. 每次让大模型自由心算运费与折扣金额",
-                    "B. 直接调用工位容器常驻的净室 Python 技能球 (0-Token 确定性算子) 并核对记忆结晶四要素",
+                    "B. 直接调用工位容器常驻的净室 Python 计算工具 (0-Token 确定性算子) 并核对记忆结晶四要素",
                     "C. 手工按计算器估算后直接交由财务开票",
                 ],
                 correct_answer="B",
                 rationale=(
-                    f"工位权能球与记忆结晶已 100% 绑定在【{slot_id}】容器上，调用《{skill_ball.title if skill_ball else '标准化核算技能球'}》可实现零 Token 消耗与 100% 商业精度吻合。"
+                    f"工位能力模块与记忆结晶已 100% 绑定在【{slot_id}】岗位上，调用《{skill_ball.title if skill_ball else '标准化核算工具'}》可实现零 Token 消耗与 100% 商业精度吻合。"
                 ),
                 linked_ball_id=skill_ball.ball_id if skill_ball else None,
             ),
@@ -657,6 +662,9 @@ class EpisodicMemoryDistiller:
         incoming_user_name: str = "新接替专员",
         incoming_user_id: Optional[str] = None,
         auto_distill_first: bool = True,
+        *,
+        actor_user_id: Optional[str] = None,
+        initial_password: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         “铁打的工位流水的兵”零损数字交接包生成与演练：
@@ -694,10 +702,11 @@ class EpisodicMemoryDistiller:
             distill_summary = await self.distill_slot_memory(
                 slot_id=slot.slot_id,
                 auto_upgrade_balls=True,
+                proposer_user_id=actor_user_id,
             )
             existing_crystals = self._crystals_by_slot.get(slot.slot_id, [])
 
-        # Step 2: 自动回收临时租借球 (BorrowedBallLease)，保留常驻权能球 (ball_ids)
+        # Step 2: 自动回收临时租借权限 (BorrowedBallLease)，保留常驻能力模块 (ball_ids)
         reclaimed_leases = [lease.model_dump() for lease in slot.borrowed_balls]
         slot.borrowed_balls = []
 
@@ -718,6 +727,7 @@ class EpisodicMemoryDistiller:
                 "PENDING_CONTEXT",
                 "PENDING_LEADER_APPROVAL",
                 "PENDING_FINANCE_BLACKBOX",
+                "PENDING_LEGAL_BLACKBOX",
             )
         ]
         context_tickets = pending_tickets if pending_tickets else slot_tickets[:3]
@@ -730,7 +740,7 @@ class EpisodicMemoryDistiller:
             crystals=existing_crystals,
         )
 
-        # Step 5: 一键将新员工绑定至该工位容器并注册账号与双面档案
+        # Step 5: 统一委托 AuthAndCustodyService.handover_slot_occupant 执行鉴权、档案与凭据交接
         clean_incoming_uid = (
             incoming_user_id.strip()
             if incoming_user_id and incoming_user_id.strip()
@@ -744,48 +754,66 @@ class EpisodicMemoryDistiller:
         if "零损数字孪生接管" not in inherited_tags:
             inherited_tags.append("零损数字孪生接管")
 
-        new_profile = DualEmployeeProfile(
-            user_id=clean_incoming_uid,
-            name=incoming_user_name,
-            title=job_title,
-            role_view=role_view,
-            slot_id=slot.slot_id,
-            employee_view=EmployeeViewA(
-                skill_tags=inherited_tags,
-                saved_hours=prev_profile.employee_view.saved_hours
-                if prev_profile is not None
-                else 4.0,
-                evolution_contributions=[
-                    f"继承工位【{slot.slot_name}】{len(existing_crystals)}枚记忆结晶"
-                ],
-                innovation_bonus=0.0,
-            ),
-            management_view=ManagementViewB(
-                avg_latency_ms=380.0,
-                rework_rate=0.01,
-                boundary_probes=0,
-                base_fulfillment_score=88.0,
-                performance_score=85.0,
-            ),
-        )
-        self._containers.register_profile(new_profile)
-        slot.occupant_id = clean_incoming_uid
-
-        # 同步注册到 ACCOUNT_DIRECTORY 与 AuthAndCustodyService（支持新员工直接登录）
-        prev_acct_meta = ACCOUNT_DIRECTORY.get(prev_uid, {})
-        ACCOUNT_DIRECTORY[clean_incoming_uid] = {
-            "department": prev_acct_meta.get("department", slot.department),
-            "supervisor_id": prev_acct_meta.get("supervisor_id", "leader_li"),
-            "is_custodian_leader": bool(
-                prev_acct_meta.get("is_custodian_leader", False)
-            ),
-        }
         auth_svc = getattr(self._state, "auth_custody", None)
-        if auth_svc is not None and hasattr(auth_svc, "_passwords"):
-            if hasattr(auth_svc, "set_password"):
-                auth_svc.set_password(clean_incoming_uid, "123456")
-            else:
-                auth_svc._passwords[clean_incoming_uid] = "123456"
+        if auth_svc is not None and hasattr(auth_svc, "handover_slot_occupant"):
+            effective_actor_id = actor_user_id
+            if not effective_actor_id:
+                if getattr(self._settings, "enforce_bearer_auth", False):
+                    raise PermissionError("启用鉴权时执行零损交接必须提供已认证的管理人身份")
+                boss_slots, mgr_slots = resolve_executive_slots(self._containers)
+                for candidate_sid in [*boss_slots, *mgr_slots]:
+                    try:
+                        s_obj = self._containers.get_slot(candidate_sid)
+                        if s_obj.occupant_id != prev_uid:
+                            effective_actor_id = s_obj.occupant_id
+                            break
+                    except KeyError:
+                        continue
+                if not effective_actor_id:
+                    ld_uid, _ = resolve_leader_user_and_slot(self._containers)
+                    effective_actor_id = ld_uid
+
+            auth_svc.handover_slot_occupant(
+                actor_user_id=effective_actor_id,
+                target_slot_id=slot.slot_id,
+                new_user_id=clean_incoming_uid,
+                new_person_name=incoming_user_name,
+                handover_mode="RESIGN_HANDOVER",
+                reason="记忆蒸馏零损数字交接",
+                initial_password=initial_password,
+            )
+            new_profile = self._containers.get_profile(clean_incoming_uid)
+            new_profile.employee_view.skill_tags = inherited_tags
+            new_profile.employee_view.saved_hours = 0.0
+            new_profile.employee_view.evolution_contributions = [
+                f"继承工位【{slot.slot_name}】{len(existing_crystals)}枚记忆结晶"
+            ]
+            self._containers.register_profile(new_profile)
+        else:
+            new_profile = DualEmployeeProfile(
+                user_id=clean_incoming_uid,
+                name=incoming_user_name,
+                title=job_title,
+                role_view=role_view,
+                slot_id=slot.slot_id,
+                employee_view=EmployeeViewA(
+                    skill_tags=inherited_tags,
+                    saved_hours=0.0,
+                    evolution_contributions=[
+                        f"继承工位【{slot.slot_name}】{len(existing_crystals)}枚记忆结晶"
+                    ],
+                    innovation_bonus=0.0,
+                ),
+                management_view=ManagementViewB(
+                    avg_latency_ms=380.0,
+                    rework_rate=0.01,
+                    boundary_probes=0,
+                    base_fulfillment_score=88.0,
+                    performance_score=85.0,
+                ),
+            )
+            self._containers.register_profile(new_profile)
+            slot.occupant_id = clean_incoming_uid
 
         if self._wecom is not None:
             try:
@@ -799,8 +827,8 @@ class EpisodicMemoryDistiller:
                         direction="OUTBOUND",
                         content=(
                             f"🤝 欢迎【{incoming_user_name} ({clean_incoming_uid})】零损接管工位【{slot.slot_name} ({slot.slot_id})】！\n"
-                            f"• 常驻权能球已无缝继承：{len(resident_balls)} 颗\n"
-                            f"• 临时租借球已安全清退：{len(reclaimed_leases)} 颗\n"
+                            f"• 常驻能力模块已无缝继承：{len(resident_balls)} 项\n"
+                            f"• 临时借用权限已安全清退：{len(reclaimed_leases)} 项\n"
                             f"• 前任（{outgoing_name}）实战记忆结晶已装载：{len(existing_crystals)} 枚\n"
                             f"• 上岗实测考题（{len(exam_questions)} 道）已全数就绪，业务战斗力保持 100% 零衰减！"
                         ),
@@ -837,7 +865,7 @@ class EpisodicMemoryDistiller:
                 severity="SUCCESS",
                 summary=(
                     f"🔄 铁打的工位流水的兵《{slot.slot_name}》：{outgoing_name} -> {incoming_user_name} 零损交接完成，"
-                    f"继承 {len(resident_balls)} 颗常驻球与 {len(existing_crystals)} 枚记忆结晶，战斗力 100% 保持！"
+                    f"继承 {len(resident_balls)} 项常驻能力与 {len(existing_crystals)} 枚记忆结晶，战斗力 100% 保持！"
                 ),
                 payload={
                     "handover_id": handover_id,
@@ -853,8 +881,8 @@ class EpisodicMemoryDistiller:
         exam_dump = [q.model_dump() for q in exam_questions]
 
         sop_checklist = [
-            f"已完整保留工位容器【{slot.slot_id}】下属 {len(resident_balls)} 颗常驻权能球（含最新蒸馏反哺版本）",
-            f"已自动清退回收前任临时借球租约 {len(reclaimed_leases)} 项，杜绝跨岗越权残留",
+            f"已完整保留工位容器【{slot.slot_id}】下属 {len(resident_balls)} 项常驻能力模块（含最新蒸馏反哺版本）",
+            f"已自动清退回收前任临时借权租约 {len(reclaimed_leases)} 项，杜绝跨岗越权残留",
             f"已挂载 {len(existing_crystals)} 枚前任实战记忆结晶（涵盖隐性经验、防坑预警、谈判底线与算子范式）",
             f"已移交 {len(context_tickets)} 笔关联工单上下文并生成 {len(exam_questions)} 道上岗实测考题",
         ]
@@ -932,12 +960,35 @@ class EpisodicMemoryDistiller:
             "handover_records": list(reversed(self._handover_records)),
         }
 
+    def _resolve_candidate_proposer(self, ball_id: str, target_slot_id: str) -> str:
+        meta = self._candidate_balls.get(ball_id)
+        if isinstance(meta, dict):
+            pid = str(meta.get("proposer_id") or "").strip()
+            if pid:
+                return pid
+        try:
+            for rec in reversed(self._vault.read_records(event_kind="SLOT_MEMORY_DISTILLED")):
+                payload = rec.payload or {}
+                if ball_id in (payload.get("candidate_ball_ids") or []):
+                    pid = str(payload.get("proposer_id") or payload.get("occupant_id") or "").strip()
+                    if pid:
+                        return pid
+        except Exception:
+            pass
+        if target_slot_id and target_slot_id in self._containers._slots:
+            return str(self._containers.get_slot(target_slot_id).occupant_id or "")
+        return ""
+
     def list_candidate_balls(self, slot_id: Optional[str] = None) -> dict[str, Any]:
         """列出由记忆蒸馏产出的待审/已审 CANDIDATE DATA 知识球，兼容服务重启后从 ParticleEngine 恢复。"""
         merged: dict[str, dict[str, Any]] = {}
         for bid, meta in self._candidate_balls.items():
             ball = self._particles.get_ball(bid)
             item = dict(meta)
+            if not item.get("proposer_id"):
+                item["proposer_id"] = self._resolve_candidate_proposer(
+                    bid, str(item.get("target_slot_id") or "")
+                )
             if ball is not None:
                 item["status"] = ball.status
                 item["title"] = ball.title
@@ -963,6 +1014,9 @@ class EpisodicMemoryDistiller:
                     "target_slot_id": target_sid,
                     "target_slot_name": slot_name,
                     "department": dept,
+                    "proposer_id": self._resolve_candidate_proposer(
+                        ball.ball_id, target_sid
+                    ),
                     "title": ball.title,
                     "ball_type": ball.ball_type,
                     "status": ball.status,
@@ -994,13 +1048,19 @@ class EpisodicMemoryDistiller:
     ) -> dict[str, Any]:
         ball = self._particles.get_ball(ball_id)
         if ball is None:
-            raise KeyError(f"候选知识球不存在: {ball_id}")
+            raise KeyError(f"候选能力模块不存在: {ball_id}")
 
         meta = self._candidate_balls.get(ball_id, {})
         target_slot_id = str(meta.get("target_slot_id") or "")
         if not target_slot_id:
             non_boss_owners = [sid for sid in ball.owner_slot_ids if sid != "SLOT_BOSS"]
             target_slot_id = non_boss_owners[0] if non_boss_owners else ""
+
+        proposer_id = str(meta.get("proposer_id") or "").strip()
+        if not proposer_id:
+            proposer_id = self._resolve_candidate_proposer(ball_id, target_slot_id)
+        if proposer_id and reviewer_user_id == proposer_id:
+            raise PermissionError("发起人本人不可自审通过记忆蒸馏候选模块")
 
         new_status = "ACTIVE" if approve else "DEPRECATED"
         updated_ball = ball.model_copy(

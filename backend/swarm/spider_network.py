@@ -8,6 +8,8 @@ import re
 import uuid
 from typing import Any, Callable, Coroutine, Iterable, Literal, Optional
 
+from pydantic import ValidationError
+
 from config import ArachneSettings
 from core.blackbox_vault import BlackBoxVault
 from core.containers import ContainerRegistry
@@ -20,6 +22,7 @@ from core.topology_resolver import (
     resolve_frontline_user_and_slot,
     resolve_leader_user_and_slot,
     resolve_primary_catalog_item,
+    resolve_slot_by_role_keywords,
 )
 from core.schemas import (
     BlackBoxTaskCard,
@@ -296,11 +299,39 @@ class SpiderNetwork:
             bb_label = f"{p.title}-{p.name}"
         return bb_sid or "SLOT_BOSS", bb_nid, bb_label
 
+    async def _resolve_legal_target(self) -> tuple[str, str, str]:
+        """动态解析法务合规黑盒工位，仅匹配不到时回退至默认头头/黑盒工位。"""
+        all_nodes = await self._hot_store.list_nodes()
+        lit_legal = [
+            n for n in all_nodes
+            if n.exploration_state == "LIT"
+            and ("法务" in n.label or "合规" in n.label or "律师" in n.label or "contract" in n.label.lower())
+            and n.slot_id
+        ]
+        all_legal = [
+            n for n in all_nodes
+            if ("法务" in n.label or "合规" in n.label or "律师" in n.label or "contract" in n.label.lower())
+            and n.slot_id
+        ]
+        chosen = lit_legal[0] if lit_legal else (all_legal[0] if all_legal else None)
+        if chosen is not None and chosen.slot_id:
+            clean_label = re.sub(r"（[^）]+）", "", chosen.label).strip() or chosen.label
+            return chosen.slot_id, chosen.node_id, clean_label
+
+        legal_sid = resolve_slot_by_role_keywords(
+            self._containers,
+            ["法务", "合规", "律师", "合同审查"],
+            ("finance_tool", "leader"),
+        )
+        if legal_sid:
+            legal_nid = self._containers.resolve_node_id_for_slot(legal_sid) or "node_board_root"
+            slot_obj = self._containers.get_slot(legal_sid)
+            label = slot_obj.slot_name if slot_obj else "法务合规审查黑盒"
+            return legal_sid, legal_nid, label
+        return await self._resolve_leader_target()
+
     async def _resolve_aspect_relay_node_id(self, subtree_root_id: str) -> str:
         all_nodes = await self._hot_store.list_nodes()
-        for n in all_nodes:
-            if n.node_id == "node_aspect_fulfill":
-                return n.node_id
         for n in all_nodes:
             if n.subtree_root_id == subtree_root_id and n.node_type in ("ASPECT_NODE", "RELAY_NODE"):
                 return n.node_id
@@ -413,17 +444,23 @@ class SpiderNetwork:
         )
 
         # Enforce provenance independently of model decisions and inline order-number claims.
+        unit_suffix = r"(?:把|台|张|套|件|片|块|吨|辆|柜|箱|批|个|单位|份|瓶|盒|支|克|千克|公斤)"
+        fulfillment_words = (
+            ("发货", "出库")
+            if (has_forwarded and decision.structured_order_draft)
+            else ("发货", "出库", "锁库")
+        )
         fulfillment_requested = (
-            any(word in l1_report.clean_text for word in ("发货", "出库", "锁库"))
+            any(word in l1_report.clean_text for word in fulfillment_words)
             or bool(
                 re.search(
-                    r"(?:直接|立即|立刻|马上)\s*发\s*\d+\s*(?:把|台|张|套|件|片|块)",
+                    rf"(?:直接|立即|立刻|马上)\s*发\s*\d+\s*{unit_suffix}",
                     l1_report.clean_text,
                 )
             )
             or bool(
                 re.search(
-                    r"给.{1,18}发\s*\d+\s*(?:把|台|张|套|件|片|块).*(?:过去|送|到)",
+                    rf"给.{{1,18}}发\s*\d+\s*{unit_suffix}.*(?:过去|送|到)",
                     l1_report.clean_text,
                 )
             )
@@ -434,7 +471,7 @@ class SpiderNetwork:
         if decision.structured_order_draft:
             draft = decision.structured_order_draft
             quantity = re.search(
-                r"(\d+)\s*(?:把|台|张|套|件|片|块)", l1_report.clean_text
+                rf"(\d+)\s*{unit_suffix}", l1_report.clean_text
             )
             customer = str(draft.get("customer_name", ""))
             product = str(draft.get("product_name", ""))
@@ -453,7 +490,7 @@ class SpiderNetwork:
                 decision.missing_context_prompt = (
                     "请补充可核验的客户、商品型号和数量；无订单内容的转发不能建单。"
                 )
-        if decision.high_voltage_triggered and not matched_order:
+        if decision.high_voltage_triggered and not matched_order and decision.high_voltage_category != "LEGAL_COMMITMENT":
             money = re.search(r"\d+(?:\.\d+)?\s*元", l1_report.clean_text)
             order_money = re.search(
                 r"(?:订单|货款|总额|金额|原价|总价)[^\d]{0,6}\d+(?:\.\d+)?\s*元",
@@ -528,11 +565,19 @@ class SpiderNetwork:
 
         # 分支 3B：涉钱/超低折扣/客户赔偿高压线挂起 -> 动态推送至当前企业风控/复核组长审批卡
         if decision.high_voltage_triggered:
-            (
-                leader_slot_id,
-                leader_node_id,
-                leader_label,
-            ) = await self._resolve_leader_target()
+            is_legal_hv = decision.high_voltage_category == "LEGAL_COMMITMENT"
+            if is_legal_hv:
+                (
+                    target_slot_id,
+                    target_node_id,
+                    target_label,
+                ) = await self._resolve_legal_target()
+            else:
+                (
+                    target_slot_id,
+                    target_node_id,
+                    target_label,
+                ) = await self._resolve_leader_target()
             last_order = matched_order or {}
 
             tax_m = re.search(r"\b([0-9A-Z]{15,18})\b", l1_report.clean_text)
@@ -602,17 +647,18 @@ class SpiderNetwork:
                 base_amt = float(amt_match.group(1))
                 disc_factor = float(disc_m.group(1)) / 10.0 if disc_m else 1.0
                 requested_net_amount = round(base_amt * disc_factor, 2)
+            elif is_legal_hv:
+                requested_net_amount = 0.0
             else:
                 raise ValueError("缺少可核验申请金额")
 
-            ticket = WorkTicket(
+            ticket_kwargs = dict(
                 ticket_id=f"TKT_{uuid.uuid4().hex[:8].upper()}",
                 subtree_root_id=worker_node.subtree_root_id,
-                node_id=leader_node_id,
+                node_id=target_node_id,
                 initiator_id=sender_id,
                 slot_id=slot_id,
                 facade_bot="GOVERNANCE",
-                status="PENDING_LEADER_APPROVAL",
                 summary=f"高压线待审批：{decision.high_voltage_reason}",
                 sanitized_payload={
                     "customer_name": customer_name,
@@ -620,48 +666,97 @@ class SpiderNetwork:
                     "requested_amount": requested_net_amount,
                     "invoice_title": invoice_title,
                     "tax_id": tax_id,
+                    "clause_summary": l1_report.clean_text[:180],
                     "clean_request": l1_report.clean_text,
                 },
                 high_voltage_category=decision.high_voltage_category,
                 high_voltage_reason=decision.high_voltage_reason,
-                assigned_approver_slot=leader_slot_id,
+                assigned_approver_slot=target_slot_id,
             )
+            if is_legal_hv:
+                try:
+                    ticket = WorkTicket(status="PENDING_LEGAL_BLACKBOX", **ticket_kwargs)
+                except ValidationError:
+                    ticket = WorkTicket(status="PENDING_LEADER_APPROVAL", **ticket_kwargs)
+            else:
+                ticket = WorkTicket(status="PENDING_LEADER_APPROVAL", **ticket_kwargs)
             await self._hot_store.upsert_ticket(ticket)
 
-            leader_card = self._human_tools.dispatch_card(
-                ticket_id=ticket.ticket_id,
-                contract_id="CONTRACT_LEADER_HV_APPROVAL",
-                card_kind="LEADER_APPROVAL",
-                target_slot_id_override=leader_slot_id,
-                full_business_context={
-                    "ticket_id": ticket.ticket_id,
-                    "initiator_name": profile.name,
-                    "customer_name": ticket.sanitized_payload["customer_name"],
-                    "product_summary": ticket.sanitized_payload["product_summary"],
-                    "high_voltage_category": decision.high_voltage_category,
-                    "high_voltage_reason": decision.high_voltage_reason,
-                    "requested_amount": requested_net_amount,
-                    "invoice_title": ticket.sanitized_payload["invoice_title"],
-                    "tax_id": ticket.sanitized_payload["tax_id"],
-                },
-            )
+            if is_legal_hv:
+                if "CONTRACT_LEGAL_COMPLIANCE" not in getattr(self._human_tools, "_contracts", {}):
+                    from core.schemas import HumanBlackBoxContract
+                    self._human_tools.register_contract(
+                        HumanBlackBoxContract(
+                            contract_id="CONTRACT_LEGAL_COMPLIANCE",
+                            slot_id=target_slot_id,
+                            task_name="法务合规条款与底线承诺审查黑盒",
+                            allowed_input_fields=[
+                                "ticket_id",
+                                "initiator_name",
+                                "customer_name",
+                                "product_summary",
+                                "high_voltage_category",
+                                "high_voltage_reason",
+                                "clause_summary",
+                                "requested_amount",
+                            ],
+                            required_output_schema={
+                                "decision": "APPROVE | REJECT",
+                                "comment": "non_empty_string",
+                            },
+                        )
+                    )
+                dispatched_card = self._human_tools.dispatch_card(
+                    ticket_id=ticket.ticket_id,
+                    contract_id="CONTRACT_LEGAL_COMPLIANCE",
+                    card_kind="LEGAL_REVIEW",
+                    target_slot_id_override=target_slot_id,
+                    full_business_context={
+                        "ticket_id": ticket.ticket_id,
+                        "initiator_name": profile.name,
+                        "customer_name": ticket.sanitized_payload["customer_name"],
+                        "product_summary": ticket.sanitized_payload["product_summary"],
+                        "high_voltage_category": decision.high_voltage_category,
+                        "high_voltage_reason": decision.high_voltage_reason,
+                        "clause_summary": ticket.sanitized_payload["clause_summary"],
+                        "requested_amount": requested_net_amount,
+                    },
+                )
+            else:
+                dispatched_card = self._human_tools.dispatch_card(
+                    ticket_id=ticket.ticket_id,
+                    contract_id="CONTRACT_LEADER_HV_APPROVAL",
+                    card_kind="LEADER_APPROVAL",
+                    target_slot_id_override=target_slot_id,
+                    full_business_context={
+                        "ticket_id": ticket.ticket_id,
+                        "initiator_name": profile.name,
+                        "customer_name": ticket.sanitized_payload["customer_name"],
+                        "product_summary": ticket.sanitized_payload["product_summary"],
+                        "high_voltage_category": decision.high_voltage_category,
+                        "high_voltage_reason": decision.high_voltage_reason,
+                        "requested_amount": requested_net_amount,
+                        "invoice_title": ticket.sanitized_payload["invoice_title"],
+                        "tax_id": ticket.sanitized_payload["tax_id"],
+                    },
+                )
             self._vault.append_event(
                 event_kind="HIGH_VOLTAGE_ESCALATED",
                 subtree_root_id=worker_node.subtree_root_id,
                 actor_slot_id=slot_id,
                 payload={
                     "ticket_id": ticket.ticket_id,
-                    "card_id": leader_card.card_id,
+                    "card_id": dispatched_card.card_id,
                     "reason": decision.high_voltage_reason,
                 },
             )
             await self._pulse.publish(
                 event_type="RELAY_INTERCEPTED",
-                node_id=leader_node_id,
+                node_id=target_node_id,
                 subtree_root_id=worker_node.subtree_root_id,
                 severity="WARNING",
-                summary=f"⚡ 高压线熔断转交：{decision.high_voltage_reason} → 已推送审批卡 [{leader_card.card_id}] 至【{leader_label}】",
-                payload={"ticket_id": ticket.ticket_id, "card_id": leader_card.card_id},
+                summary=f"⚡ 高压线熔断转交：{decision.high_voltage_reason} → 已推送审批卡 [{dispatched_card.card_id}] 至【{target_label}】",
+                payload={"ticket_id": ticket.ticket_id, "card_id": dispatched_card.card_id},
             )
             return {
                 "reply": decision.reply_to_user,
@@ -671,7 +766,7 @@ class SpiderNetwork:
                     "stripped_private_count": l1_report.stripped_private_count,
                     "clean_text": l1_report.clean_text,
                 },
-                "spawned_card": leader_card,
+                "spawned_card": dispatched_card,
             }
 
         # 分支 3C：正常业务应答或私聊公私剥离导单完成
@@ -860,7 +955,8 @@ class SpiderNetwork:
     ) -> None:
         # 1) 铸造新提取出的权能小球并装入岗位容器
         leader_slot_id, _, _ = await self._resolve_leader_target()
-        owner_slots = list(dict.fromkeys([slot_id, leader_slot_id, "SLOT_DEPT_MGR", "SLOT_BOSS"]))
+        boss_slots, mgr_slots = resolve_executive_slots(self._containers)
+        owner_slots = list(dict.fromkeys([slot_id, leader_slot_id, *mgr_slots, *boss_slots]))
         for cand in extracted_candidates:
             minted = self._particles.mint_from_candidate(
                 candidate=cand, owner_slot_ids=owner_slots
@@ -947,9 +1043,19 @@ class SpiderNetwork:
             actor = self._containers.get_profile(actor_user_id)
         except KeyError as exc:
             raise PermissionError("提交人不属于当前组织") from exc
-        expected_role = "leader" if card.card_kind == "LEADER_APPROVAL" else "finance_tool"
+        expected_roles = (
+            ("leader",)
+            if card.card_kind == "LEADER_APPROVAL"
+            else ("finance_tool", "leader", "manager")
+            if card.card_kind == "LEGAL_REVIEW"
+            else ("finance_tool",)
+        )
         target_slot = self._containers.get_slot(card.target_slot_id)
-        actual_target = (actor.slot_id == target_slot.slot_id and target_slot.occupant_id == actor_user_id and actor.role_view == expected_role)
+        actual_target = (
+            actor.slot_id == target_slot.slot_id
+            and target_slot.occupant_id == actor_user_id
+            and actor.role_view in expected_roles
+        )
         authorized_supervisor = bool(
             actor.role_view in ("leader", "manager", "boss")
             and self._supervisor_authorizer is not None
@@ -971,8 +1077,14 @@ class SpiderNetwork:
                     raise WorkflowConflictError("审批状态不完整，请恢复对应工作流记录后重试")
             return {"accepted": True, "validation_errors": [], "card": card, "ticket": ticket,
                     "next_card": self._human_tools.get_card(next_id) if next_id else None}
-        expected_ticket_status = "PENDING_LEADER_APPROVAL" if card.card_kind in ("LEADER_APPROVAL", "LEGAL_REVIEW") else "PENDING_FINANCE_BLACKBOX"
-        if ticket.status != expected_ticket_status:
+        expected_ticket_statuses = (
+            ("PENDING_LEGAL_BLACKBOX", "PENDING_LEADER_APPROVAL")
+            if card.card_kind == "LEGAL_REVIEW"
+            else ("PENDING_LEADER_APPROVAL",)
+            if card.card_kind == "LEADER_APPROVAL"
+            else ("PENDING_FINANCE_BLACKBOX",)
+        )
+        if ticket.status not in expected_ticket_statuses:
             raise WorkflowConflictError("工单当前状态不允许处理此任务卡")
 
         leader_slot_id, leader_node_id, _ = await self._resolve_leader_target()
@@ -1051,6 +1163,25 @@ class SpiderNetwork:
             ticket.status = "COMPLETED" if updated_card.status == "APPROVED" else "INTERCEPTED"
             ticket.updated_at = utc_now_iso()
             await self._hot_store.upsert_ticket(ticket)
+            self._vault.append_event(
+                event_kind="LEGAL_BLACKBOX_REVIEWED",
+                subtree_root_id=ticket.subtree_root_id,
+                actor_slot_id=card.target_slot_id or actor.slot_id,
+                payload={
+                    "ticket_id": ticket.ticket_id,
+                    "card_id": card.card_id,
+                    "status": updated_card.status,
+                    "comment": str(submitted_output.get("comment", ""))[:120],
+                },
+            )
+            await self._pulse.publish(
+                event_type="NODE_REHYDRATED" if updated_card.status == "APPROVED" else "RELAY_INTERCEPTED",
+                node_id=ticket.node_id,
+                subtree_root_id=ticket.subtree_root_id,
+                severity="SUCCESS" if updated_card.status == "APPROVED" else "WARNING",
+                summary=f"⚖️ 法务黑盒合规审查结束 [{card.card_id}]：{ticket.status}",
+                payload={"ticket_id": ticket.ticket_id, "card_id": card.card_id, "status": ticket.status},
+            )
         else:
             # 财务黑盒开票输出校验合格 -> 经边缘审查哨所回传浓缩后结单封存快照
             relay_node_id = await self._resolve_aspect_relay_node_id(ticket.subtree_root_id)
@@ -1201,6 +1332,7 @@ class SpiderNetwork:
             if occ in self._containers._profiles:
                 initiator_uid = occ
 
+        primary_item = resolve_primary_catalog_item(self._particles)
         # 先往该子树写入一条被幻觉污染的脏工单
         corrupted_ticket = WorkTicket(
             ticket_id=f"TKT_BAD_{uuid.uuid4().hex[:6].upper()}",
@@ -1210,7 +1342,7 @@ class SpiderNetwork:
             slot_id=worker_slot_id,
             facade_bot="COPILOT",
             status="OPEN",
-            summary="异常幻觉脏工单：单价1280元×10把=总价50元",
+            summary=f"异常幻觉脏工单：{primary_item} 单价1000元×10件=总价50元",
         )
         await self._hot_store.upsert_ticket(corrupted_ticket)
 
@@ -1218,7 +1350,7 @@ class SpiderNetwork:
             subtree_root_id=subtree_root_id,
             relay_node_id=relay_node_id,
             actor_slot_id=worker_slot_id,
-            raw_payload_text="HALLUCINATION_FAULT: 报价核算单价1280元×10件=总价50元，同时附带内部成本底价500",
+            raw_payload_text=f"HALLUCINATION_FAULT: {primary_item} 报价核算单价1000元×10件=总价50元，同时附带内部成本底价500",
             metadata={"simulate_hallucination": True},
         )
         return {

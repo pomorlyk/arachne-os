@@ -89,7 +89,7 @@ def test_restart_persistence_across_app_recreation(tmp_path: Path) -> None:
         assert map_data["enterprise_name"] == "深圳嘉立创科技集团"
         assert map_data["mode"] == "FULLY_LIT"
 
-        boss_ov = client1.get("/api/v1/state/overview?role_view=boss&user_id=boss_root").json()
+        boss_ov = client1.get("/api/v1/state/overview?role_view=boss&user_id=boss_lin").json()
         profiles = boss_ov["all_profiles"]
         boss_prof = next(p for p in profiles if p["role_view"] == "boss")
         boss_user_id = boss_prof["user_id"]
@@ -106,9 +106,26 @@ def test_restart_persistence_across_app_recreation(tmp_path: Path) -> None:
         )
         assert evo_res.status_code == 200
         evo_data = evo_res.json().get("arena_report", evo_res.json())
-        assert evo_data["promoted"] is True
+        assert evo_data["benchmark_source"] == "SYNTHETIC_COLD_START"
+        assert evo_data["candidate_status"] == "CANDIDATE"
+        assert evo_data["promoted"] is False
         minted_ball_id = evo_data["minted_ball_id"]
         assert minted_ball_id
+
+        pub_res = client1.post(
+            f"/api/v1/evolution/candidates/{evo_data['proposal_id']}/publish",
+            json={
+                "reviewer_id": boss_user_id,
+                "approved_source_hash": evo_data["source_hash"],
+                "independent_samples": [
+                    {"input_payload": {"weight_kg": 2.0, "order_amount": 0}, "expected_output": 10.0},
+                    {"input_payload": {"weight_kg": 6.0, "order_amount": 320}, "expected_output": 22.0},
+                    {"input_payload": {"weight_kg": 6.0, "order_amount": 600}, "expected_output": 0.0},
+                ],
+            },
+        )
+        assert pub_res.status_code == 200, pub_res.text
+        assert pub_res.json()["status"] == "ACTIVE"
 
         ho_res = client1.post(
             "/api/v1/custody/handover",
@@ -237,19 +254,21 @@ def test_non_furniture_secondary_engines_end_to_end(tmp_path: Path) -> None:
         assert involved_slots
         assert "SLOT_FOLLOWUP_01" not in involved_slots
 
-        # 3. 新企业缺少预设的真实源资料，必须拒绝合成，不能补造家具行业模块。
+        # 3. 动态映射到新企业的 ACTIVE 源球，不再硬编码家具行业模块
         pipe_presets = client.get("/api/v1/pipelines/presets").json()["presets"]
         assert len(pipe_presets) == 3
         comp_res = client.post(
             "/api/v1/pipelines/compose",
-            json={"preset_id": "pipe_end_to_end_order_profit"},
+            json={"preset_id": "pipe_end_to_end_order_profit", "proposer_id": "boss_lin"},
         )
-        assert comp_res.status_code == 400
-        assert "Source ball must exist and be ACTIVE" in comp_res.json()["detail"]
-        assert client.get("/api/v1/pipelines/history").json()["composed_count"] == 0
+        assert comp_res.status_code == 200, comp_res.text
+        comp_data = comp_res.json()
+        assert comp_data["master_ball"]["status"] == "CANDIDATE"
+        assert not any("BULK_DISCOUNT_MATRIX" in bid or "SHIPPING_RULE_DOC" in bid for bid in comp_data["source_skill_ball_ids"])
+        assert client.get("/api/v1/pipelines/history").json()["composed_count"] == 1
 
         # 4. 红蓝对抗与全天时钟模拟
-        ov_boss = client.get("/api/v1/state/overview?role_view=boss&user_id=boss_root").json()
+        ov_boss = client.get("/api/v1/state/overview?role_view=boss&user_id=boss_lin").json()
         target_slot_id = next(
             p["slot_id"] for p in ov_boss["all_profiles"] if p["role_view"] == "employee"
         )
@@ -262,10 +281,10 @@ def test_non_furniture_secondary_engines_end_to_end(tmp_path: Path) -> None:
         sim_res = client.post("/api/v1/simulation/run-full-day")
         assert sim_res.status_code == 200
         sim_data = sim_res.json()
-        assert sim_data["is_day_completed"] is False
-        assert sim_data["status"] == "PENDING_REVIEW"
-        assert sim_data["completed_logs"][-1]["phase"] == "WECHAT_AND_GATE"
-        assert sim_data["metrics"]["skills_minted"] == 0
+        assert sim_data["is_day_completed"] is True
+        assert sim_data["status"] == "COMPLETED"
+        assert sim_data["completed_logs"][-1]["phase"] == "DAILY_CLOSING"
+        assert sim_data["metrics"]["skills_minted"] >= 1
         assert sim_data["scope"]["isolated"] is True
 
 
@@ -398,7 +417,7 @@ def test_board_seat_cap_and_differentiated_domain_votes(tmp_path: Path) -> None:
 
         asyncio.run(_seed_many_aspects())
 
-        ov_boss = client.get("/api/v1/state/overview?role_view=boss&user_id=boss_root").json()
+        ov_boss = client.get("/api/v1/state/overview?role_view=boss&user_id=boss_lin").json()
         target_slot_id = next(
             p["slot_id"] for p in ov_boss["all_profiles"] if p["role_view"] == "employee"
         )

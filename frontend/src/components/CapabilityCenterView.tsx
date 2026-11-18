@@ -36,7 +36,12 @@ interface Props {
   onToast: (text: string, kind?: "ok" | "err") => void;
 }
 
-type StatusFilter = "MOUNTED" | "REQUESTABLE" | "ALL_ACTIVE" | "ARCHIVED";
+type StatusFilter =
+  | "MOUNTED"
+  | "REQUESTABLE"
+  | "ALL_ACTIVE"
+  | "CANDIDATE"
+  | "ARCHIVED";
 type TypeFilter = "ALL" | "DATA" | "SKILL" | "AUTHORITY" | "REDLINE";
 type DrawerMode = "incubate" | "cleanup" | null;
 type IncubateTab = "from_policy" | "split_existing";
@@ -80,6 +85,27 @@ export const CapabilityCenterView: React.FC<Props> = ({
   const [policyInput, setPolicyInput] = useState(SAMPLE_RULE_TEXT);
   const [splitTargetId, setSplitTargetId] = useState("");
 
+const DEFAULT_CANDIDATE_SAMPLES: Array<{ input: string; output: string }> = [
+  { input: '{"quantity": 12, "unit_price": 150, "weight_kg": 4}', output: "" },
+  { input: '{"quantity": 35, "unit_price": 220, "weight_kg": 9}', output: "" },
+  { input: '{"quantity": 80, "unit_price": 310, "weight_kg": 18}', output: "" },
+];
+
+function canonicalizePayloadKey(obj: Record<string, unknown>): string {
+  const sortedKeys = Object.keys(obj).sort();
+  const ordered: Record<string, unknown> = {};
+  for (const k of sortedKeys) {
+    ordered[k] = obj[k];
+  }
+  return JSON.stringify(ordered);
+}
+
+  // Inline candidate approval
+  const [candidateApprovalBallId, setCandidateApprovalBallId] = useState<string | null>(null);
+  const [candidateSamples, setCandidateSamples] = useState<Array<{input: string; output: string}>>(
+    () => DEFAULT_CANDIDATE_SAMPLES.map((s) => ({ ...s }))
+  );
+
   const canGovern = account.role_view === "manager" || account.role_view === "boss";
 
   const loadData = useCallback(async () => {
@@ -109,19 +135,54 @@ export const CapabilityCenterView: React.FC<Props> = ({
     loadData();
   }, [loadData]);
 
+  const candidateModules = useMemo<CustodyBallItem[]>(() => {
+    if (!catalog) return [];
+    const extraCands =
+      (
+        catalog as unknown as {
+          candidate_modules?: CustodyBallItem[];
+          candidates?: CustodyBallItem[];
+        }
+      ).candidate_modules ??
+      (
+        catalog as unknown as {
+          candidates?: CustodyBallItem[];
+        }
+      ).candidates ??
+      [];
+    const inlineCands = (catalog.modules ?? []).filter(
+      (m) =>
+        String(
+          (m as unknown as { status?: string }).status || ""
+        ).toUpperCase() === "CANDIDATE"
+    );
+    const map = new Map<string, CustodyBallItem>();
+    for (const item of [...extraCands, ...inlineCands]) {
+      if (item?.ball_id) map.set(item.ball_id, item);
+    }
+    return Array.from(map.values());
+  }, [catalog]);
+
   const sourceList = useMemo(() => {
     if (!catalog) return [];
     if (statusFilter === "ARCHIVED") return catalog.archived_modules ?? [];
+    if (statusFilter === "CANDIDATE") return candidateModules;
+
+    const isActiveModule = (m: CustodyBallItem) => {
+      const rawSt = String((m as unknown as { status?: string }).status || "").toUpperCase();
+      return rawSt !== "CANDIDATE" && rawSt !== "DEPRECATED";
+    };
+
     if (statusFilter === "MOUNTED") {
-      return catalog.modules.filter((m) => m.is_mounted);
+      return catalog.modules.filter((m) => m.is_mounted && isActiveModule(m));
     }
     if (statusFilter === "REQUESTABLE") {
       return catalog.modules.filter(
-        (m) => !m.is_mounted && m.ball_type !== "REDLINE"
+        (m) => !m.is_mounted && m.ball_type !== "REDLINE" && isActiveModule(m)
       );
     }
-    return catalog.modules;
-  }, [catalog, statusFilter]);
+    return catalog.modules.filter(isActiveModule);
+  }, [catalog, statusFilter, candidateModules]);
 
   const filteredModules = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -186,11 +247,11 @@ export const CapabilityCenterView: React.FC<Props> = ({
       onToast(
         incubateTab === "from_policy"
           ? `已从制度规则拆解并归类生成 ${count} 项能力模块`
-          : `已将选中模块一分为二拆分为 ${count} 个独立子模块`
+          : `已将选中模块职责拆分为 ${count} 个独立子模块`
       );
       setDrawer(null);
     } catch (err: unknown) {
-      onToast(err instanceof Error ? err.message : "孵化拆分失败", "err");
+      onToast(err instanceof Error ? err.message : "生成或职责拆分失败", "err");
     } finally {
       setBusyId(null);
     }
@@ -231,16 +292,120 @@ export const CapabilityCenterView: React.FC<Props> = ({
   };
 
   const handleRestoreSingle = async (ball: CustodyBallItem) => {
+    const rawStatus = String((ball as unknown as { status?: string }).status || "").toUpperCase();
+    const isCandMod = rawStatus === "CANDIDATE";
+    const isDeprecatedOrArchived = rawStatus === "DEPRECATED" || rawStatus === "ARCHIVED";
+    // Self-review guard: proposer cannot approve their own candidate
+    if (isCandMod) {
+      const proposerId = (ball as unknown as { proposer_id?: string }).proposer_id;
+      if (proposerId && proposerId === account.user_id) {
+        onToast("发起人本人不可自审，请由其他管理账号复核", "err");
+        return;
+      }
+      // For SKILL candidates, show inline sample confirmation panel
+      if (ball.ball_type === "SKILL") {
+        setCandidateApprovalBallId(ball.ball_id);
+        setCandidateSamples(DEFAULT_CANDIDATE_SAMPLES.map((s) => ({ ...s })));
+        return;
+      }
+    }
     setBusyId(ball.ball_id);
     try {
       const res = await restoreArchivedModule({
         actor_user_id: account.user_id,
         ball_id: ball.ball_id,
+        ...(isCandMod || isDeprecatedOrArchived ? { independent_approval: true } : {}),
       });
       await Promise.all([loadData(), onRefreshAll()]);
       onToast(res.summary || `已恢复启用《${ball.title}》`);
     } catch (err: unknown) {
-      onToast(err instanceof Error ? err.message : "恢复失败", "err");
+      const msg = err instanceof Error ? err.message : "恢复失败";
+      if (
+        ball.ball_type === "SKILL" &&
+        (isDeprecatedOrArchived || /样本|sample|independent_samples|复核/i.test(msg))
+      ) {
+        setCandidateApprovalBallId(ball.ball_id);
+        setCandidateSamples(DEFAULT_CANDIDATE_SAMPLES.map((s) => ({ ...s })));
+        onToast("该计算工具恢复启用需要核对至少 3 组独立验证样本，请在下方填写预期输出后提交复核", "err");
+      } else {
+        onToast(msg, "err");
+      }
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleApproveCandidateSkill = async (ball: CustodyBallItem) => {
+    const sourceHash = (ball as unknown as { source_hash?: string }).source_hash || "";
+    const parsedSamples: Array<{
+      input_payload: Record<string, unknown>;
+      expected_output: unknown;
+    }> = [];
+    const seenKeys = new Set<string>();
+
+    for (let i = 0; i < candidateSamples.length; i += 1) {
+      const rawIn = candidateSamples[i].input.trim();
+      const rawOut = candidateSamples[i].output.trim();
+      if (!rawIn || !rawOut) {
+        onToast(`请完整填写第 ${i + 1} 组验证样本的输入参数与非空预期输出`, "err");
+        return;
+      }
+      let parsedInput: unknown;
+      try {
+        parsedInput = JSON.parse(rawIn);
+      } catch {
+        onToast(`第 ${i + 1} 组样本的输入参数不是合法 JSON 对象（示例：{"quantity": 12, "unit_price": 150}）`, "err");
+        return;
+      }
+      if (!parsedInput || typeof parsedInput !== "object" || Array.isArray(parsedInput)) {
+        onToast(`第 ${i + 1} 组样本的输入参数必须是 JSON 对象`, "err");
+        return;
+      }
+      const inputObj = parsedInput as Record<string, unknown>;
+      const canonKey = canonicalizePayloadKey(inputObj);
+      if (seenKeys.has(canonKey)) {
+        onToast("独立复核要求至少 3 组互不相同的输入参数样本", "err");
+        return;
+      }
+      seenKeys.add(canonKey);
+
+      let expectedOutput: unknown;
+      try {
+        expectedOutput = JSON.parse(rawOut);
+      } catch {
+        // 非法 JSON 的标量文本直接作为字符串标量预期输出
+        expectedOutput = rawOut;
+      }
+      if (expectedOutput === null || expectedOutput === undefined || expectedOutput === "") {
+        onToast(`第 ${i + 1} 组样本的预期输出不能为空`, "err");
+        return;
+      }
+
+      parsedSamples.push({
+        input_payload: inputObj,
+        expected_output: expectedOutput,
+      });
+    }
+
+    if (parsedSamples.length < 3 || seenKeys.size < 3) {
+      onToast("独立复核至少需要 3 组不同输入参数的验证样本", "err");
+      return;
+    }
+
+    setBusyId(ball.ball_id);
+    try {
+      const res = await restoreArchivedModule({
+        actor_user_id: account.user_id,
+        ball_id: ball.ball_id,
+        independent_approval: true,
+        approved_source_hash: sourceHash,
+        independent_samples: parsedSamples,
+      });
+      setCandidateApprovalBallId(null);
+      await Promise.all([loadData(), onRefreshAll()]);
+      onToast(res.summary || `已独立复核并启用《${ball.title}》`);
+    } catch (err: unknown) {
+      onToast(err instanceof Error ? err.message : "独立复核启用失败", "err");
     } finally {
       setBusyId(null);
     }
@@ -690,12 +855,16 @@ export const CapabilityCenterView: React.FC<Props> = ({
 
             <div className="flex items-center gap-1 bg-[#1e1f20] p-0.5 rounded-lg border border-[#2d2e30]">
               {[
-                { key: "ALL_ACTIVE" as StatusFilter, label: "全部在用" },
+                { key: "ALL_ACTIVE" as StatusFilter, label: "已挂载生效" },
                 { key: "MOUNTED" as StatusFilter, label: "我已开通" },
                 { key: "REQUESTABLE" as StatusFilter, label: "可申请" },
                 {
+                  key: "CANDIDATE" as StatusFilter,
+                  label: `待复核候选 (${candidateModules.length})`,
+                },
+                {
                   key: "ARCHIVED" as StatusFilter,
-                  label: `已淘汰归档 (${catalog?.archived_count ?? 0})`,
+                  label: `已停用归档 (${catalog?.archived_count ?? 0})`,
                 },
               ].map((st) => (
                 <button
@@ -742,6 +911,29 @@ export const CapabilityCenterView: React.FC<Props> = ({
             {filteredModules.map((mod) => {
               const isExpanded = expandedId === mod.ball_id;
               const isRequestOpen = requestingBallId === mod.ball_id;
+              const rawStatus = String(
+                (mod as unknown as { status?: string }).status || ""
+              ).toUpperCase();
+              const isArchivedItem =
+                statusFilter === "ARCHIVED" || rawStatus === "ARCHIVED" || rawStatus === "DEPRECATED";
+              const isCandidateItem =
+                statusFilter === "CANDIDATE" || rawStatus === "CANDIDATE";
+              const modVersion =
+                (mod as unknown as { version?: number }).version ?? 1;
+              const lifecycleBadge = isArchivedItem
+                ? {
+                    text: `已停用归档 · v${modVersion}`,
+                    cls: "bg-[#282a2c] text-[#9aa0a6] border-[#3c4043]",
+                  }
+                : isCandidateItem
+                  ? {
+                      text: `待复核候选 · v${modVersion}`,
+                      cls: "bg-[#fdd663]/15 text-[#fdd663] border-[#fdd663]/30",
+                    }
+                  : {
+                      text: `已挂载生效 · v${modVersion}`,
+                      cls: "bg-[#81c995]/15 text-[#81c995] border-[#81c995]/30",
+                    };
               const typeBadgeColor =
                 mod.ball_type === "SKILL"
                   ? "bg-[#81c995]/15 text-[#81c995] border-[#81c995]/30"
@@ -761,15 +953,22 @@ export const CapabilityCenterView: React.FC<Props> = ({
                       <h3 className="text-sm font-medium text-[#e3e3e3] leading-snug">
                         {mod.title}
                       </h3>
-                      <span
-                        className={`px-2 py-0.5 rounded-md text-[10px] border shrink-0 ${typeBadgeColor}`}
-                      >
-                        {mod.type_label || "业务资料"}
-                      </span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <span
+                          className={`px-2 py-0.5 rounded-md text-[10px] border ${lifecycleBadge.cls}`}
+                        >
+                          {lifecycleBadge.text}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-md text-[10px] border ${typeBadgeColor}`}
+                        >
+                          {mod.type_label || "业务资料"}
+                        </span>
+                      </div>
                     </div>
 
                     <div className="text-[11px] text-[#9aa0a6] flex flex-wrap items-center gap-2">
-                      <span>{mod.business_category || "风控与管理"}</span>
+                      <span>适用部门：{mod.business_category || "风控与管理"}</span>
                       <span>·</span>
                       <span>负责人：{mod.custodian_name}</span>
                       {mod.is_mounted && (
@@ -836,21 +1035,63 @@ export const CapabilityCenterView: React.FC<Props> = ({
                       </div>
                     )}
 
+                    {/* Inline SKILL candidate approval panel */}
+                    {(isCandidateItem || isArchivedItem) && candidateApprovalBallId === mod.ball_id && (
+                      <div className="p-2.5 rounded-lg bg-[#131314] border border-[#fdd663]/40 space-y-2 mb-2">
+                        <div className="text-[11px] text-[#fdd663] font-semibold">独立复核：请核对至少 3 组不同输入参数的验证样本</div>
+                        {candidateSamples.map((s, si) => (
+                          <div key={si} className="grid grid-cols-2 gap-1">
+                            <input
+                              value={s.input}
+                              onChange={(e) => setCandidateSamples(prev => prev.map((p, pi) => pi === si ? {...p, input: e.target.value} : p))}
+                              placeholder={`样本${si+1} 输入（JSON 对象）`}
+                              className="bg-[#1e1f20] border border-[#3c4043] rounded px-2 py-1 text-[10px] text-[#e3e3e3] outline-none"
+                            />
+                            <input
+                              value={s.output}
+                              onChange={(e) => setCandidateSamples(prev => prev.map((p, pi) => pi === si ? {...p, output: e.target.value} : p))}
+                              placeholder={`样本${si+1} 预期输出（如 ${si === 0 ? "1800" : si === 1 ? "7700" : "24800"}）`}
+                              className="bg-[#1e1f20] border border-[#3c4043] rounded px-2 py-1 text-[10px] text-[#e3e3e3] outline-none"
+                            />
+                          </div>
+                        ))}
+                        {(mod as unknown as { source_hash?: string }).source_hash && (
+                          <div className="text-[10px] text-[#9aa0a6]">
+                            代码校验指纹：{String((mod as unknown as { source_hash?: string }).source_hash).slice(0, 20)}…
+                          </div>
+                        )}
+                        <div className="flex gap-2 justify-end">
+                          <button type="button" onClick={() => setCandidateApprovalBallId(null)} className="px-2 py-1 text-[11px] text-[#9aa0a6]">取消</button>
+                          <button type="button" disabled={busyId === mod.ball_id} onClick={() => handleApproveCandidateSkill(mod)} className="px-3 py-1 rounded bg-[#81c995] text-[#0d3b1e] text-[11px] font-medium">提交独立复核</button>
+                        </div>
+                      </div>
+                    )}
+
                     <div className="flex items-center justify-between gap-2">
-                      {statusFilter === "ARCHIVED" ? (
+                      {isArchivedItem || isCandidateItem ? (
                         canGovern ? (
-                          <button
-                            type="button"
-                            disabled={busyId === mod.ball_id}
-                            onClick={() => handleRestoreSingle(mod)}
-                            className="px-3 py-1.5 rounded-lg bg-[#81c995]/15 hover:bg-[#81c995]/25 border border-[#81c995]/40 text-[#81c995] text-xs font-medium flex items-center gap-1"
-                          >
-                            <RotateCcw className="w-3.5 h-3.5" />
-                            <span>恢复启用</span>
-                          </button>
+                          (() => {
+                            const proposerId = (mod as unknown as { proposer_id?: string }).proposer_id;
+                            const isSelfProposer = !!proposerId && proposerId === account.user_id;
+                            return isSelfProposer ? (
+                              <span className="text-[11px] text-[#f28b82]">发起人本人不可自审，请由其他管理账号复核</span>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={busyId === mod.ball_id}
+                                onClick={() => handleRestoreSingle(mod)}
+                                className="px-3 py-1.5 rounded-lg bg-[#81c995]/15 hover:bg-[#81c995]/25 border border-[#81c995]/40 text-[#81c995] text-xs font-medium flex items-center gap-1"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                                <span>
+                                  {isCandidateItem ? "复核启用" : "恢复启用"}
+                                </span>
+                              </button>
+                            );
+                          })()
                         ) : (
                           <span className="text-[11px] text-[#9aa0a6]">
-                            已停用归档
+                            {isCandidateItem ? "待管理员复核" : "已停用归档"}
                           </span>
                         )
                       ) : mod.is_mounted ? (
@@ -886,7 +1127,7 @@ export const CapabilityCenterView: React.FC<Props> = ({
                         </span>
                       )}
 
-                      {statusFilter !== "ARCHIVED" && canGovern && (
+                      {!isArchivedItem && canGovern && (
                         <div className="flex items-center gap-2 text-[11px]">
                           <button
                             type="button"
@@ -894,7 +1135,7 @@ export const CapabilityCenterView: React.FC<Props> = ({
                             onClick={() => handleSplitSingle(mod)}
                             className="text-[#9aa0a6] hover:text-[#a8c7fa] transition"
                           >
-                            一分为二
+                            职责拆分
                           </button>
                           <button
                             type="button"
@@ -902,7 +1143,7 @@ export const CapabilityCenterView: React.FC<Props> = ({
                             onClick={() => handleArchiveSingle(mod)}
                             className="text-[#9aa0a6] hover:text-[#f28b82] transition"
                           >
-                            淘汰下线
+                            停用归档
                           </button>
                         </div>
                       )}

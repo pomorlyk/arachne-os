@@ -22,9 +22,9 @@ def _get_engine(request: Request) -> tuple[Any, CapabilityLifecycleEngine]:
 def _default_exec_uid(rt: Any) -> str:
     profiles = rt.containers.list_profiles()
     return next(
-        (p.user_id for p in profiles if p.role_view == "manager"),
+        (p.user_id for p in profiles if p.role_view == "boss"),
         next(
-            (p.user_id for p in profiles if p.role_view in ("boss", "leader")),
+            (p.user_id for p in profiles if p.role_view in ("manager", "leader")),
             profiles[0].user_id if profiles else "",
         ),
     )
@@ -52,6 +52,9 @@ class RestoreModulePayload(BaseModel):
     actor_user_id: Optional[str] = None
     ball_id: str
     target_slot_id: Optional[str] = None
+    independent_approval: bool = False
+    approved_source_hash: Optional[str] = None
+    independent_samples: Optional[list[dict[str, Any]]] = None
 
 
 @lifecycle_router.get("/catalog")
@@ -60,6 +63,7 @@ async def get_capability_catalog(
     user_id: Optional[str] = Query(default=None),
 ) -> dict[str, Any]:
     rt, eng = _get_engine(request)
+    await eng.refresh_dynamic_aspects()
     resolved_uid = user_id
     if not resolved_uid:
         resolved_uid, _ = resolve_frontline_user_and_slot(rt.containers)
@@ -75,6 +79,7 @@ async def scan_lifecycle_health(
     user_id: Optional[str] = Query(default=None),
 ) -> dict[str, Any]:
     rt, eng = _get_engine(request)
+    await eng.refresh_dynamic_aspects()
     resolved_uid = user_id or _default_exec_uid(rt)
     try:
         return eng.scan_lifecycle_health(user_id=resolved_uid)
@@ -99,7 +104,9 @@ async def incubate_or_split_module(
         return res
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except (ValueError, PermissionError) as exc:
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
@@ -156,6 +163,9 @@ async def restore_archived_module(
             actor_user_id=actor_uid,
             ball_id=payload.ball_id,
             target_slot_id=payload.target_slot_id,
+            independent_approval=payload.independent_approval,
+            approved_source_hash=payload.approved_source_hash,
+            independent_samples=payload.independent_samples,
         )
         if hasattr(rt, "sync_persistence"):
             await rt.sync_persistence()
@@ -164,3 +174,5 @@ async def restore_archived_module(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

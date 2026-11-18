@@ -170,7 +170,9 @@ def test_json_erp_bom_ingestion_and_real_sandbox_skill_execution(
         assert out_ok["sku"] == "CELL-LFP-280AH"
         assert out_ok["sku_matched"] is True
         assert out_ok["base_unit_price"] == 420.0
-        assert out_ok["cost_floor_price"] == 320.0
+        assert "cost_floor_price" not in out_ok
+        assert "total_cost" not in out_ok
+        assert "cost_floor_price" not in script_path.read_text(encoding="utf-8")
         assert out_ok["margin_compliance"] is True
         assert out_ok["rebate_rate"] == 0.095
 
@@ -371,3 +373,80 @@ def test_snapshot_timemachine_save_mutate_and_exact_restore(
         # 验证 WORM 账本链完整性
         chain_report = rt.vault.verify_chain_integrity()
         assert chain_report.intact is True
+
+
+
+import pytest
+
+
+@pytest.mark.asyncio
+async def test_ingestor_failed_sandbox_keeps_skill_candidate_and_async_ingest(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import core.enterprise_ingestor as ingestor_mod
+    from config import load_settings
+    from surfaces.api_routes import create_arachne_runtime
+
+    settings = load_settings(
+        enforce_bearer_auth=False,
+        llm_api_key="",
+        sqlite_db_url=f"sqlite+aiosqlite:///{(tmp_path / 'm11_failed_sb.db').as_posix()}",
+        vault_storage_dir=tmp_path / "vault",
+        sandbox_workspace_dir=tmp_path / "sandbox",
+    )
+    rt = await create_arachne_runtime(settings)
+    try:
+        def _failing_subprocess(*args, **kwargs):
+            return [{"status": "error", "result": None, "error": "forced_failure"}]
+
+        monkeypatch.setattr(ingestor_mod, "run_skill_in_isolated_subprocess", _failing_subprocess)
+        ingestor = ingestor_mod.EnterpriseIngestor(rt)
+        res = await ingestor.ingest_enterprise_document_async(
+            doc_title="失效测试计费规章",
+            doc_format="MARKDOWN",
+            raw_content="标准件：公开价 ¥500 / 件；核算按金额6%计提费用。",
+            target_department="商务一部",
+            target_slot_id="SLOT_FOLLOWUP_01",
+        )
+        assert res["sandbox_verification"]["passed"] is False
+        skill_id = next(b["ball_id"] for b in res["created_balls"] if b["ball_type"] == "SKILL")
+        skill_ball = rt.particles.get_ball(skill_id)
+        assert skill_ball.status == "CANDIDATE"
+        slot = rt.containers.get_slot("SLOT_FOLLOWUP_01")
+        assert skill_id not in slot.ball_ids
+        assert "cost_floor_price" not in res
+        assert "actual_margin_rate" not in res
+    finally:
+        await rt.close()
+
+
+def test_snapshot_delete_removes_readonly_files_cleanly(tmp_path: Path) -> None:
+    import os
+
+    sandbox_dir = tmp_path / "sandbox"
+    settings = load_settings(
+        enforce_bearer_auth=False,
+        llm_api_key="",
+        sqlite_db_url=f"sqlite+aiosqlite:///{(tmp_path / 'm11_ro_del.db').as_posix()}",
+        vault_storage_dir=tmp_path / "vault",
+        sandbox_workspace_dir=sandbox_dir,
+    )
+    app = _create_test_app(settings)
+    with TestClient(app) as client:
+        save_res = client.post("/api/v1/snapshots/save", json={"label": "RO Snapshot"})
+        assert save_res.status_code == 200
+        snapshot_id = save_res.json()["snapshot_id"]
+        snap_root = tmp_path / "vault" / "workspace_snapshots"
+        snap_targets = list(snap_root.glob(f"*{snapshot_id}*"))
+        assert snap_targets
+        for item in snap_targets:
+            if item.is_dir():
+                for f in item.rglob("*"):
+                    if f.is_file():
+                        os.chmod(f, 0o444)
+            elif item.is_file():
+                os.chmod(item, 0o444)
+
+        del_res = client.delete(f"/api/v1/snapshots/{snapshot_id}")
+        assert del_res.status_code == 200
+        assert not list(snap_root.glob(f"*{snapshot_id}*"))

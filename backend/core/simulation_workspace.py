@@ -108,6 +108,58 @@ async def _parent_read_scope(parent: Any):
             yield
 
 
+def _clone_workspace_dirs(
+    vault_src: Path,
+    vault_target: Path,
+    sandbox_src: Path,
+    sandbox_target: Path,
+) -> None:
+    if vault_src.exists():
+        shutil.copytree(vault_src, vault_target, dirs_exist_ok=True)
+    _copy_workspace_files(sandbox_src, sandbox_target)
+
+
+async def get_simulation_status_readonly(parent: Any) -> dict[str, Any]:
+    """Zero-copy, zero-lock lightweight status read. Returns idle defaults when no simulation exists."""
+    from types import SimpleNamespace
+    from swarm.day_simulator import CompanyDaySimulator
+
+    if getattr(parent, "simulation_scope", None):
+        return parent.day_sim.get_status()
+    key = _workspace_key(parent)
+    existing = getattr(parent, "simulation_runtime", None)
+    if existing is not None and existing.simulation_scope.get("parent_workspace_id") == key:
+        return existing.day_sim.get_status()
+
+    index = _index_path(parent)
+    if index.exists():
+        try:
+            scope = json.loads(index.read_text(encoding="utf-8"))
+            cp_path = index.parent / scope["run_id"] / "checkpoint.json"
+            if cp_path.exists():
+                checkpoint = json.loads(cp_path.read_text(encoding="utf-8"))
+                shadow = CompanyDaySimulator(SimpleNamespace(simulation_scope=scope))
+                shadow.restore_state(checkpoint.get("day_sim", {}))
+                if shadow.inflight_stage is not None:
+                    shadow.mark_interrupted()
+                return shadow.get_status()
+        except Exception:
+            pass
+
+    idle_scope = {
+        "mode": "SIMULATION",
+        "isolated": True,
+        "initialized": False,
+        "parent_workspace_id": key,
+    }
+    base_sim = getattr(parent, "day_sim", None)
+    if base_sim is not None:
+        status = base_sim.get_status()
+        status["scope"] = idle_scope
+        return status
+    return CompanyDaySimulator(SimpleNamespace(simulation_scope=idle_scope)).get_status()
+
+
 async def get_simulation_runtime(parent: Any, *, reset: bool = False) -> Any:
     if getattr(parent, "simulation_scope", None):
         return parent
@@ -150,9 +202,13 @@ async def get_simulation_runtime(parent: Any, *, reset: bool = False) -> Any:
             run_dir.mkdir(parents=True, exist_ok=True)
             if checkpoint is None:
                 vault_target = run_dir / "vault"
-                if Path(parent.settings.vault_storage_dir).exists():
-                    shutil.copytree(parent.settings.vault_storage_dir, vault_target, dirs_exist_ok=True)
-                _copy_workspace_files(Path(parent.settings.sandbox_workspace_dir), run_dir / "sandbox")
+                await asyncio.to_thread(
+                    _clone_workspace_dirs,
+                    Path(parent.settings.vault_storage_dir),
+                    vault_target,
+                    Path(parent.settings.sandbox_workspace_dir),
+                    run_dir / "sandbox",
+                )
                 source = _offline_payload(parent.export_runtime_state())
                 source["hot_state"] = await parent.hot_store.export_global_state()
                 scope["parent_revision"] = hashlib.sha256(json.dumps(source, sort_keys=True, default=str).encode()).hexdigest()

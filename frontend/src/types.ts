@@ -16,7 +16,9 @@ export interface CapabilityBall {
   owner_slot_ids?: string[];
   content: string;
   version: number;
-  status: "CANDIDATE" | "ACTIVE" | "DEPRECATED";
+  status: "CANDIDATE" | "ACTIVE" | "DEPRECATED" | string;
+  proposer_id?: string;
+  source_hash?: string;
   business_category?: string;
   type_label?: string;
   quick_use_prompt?: string;
@@ -72,6 +74,7 @@ export interface EmployeeProfile {
   user_id: string;
   name: string;
   title: string;
+  department?: string;
   role_view: RoleViewType;
   slot_id: string;
   employee_view: EmployeeViewA;
@@ -119,7 +122,7 @@ export interface BlackBoxTaskCard {
   ticket_id: string;
   contract_id: string;
   target_slot_id: string;
-  card_kind: "LEADER_APPROVAL" | "FINANCE_INVOICE";
+  card_kind: "LEADER_APPROVAL" | "FINANCE_INVOICE" | "LEGAL_REVIEW";
   minimized_payload: Record<string, unknown>;
   status: "PENDING" | "APPROVED" | "REJECTED" | "COMPLETED";
   validation_errors: string[];
@@ -331,6 +334,13 @@ export interface AccountDirectoryEntry {
   is_custodian_leader: boolean;
   has_password?: boolean;
   is_disabled?: boolean;
+  leave_delegation?: {
+    original_slot_id: string;
+    standby_slot_id?: string;
+    delegate_user_id?: string;
+    original_title?: string;
+    original_role_view?: RoleViewType;
+  } | null;
 }
 
 export interface CustodyBallItem extends CapabilityBall {
@@ -338,6 +348,8 @@ export interface CustodyBallItem extends CapabilityBall {
   custodian_name: string;
   is_borrowed?: boolean;
   is_mounted?: boolean;
+  proposer_id?: string;
+  source_hash?: string;
 }
 
 export interface BallAccessRequestItem {
@@ -375,6 +387,16 @@ export interface CustodyOverviewPayload {
   managed_balls: CustodyBallItem[];
   pending_subordinate_requests: BallAccessRequestItem[];
   subordinates: SubordinateCustodyItem[];
+  leave_delegation?: {
+    original_slot_id: string;
+    standby_slot_id?: string;
+    delegate_user_id?: string;
+    original_title?: string;
+    original_role_view?: RoleViewType;
+    original_user_id?: string;
+    original_person_name?: string;
+    [key: string]: unknown;
+  } | null;
 }
 
 export interface GenesisTemplateItem {
@@ -394,6 +416,9 @@ export interface EnterpriseDeployResponse {
   enterprise_name: string;
   summary?: string;
   message?: string;
+  slot_count?: number;
+  ball_count?: number;
+  account_count?: number;
   slots_created?: number;
   balls_minted?: number;
   accounts_created?: number;
@@ -471,12 +496,17 @@ export interface DagMissionNodeResult {
   ball_ids?: string[];
   used_balls?: Array<string | Record<string, unknown>>;
   reasoning?: string;
+  reasoning_summary?: string;
+  sandbox_output?: unknown;
   conclusion?: string;
   proposal?: string;
+  summary?: string;
+  output_summary?: string;
   stance?: string;
   risk_flags?: string[];
   status?: string;
-  [key: string]: unknown;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  [key: string]: any;
 }
 
 export interface DebateTranscriptTurn {
@@ -563,6 +593,8 @@ export interface AdversarialDebateRoundItem {
   reviewer_rebuttal?: string;
   reviewer_citations?: string[];
   cited_balls?: string[];
+  proposed_cited_balls?: string[];
+  concession_or_demand?: string;
   clash_point?: string;
   synthesis?: string;
   [key: string]: unknown;
@@ -578,6 +610,8 @@ export interface AdversarialDebateVerdict {
   rationale?: string;
   winner?: string;
   binding_conditions?: string[];
+  mandatory_guardrails?: string[];
+  suggested_borrow_balls?: Array<string | Record<string, unknown>>;
   conditions?: string[];
   cited_balls?: string[];
   [key: string]: unknown;
@@ -931,3 +965,100 @@ export interface CaveExplorationMapResponse {
 
 
 
+export interface MemoryCandidateBallItem {
+  ball_id: string;
+  title: string;
+  ball_type?: "DATA" | "SKILL" | "AUTHORITY" | "REDLINE" | string;
+  content: string;
+  summary?: string;
+  domain_tags?: string[];
+  proposer_id?: string;
+  proposer_name?: string;
+  source_ticket_id?: string;
+  target_slot_id?: string;
+  status?: "CANDIDATE" | "ACTIVE" | "REJECTED" | string;
+  created_at?: string;
+}
+
+export interface ConnectorRegistrationItem {
+  connector_id: string;
+  name: string;
+  connector_type: string;
+  endpoint_url: string;
+  slot_id?: string;
+  target_department?: string;
+  enabled: boolean;
+  health_status?: "HEALTHY" | "DEGRADED" | "UNREACHABLE" | string;
+  secret_configured?: boolean;
+  last_checked_at?: string;
+  created_at?: string;
+}
+
+export interface ConnectorDeliveryItem {
+  delivery_id: string;
+  card_id?: string;
+  connector_id: string;
+  connector_name?: string;
+  event_type: string;
+  status: "DELIVERED" | "QUEUED" | "RETRYING" | "FAILED" | string;
+  attempts?: number;
+  summary?: string;
+  timestamp: string;
+}
+
+export interface ConnectorsOverviewPayload {
+  connectors: ConnectorRegistrationItem[];
+  queue: ConnectorDeliveryItem[];
+  supported_types?: string[];
+  queue_stats: {
+    queued: number;
+    delivered: number;
+    failed: number;
+  };
+  health_summary: {
+    healthy_count: number;
+    total_count: number;
+    status: string;
+  };
+}
+
+export interface LLMPresetItem {
+  provider: string;
+  label: string;
+  mode: "DETERMINISTIC" | "LIVE" | string;
+  base_url: string;
+  model_l2_fast: string;
+  model_l3_reasoner: string;
+  requires_api_key: boolean;
+  description: string;
+}
+
+export interface LLMRuntimeConfigResponse {
+  mode: "DETERMINISTIC" | "LIVE" | string;
+  live_enabled: boolean;
+  provider_hint: string;
+  base_url: string;
+  model_l2_fast: string;
+  model_l3_reasoner: string;
+  has_api_key: boolean;
+  masked_api_key: string;
+  presets: LLMPresetItem[];
+}
+
+export interface LLMRuntimeConfigPayload {
+  mode: "DETERMINISTIC" | "LIVE";
+  provider?: string;
+  api_key?: string;
+  keep_existing_key?: boolean;
+  base_url?: string;
+  model_l2_fast?: string;
+  model_l3_reasoner?: string;
+}
+
+export interface LLMProbeResponse {
+  ok: boolean;
+  mode: string;
+  latency_ms: number;
+  model: string;
+  message: string;
+}

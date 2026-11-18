@@ -92,7 +92,7 @@ def test_external_connector_hmac_callback_and_idempotency(
         rt.connectors.set_http_transport(httpx.MockTransport(_mock_handler))
 
         ov_boss = client.get(
-            "/api/v1/state/overview?role_view=boss&user_id=boss_root"
+            "/api/v1/state/overview?role_view=boss&user_id=boss_lin"
         ).json()
         profiles = ov_boss["all_profiles"]
         emp_prof = next(p for p in profiles if p["role_view"] == "employee")
@@ -270,7 +270,7 @@ def test_3d_replaceability_difflib_soft_ceiling_and_cave_distillation(
         )
         rt = app.state.runtime
         ov_boss = client.get(
-            "/api/v1/state/overview?role_view=boss&user_id=boss_root"
+            "/api/v1/state/overview?role_view=boss&user_id=boss_lin"
         ).json()
         emp_prof = next(
             p for p in ov_boss["all_profiles"] if p["role_view"] == "employee"
@@ -354,12 +354,17 @@ def test_3d_replaceability_difflib_soft_ceiling_and_cave_distillation(
         assert deny_res.status_code == 403
 
         # 领导审核批准后晋升 ACTIVE 并自动挂载至该岗位容器
+        boss_uid = next(
+            p["user_id"]
+            for p in ov_boss["all_profiles"]
+            if p["role_view"] == "boss"
+        )
         approve_res = client.post(
             f"/api/v1/memory/candidate-balls/{cand_id}/decide",
             json={
                 "approve": True,
                 "role_view": "leader",
-                "reviewer_user_id": "boss_root",
+                "reviewer_user_id": boss_uid,
                 "comment": "确认沉淀为部门正式 SOP 知识球",
             },
         )
@@ -385,7 +390,7 @@ def test_sandbox_resource_bombs_and_system_health(tmp_path: Path) -> None:
         )
         rt = app.state.runtime
         ov_boss = client.get(
-            "/api/v1/state/overview?role_view=boss&user_id=boss_root"
+            "/api/v1/state/overview?role_view=boss&user_id=boss_lin"
         ).json()
         proposer_id = next(
             p["user_id"]

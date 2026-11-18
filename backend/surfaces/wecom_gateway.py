@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 import asyncio
 import copy
 import hashlib
+import inspect
 import json
 import uuid
 from typing import Any, Awaitable, Callable, Optional
@@ -93,17 +94,17 @@ class LocalSimulatorAdapter(WeComTransportAdapter):
                     f"🏛️ {prof.name}你好！欢迎接入【{enterprise_name}】指挥中枢。"
                     "当岗位 AI 可替代分突破 90 分时，可一键召开不超过 7 席的并发盲评董事会拍板进入【师徒反转接管期】。"
                 )
-            elif prof.role_view in ("manager", "leader", "blackbox"):
+            elif prof.role_view in ("manager", "leader", "finance_tool"):
                 bot, bname, bid = "GOVERNANCE", "#2 进化与风控官", "BOT_GOVERNANCE"
                 text = (
-                    f"🛡️ {prof.name}（{prof.title}）你好！你的工位【{prof.slot_id}】已接入企业活体蛛网拓扑，"
-                    "触发风控审批或最小黑盒协同时将在此接收待办卡片。"
+                    f"🛡️ {prof.name}（{prof.title}）你好！你的工位【{prof.slot_id}】已接入企业协同网络，"
+                    "触发风控审批或独立核销协同时将在此接收待办卡片。"
                 )
             else:
                 bot, bname, bid = "COPILOT", "#1 业务副驾", "BOT_COPILOT"
                 text = (
-                    f"👋 你好 {prof.name}！当前已挂载【{prof.title} ({prof.slot_id})】容器权能球，"
-                    "可直接执行业务协同、在伴生舱导入对话或锻造可验证技能。"
+                    f"👋 你好 {prof.name}！当前已挂载【{prof.title} ({prof.slot_id})】岗位能力模块，"
+                    "可直接执行业务协同、导入对话或构建可验证工具。"
                 )
             self._messages_by_user[prof.user_id] = [
                 ChatMessageItem(
@@ -176,11 +177,12 @@ class LocalSimulatorAdapter(WeComTransportAdapter):
             "GOVERNANCE": "#2 进化与风控官",
             "BOARD_INSIDER": "#3 董事会内参",
         }
-        title = (
-            f"⚡【高压线待拍板卡片 · {card.card_id}】"
-            if card.card_kind == "LEADER_APPROVAL"
-            else f"🧾【加密税控盘最小开票任务卡 · {card.card_id}】"
-        )
+        if card.card_kind == "LEADER_APPROVAL":
+            title = f"⚡【高压线待拍板卡片 · {card.card_id}】"
+        elif card.card_kind == "LEGAL_REVIEW":
+            title = f"⚖️【法务合规电子会签任务卡 · {card.card_id}】"
+        else:
+            title = f"🧾【加密税控盘最小开票任务卡 · {card.card_id}】"
         sys_msg = ChatMessageItem(
             msg_id=f"MSG_{uuid.uuid4().hex[:8].upper()}",
             sender_id=f"BOT_{facade_bot}",
@@ -227,9 +229,17 @@ class WeComBotWSAdapter(LocalSimulatorAdapter):
     to the runtime's current-directory authorization/business handler.
     """
 
-    def __init__(self, settings: ArachneSettings) -> None:
+    def __init__(
+        self,
+        settings: ArachneSettings,
+        *,
+        facade_bot: Optional[FacadeBotType] = None,
+        bot_facade_map: Optional[dict[str, FacadeBotType]] = None,
+    ) -> None:
         super().__init__()
         self._settings = settings
+        self._facade_bot: Optional[FacadeBotType] = facade_bot
+        self._bot_facade_map: dict[str, FacadeBotType] = dict(bot_facade_map or {})
         self._ws_task: Optional[asyncio.Task[None]] = None
         self._heartbeat_task: Optional[asyncio.Task[None]] = None
         self._inbound_tasks: set[asyncio.Task[None]] = set()
@@ -247,7 +257,10 @@ class WeComBotWSAdapter(LocalSimulatorAdapter):
             'adapter': 'WECOM_BOT_WS',
             'connection_status': self._delivery_metadata.get('connection_status', 'STOPPED'),
             'authenticated': self._authenticated,
+            'facade_bot': self._facade_bot,
+            'bot_facade_map': dict(self._bot_facade_map),
             'capabilities': {'inbound_text_reply': True, 'proactive_interactive_card_delivery': False},
+            'last_card_delivery': copy.deepcopy(self._delivery_metadata.get('last_card_delivery')),
             'last_error': copy.deepcopy(self._delivery_metadata.get('last_error')),
         }
 
@@ -255,10 +268,16 @@ class WeComBotWSAdapter(LocalSimulatorAdapter):
         self, target_user_id: str, facade_bot: FacadeBotType, card: BlackBoxTaskCard
     ) -> ChatMessageItem:
         msg = await super().push_interactive_card(target_user_id, facade_bot, card)
-        delivery = {'adapter': 'WECOM_BOT_WS', 'status': 'PENDING_EXTERNAL_DELIVERY',
-                    'reason': 'PROACTIVE_INTERACTIVE_CARD_DELIVERY_UNSUPPORTED'}
+        delivery = {
+            'adapter': 'WECOM_BOT_WS',
+            'status': 'PENDING_EXTERNAL_DELIVERY',
+            'reason': 'PROACTIVE_INTERACTIVE_CARD_DELIVERY_UNSUPPORTED',
+            'facade_bot': facade_bot,
+            'card_id': card.card_id,
+        }
         msg.structured_card = {**(msg.structured_card or {}), 'delivery': delivery}
         self._delivery_metadata['last_delivery'] = copy.deepcopy(delivery)
+        self._delivery_metadata['last_card_delivery'] = copy.deepcopy(delivery)
         return msg
 
     async def start_ws_bridge_if_configured(self) -> None:
@@ -304,6 +323,8 @@ class WeComBotWSAdapter(LocalSimulatorAdapter):
                 if self._request_commands.get(req_id) == 'aibot_subscribe' and frame.get('errcode') == 0:
                     self._authenticated = True
                     self._delivery_metadata['connection_status'] = 'AUTHENTICATED'
+                    if self._facade_bot:
+                        self._delivery_metadata['facade_bot'] = self._facade_bot
                 pending.set_result(frame)
             return
         if not self._authenticated:
@@ -315,6 +336,36 @@ class WeComBotWSAdapter(LocalSimulatorAdapter):
         task = asyncio.create_task(self._process_callback(frame, ws))
         self._inbound_tasks.add(task)
         task.add_done_callback(self._inbound_tasks.discard)
+
+    def _resolve_callback_facade_bot(self, bot_id: str, body: dict[str, Any]) -> Optional[FacadeBotType]:
+        explicit = body.get('facade_bot')
+        if explicit in ('COPILOT', 'GOVERNANCE', 'BOARD_INSIDER'):
+            return explicit
+        if bot_id in self._bot_facade_map:
+            return self._bot_facade_map[bot_id]
+        return self._facade_bot
+
+    async def _invoke_inbound_handler(
+        self,
+        user_id: str,
+        content: str,
+        chat_type_upper: str,
+        facade_bot: Optional[FacadeBotType],
+    ) -> str:
+        assert self._inbound_handler is not None
+        sig = inspect.signature(self._inbound_handler)
+        params = sig.parameters
+        accepts_facade = (
+            'facade_bot' in params
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            or len([
+                p for p in params.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]) >= 4
+        )
+        if accepts_facade and facade_bot is not None:
+            return await self._inbound_handler(user_id, content, chat_type_upper, facade_bot=facade_bot)  # type: ignore[call-arg]
+        return await self._inbound_handler(user_id, content, chat_type_upper)
 
     async def _process_callback(self, frame: dict[str, Any], ws: Any) -> None:
         async with self._inbound_lock:
@@ -329,9 +380,14 @@ class WeComBotWSAdapter(LocalSimulatorAdapter):
             bot_id = body.get('aibotid')
             chat_type = body.get('chattype')
             content = (body.get('text') or {}).get('content')
+            bot_allowed = (
+                not self._settings.wecom_bot_id
+                or bot_id == self._settings.wecom_bot_id
+                or bot_id in self._bot_facade_map
+            )
             if (body.get('msgtype') != 'text' or chat_type not in ('single', 'group')
                     or not all(isinstance(x, str) and x.strip() for x in (req_id, user_id, msgid, bot_id, content))
-                    or (self._settings.wecom_bot_id and bot_id != self._settings.wecom_bot_id)):
+                    or not bot_allowed):
                 self._set_transport_error('INVALID_CALLBACK')
                 return
             if self._sender_authorizer is not None:
@@ -340,8 +396,9 @@ class WeComBotWSAdapter(LocalSimulatorAdapter):
                 except PermissionError:
                     self._set_transport_error('INBOUND_UNAUTHORIZED')
                     return
+            resolved_facade = self._resolve_callback_facade_bot(bot_id, body)
             fingerprint = hashlib.sha256(json.dumps(
-                {'user_id': user_id, 'content': content, 'chat_type': chat_type, 'chatid': body.get('chatid')},
+                {'user_id': user_id, 'content': content, 'chat_type': chat_type, 'chatid': body.get('chatid'), 'facade_bot': resolved_facade},
                 sort_keys=True, ensure_ascii=False).encode()).hexdigest()
             key = f'{bot_id}:{msgid}'
             existing = self._processed_inbound.get(key)
@@ -353,10 +410,10 @@ class WeComBotWSAdapter(LocalSimulatorAdapter):
                     self._set_transport_error('INBOUND_HANDLER_NOT_BOUND')
                     return
                 existing = {'status': 'PROCESSING', 'fingerprint': fingerprint, 'user_id': user_id,
-                            'stream_id': f'stream_{uuid.uuid4().hex}'}
+                            'facade_bot': resolved_facade, 'stream_id': f'stream_{uuid.uuid4().hex}'}
                 self._processed_inbound[key] = existing
                 try:
-                    reply = await self._inbound_handler(user_id, content, chat_type.upper())
+                    reply = await self._invoke_inbound_handler(user_id, content, chat_type.upper(), resolved_facade)
                     if not isinstance(reply, str):
                         raise ValueError('Business handler must return reply text')
                     # Root may restore the adapter while rolling back a failed business mutation.

@@ -52,9 +52,9 @@ const FALLBACK_MISSION_PRESETS: MissionPresetItem[] = [
     preset_id: "preset_vip_lockprice",
     mission_title: "大客户跨国紧急锁价与90天账期特批会战",
     mission_brief:
-      "华东核心KA客户（年采购额3800万）要求紧急锁定500吨特级阴极铜/精密耗材批次，申请在基准挂网价基础上额外折让14.5%，并将账期从标准30天延长至90天，且要求明日08:00前完成首车冷链/重卡发运。需销售工位、基层审批组长、财务风控工位与顶层管理工位联合推演定价毛利底线、现金流占用成本与红线合规性。",
+      "华东核心KA客户（年采购额3800万）要求紧急锁定500吨特级阴极铜/精密耗材批次，申请在基准挂网价基础上额外折让14.5%，并将账期从标准30天延长至90天，且要求明日08:00前完成首车冷链/重卡发运。需销售岗位、基层审批组长、财务风控岗位与顶层管理岗位联合推演定价毛利底线、现金流占用成本与底线合规性。",
     departments: ["一线业务部", "业务管理部", "财务风控部", "高管董事会"],
-    complexity: "EXTREME · 4工位联合作战",
+    complexity: "极高复杂度 · 4岗位联合作战",
   },
   {
     preset_id: "preset_supply_shortage",
@@ -62,7 +62,7 @@ const FALLBACK_MISSION_PRESETS: MissionPresetItem[] = [
     mission_brief:
       "受极端天气与边境清关延误影响，主仓库存水位跌破安全红线（缺口180件），3家签约三甲医院/海外大客户面临48小时内断供违约（合同约定日违约金0.5%/天，上限15%）。需调度全国分仓余量、测算空派加急冷链运费 vs 延期违约金最优解，并完成跨区借货与财务紧急预付款核准。",
     departments: ["供应链调度部", "销售跟单部", "财务核算部", "合规审计部"],
-    complexity: "HIGH · 跨仓调拨博弈",
+    complexity: "高复杂度 · 跨仓调拨博弈",
   },
   {
     preset_id: "preset_annual_margin_defense",
@@ -70,15 +70,15 @@ const FALLBACK_MISSION_PRESETS: MissionPresetItem[] = [
     mission_brief:
       "Q4大促期间三大渠道代理商同时申报阶梯满返激励与达人坑位费补贴（累计申领金额达125万元），部分订单疑似通过拆单绕过单笔审批上限且叠加了特批折扣券。需联合核算真实净毛利率（严守≥18%集团红线）、穿透稽核拆单异常并制定分级兑付决议。",
     departments: ["渠道商务部", "财务开票与稽核部", "部门主管", "总办风控"],
-    complexity: "EXTREME · 净毛利底线防御",
+    complexity: "极高复杂度 · 净毛利底线防御",
   },
   {
     preset_id: "preset_redline_compliance_purge",
     mission_title: "高危合规审计与越权承诺全链路清查行动",
     mission_brief:
-      "内审哨兵捕获到外部客户企微群转发记录中疑似包含内部底价系数、非标返点口头承诺及未脱敏履约单号。需立即启动跨部门DAG联合清查：定位源头工位、评估合同法律敞口、冻结异常折扣审批单并生成WORM黑匣子整改决议。",
+      "内审捕获到外部客户企微群转发记录中疑似包含内部底价系数、非标返点口头承诺及未脱敏履约单号。需立即启动跨部门联合清查：定位源头岗位、评估合同法律敞口、冻结异常折扣审批单并生成防篡改审计账本整改决议。",
     departments: ["合规内审部", "一线业务部", "财务风控部", "顶层治理台"],
-    complexity: "CRITICAL · 零容忍红线清查",
+    complexity: "紧急 · 零容忍底线清查",
   },
 ];
 
@@ -88,53 +88,7 @@ const SAMPLE_DEBATE_TOPICS: string[] = [
   "面对代理商要求将「季度阶梯返利直接抵扣当期货款并拆分3张发票开具」的诉求，业务增长与税务合规该如何裁决？",
 ];
 
-const FALLBACK_SLOTS: UnitSlot[] = [
-  {
-    slot_id: "slot_sales_01",
-    slot_name: "一线跟单与商务工位 (小陈)",
-    department: "销售业务部",
-    ball_ids: ["ball_data_catalog", "ball_skill_freight", "ball_redline_pii"],
-    borrowed_balls: [],
-    occupant_type: "HUMAN",
-    occupant_id: "role_frontline_01",
-  },
-  {
-    slot_id: "slot_leader_01",
-    slot_name: "基层业务组长工位 (老李)",
-    department: "销售管理部",
-    ball_ids: ["ball_auth_discount", "ball_redline_margin"],
-    borrowed_balls: [],
-    occupant_type: "HYBRID_TRANSITION",
-    occupant_id: "leader_li",
-  },
-  {
-    slot_id: "slot_finance_01",
-    slot_name: "财务风控与开票专员工位 (王姐)",
-    department: "财务风控部",
-    ball_ids: ["ball_redline_tax", "ball_skill_tax_audit"],
-    borrowed_balls: [],
-    occupant_type: "HUMAN",
-    occupant_id: "fin_wang",
-  },
-  {
-    slot_id: "slot_manager_01",
-    slot_name: "部门运营中枢主管工位 (张经理)",
-    department: "运营管理部",
-    ball_ids: ["ball_auth_dispatch", "ball_skill_roi"],
-    borrowed_balls: [],
-    occupant_type: "HYBRID_TRANSITION",
-    occupant_id: "mgr_zhang",
-  },
-  {
-    slot_id: "slot_boss_01",
-    slot_name: "顶层总办与董事会席位 (林总)",
-    department: "总办董事会",
-    ball_ids: ["ball_auth_board_veto", "ball_redline_charter"],
-    borrowed_balls: [],
-    occupant_type: "HUMAN",
-    occupant_id: "boss_lin",
-  },
-];
+// FALLBACK_SLOTS 已移除：严格绑定 overview.all_slots，空列表时显示空态提示
 
 function normalizeMissionPresets(raw: unknown): MissionPresetItem[] {
   const list = Array.isArray(raw)
@@ -156,34 +110,48 @@ function normalizeMissionPresets(raw: unknown): MissionPresetItem[] {
       obj.mission_brief ?? obj.brief ?? obj.description ?? ""
     );
     if (!mission_brief) return;
+    const depts: string[] | undefined = Array.isArray(obj.involved_departments)
+      ? (obj.involved_departments as unknown[]).map(String)
+      : Array.isArray(obj.departments)
+        ? (obj.departments as unknown[]).map(String)
+        : Array.isArray(obj.involved_slots)
+          ? (obj.involved_slots as unknown[]).map(String)
+          : undefined;
     parsed.push({
       preset_id: String(obj.preset_id ?? obj.id ?? `preset_${idx}`),
       mission_title,
       mission_brief,
-      departments: Array.isArray(obj.departments)
-        ? obj.departments.map(String)
-        : Array.isArray(obj.involved_slots)
-          ? obj.involved_slots.map(String)
-          : undefined,
+      departments: depts,
       complexity: obj.complexity ? String(obj.complexity) : undefined,
-      tags: Array.isArray(obj.tags) ? obj.tags.map(String) : undefined,
+      tags: Array.isArray(obj.tags) ? (obj.tags as unknown[]).map(String) : undefined,
     });
   });
 
+  // If backend explicitly returned empty array [], return [] (not FALLBACK)
+  if (Array.isArray(raw) && (raw as unknown[]).length === 0) return [];
+  if (raw && typeof raw === "object" && "presets" in (raw as object) && Array.isArray((raw as {presets: unknown[]}).presets) && (raw as {presets: unknown[]}).presets.length === 0) return [];
   return parsed.length > 0 ? parsed : FALLBACK_MISSION_PRESETS;
 }
+
+const BALL_TYPE_LABEL: Record<string, string> = {
+  DATA: "业务资料",
+  SKILL: "计算工具",
+  AUTHORITY: "审批权限",
+  REDLINE: "风控底线",
+};
 
 export const SwarmWarRoomModal: React.FC<Props> = ({
   open,
   onClose,
   account,
   overview,
+  custody,
   onClusterMutated,
   onToast,
 }) => {
   const [activeTab, setActiveTab] = useState<WarRoomTab>("dag_campaign");
 
-  // Tab 1: Cross-Department DAG Campaign State
+  // Tab 1: Cross-Department Campaign State
   const [presets, setPresets] = useState<MissionPresetItem[]>(
     FALLBACK_MISSION_PRESETS
   );
@@ -205,23 +173,73 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
   const availableSlots = useMemo<UnitSlot[]>(() => {
     const map = new Map<string, UnitSlot>();
     for (const s of overview?.all_slots ?? []) {
-      map.set(s.slot_id, s);
-    }
-    if (overview?.my_slot && !map.has(overview.my_slot.slot_id)) {
-      map.set(overview.my_slot.slot_id, overview.my_slot);
-    }
-    for (const fb of FALLBACK_SLOTS) {
-      if (!map.has(fb.slot_id)) {
-        map.set(fb.slot_id, fb);
+      if (s?.slot_id && !s.slot_id.startsWith("SLOT_STANDBY_")) {
+        map.set(s.slot_id, s);
       }
+    }
+    if (
+      overview?.my_slot &&
+      !overview.my_slot.slot_id.startsWith("SLOT_STANDBY_") &&
+      !map.has(overview.my_slot.slot_id)
+    ) {
+      map.set(overview.my_slot.slot_id, overview.my_slot);
     }
     return Array.from(map.values());
   }, [overview]);
 
+  const ballTitleMap = useMemo(() => {
+    const m = new Map<string, string>();
+    const all = [
+      ...(overview?.all_balls ?? []),
+      ...(overview?.accessible_balls ?? []),
+      ...(custody?.mounted_balls ?? []),
+      ...(custody?.managed_balls ?? []),
+      ...(custody?.requestable_balls ?? []),
+    ];
+    for (const b of all) {
+      if (b.ball_id && b.title) m.set(b.ball_id, b.title);
+    }
+    return m;
+  }, [custody, overview]);
+
+  const formatSlotOption = (s: UnitSlot) => {
+    const occ = overview?.all_profiles?.find(
+      (a) => a.user_id === s.occupant_id || a.slot_id === s.slot_id
+    );
+    const occLabel =
+      occ?.name || (s.occupant_type === "HUMAN" ? "在岗成员" : "智能协同");
+    return `${s.slot_name}（${s.department || "核心业务部门"} / ${occLabel}）`;
+  };
+
+  const getSlotDisplayName = (slotId?: string | null, fallbackName?: string) => {
+    if (slotId) {
+      const found = availableSlots.find((s) => s.slot_id === slotId);
+      if (found?.slot_name) return found.slot_name;
+    }
+    if (
+      fallbackName &&
+      !fallbackName.startsWith("slot_") &&
+      !fallbackName.startsWith("SLOT_") &&
+      !fallbackName.startsWith("参战岗位")
+    ) {
+      return fallbackName;
+    }
+    return "参战岗位";
+  };
+
+  const formatBallRef = (raw: string) => {
+    const mapped = ballTitleMap.get(raw);
+    if (mapped) return mapped;
+    if (raw.startsWith("ball_") || raw.startsWith("BALL_")) {
+      return "关联业务规则";
+    }
+    return raw;
+  };
+
   const [debateTopic, setDebateTopic] = useState<string>(SAMPLE_DEBATE_TOPICS[0]);
-  const [proposerSlotId, setProposerSlotId] = useState<string>("slot_sales_01");
-  const [reviewerSlotId, setReviewerSlotId] = useState<string>("slot_finance_01");
-  const [arbiterSlotId, setArbiterSlotId] = useState<string>("slot_boss_01");
+  const [proposerSlotId, setProposerSlotId] = useState<string>("");
+  const [reviewerSlotId, setReviewerSlotId] = useState<string>("");
+  const [arbiterSlotId, setArbiterSlotId] = useState<string>("");
   const [debateRoundsCount, setDebateRoundsCount] = useState<number>(3);
   const [runningDebate, setRunningDebate] = useState(false);
   const [debateResult, setDebateResult] =
@@ -237,7 +255,7 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
       }
       if (!availableSlots.some((s) => s.slot_id === reviewerSlotId)) {
         setReviewerSlotId(
-          availableSlots[Math.min(2, availableSlots.length - 1)].slot_id
+          availableSlots[Math.min(1, availableSlots.length - 1)].slot_id
         );
       }
       if (!availableSlots.some((s) => s.slot_id === arbiterSlotId)) {
@@ -245,6 +263,10 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
           availableSlots[availableSlots.length - 1].slot_id
         );
       }
+    } else {
+      if (proposerSlotId !== "") setProposerSlotId("");
+      if (reviewerSlotId !== "") setReviewerSlotId("");
+      if (arbiterSlotId !== "") setArbiterSlotId("");
     }
   }, [availableSlots, proposerSlotId, reviewerSlotId, arbiterSlotId]);
 
@@ -303,13 +325,15 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
       setDagResult(res);
       setMissionHistoryCount((c) => c + 1);
       await onClusterMutated();
+      const isFailed =
+        res.status === "FAILED" || (res.status || "").includes("BLOCK");
       onToast(
-        `🕸️ 跨部门联合作战「${res.mission_title}」推演完成！状态：${res.status}`,
-        res.status === "FAILED" || res.status.includes("BLOCK") ? "err" : "ok"
+        `跨部门联合作战「${res.mission_title}」推演完成`,
+        isFailed ? "err" : "ok"
       );
     } catch (err: unknown) {
       onToast(
-        err instanceof Error ? err.message : "跨部门 DAG 联合作战执行失败",
+        err instanceof Error ? err.message : "跨部门联合作战推演执行失败",
         "err"
       );
     } finally {
@@ -319,7 +343,13 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
 
   const handleRunAdversarialDebate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!debateTopic.trim() || runningDebate) return;
+    if (
+      !debateTopic.trim() ||
+      runningDebate ||
+      !proposerSlotId ||
+      !reviewerSlotId
+    )
+      return;
     setRunningDebate(true);
     try {
       const res = await runAdversarialDebate({
@@ -333,12 +363,12 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
       setMissionHistoryCount((c) => c + 1);
       await onClusterMutated();
       onToast(
-        `⚔️ 双工位多轮对抗辩论完成！已完成 ${res.rounds?.length ?? debateRoundsCount} 轮交锋并生成高管终审裁决`,
+        `双岗位多轮对抗辩论完成！已完成 ${res.rounds?.length ?? debateRoundsCount} 轮交锋并生成终审裁决`,
         "ok"
       );
     } catch (err: unknown) {
       onToast(
-        err instanceof Error ? err.message : "双工位对抗辩论执行失败",
+        err instanceof Error ? err.message : "双岗位对抗辩论执行失败",
         "err"
       );
     } finally {
@@ -350,26 +380,60 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
     const s = (status || "UNKNOWN").toUpperCase();
     if (s.includes("BLOCK") || s.includes("REJECT") || s.includes("FAIL")) {
       return (
-        <span className="px-2.5 py-1 rounded-full text-[11px] font-mono font-semibold bg-[#f28b82]/15 text-[#f28b82] border border-[#f28b82]/40 flex items-center gap-1">
+        <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[#f28b82]/15 text-[#f28b82] border border-[#f28b82]/40 flex items-center gap-1">
           <ShieldAlert className="w-3.5 h-3.5" />
-          <span>{s} (受阻 / 失败)</span>
+          <span>风控拦截 / 未通过</span>
         </span>
       );
     }
-    if (s.includes("ESCALAT") || s.includes("CONDITIONAL") || s.includes("PENDING") || s === "UNKNOWN" || s === "PLAN_READY") {
+    if (
+      s.includes("ESCALAT") ||
+      s.includes("CONDITIONAL") ||
+      s.includes("PENDING") ||
+      s === "UNKNOWN" ||
+      s === "PLAN_READY"
+    ) {
       return (
-        <span className="px-2.5 py-1 rounded-full text-[11px] font-mono font-semibold bg-[#fdd663]/15 text-[#fdd663] border border-[#fdd663]/40 flex items-center gap-1">
+        <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[#fdd663]/15 text-[#fdd663] border border-[#fdd663]/40 flex items-center gap-1">
           <AlertTriangle className="w-3.5 h-3.5" />
-          <span>{s} (计划 / 待后续动作)</span>
+          <span>沙盘预演 · 待管理员复核</span>
         </span>
       );
     }
     return (
-      <span className="px-2.5 py-1 rounded-full text-[11px] font-mono font-semibold bg-[#81c995]/15 text-[#81c995] border border-[#81c995]/40 flex items-center gap-1">
+      <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[#81c995]/15 text-[#81c995] border border-[#81c995]/40 flex items-center gap-1">
         <CheckCircle2 className="w-3.5 h-3.5" />
-        <span>{s} (后端返回状态)</span>
+        <span>已生效 · 协同决议通过</span>
       </span>
     );
+  };
+
+  const formatNodeStatus = (raw?: string) => {
+    const s = (raw || "").toUpperCase();
+    if (!s) return "已完成";
+    if (s.includes("OK") || s.includes("PASS") || s.includes("COMPLETE") || s.includes("DONE")) return "推演完成";
+    if (s.includes("BLOCK") || s.includes("REJECT") || s.includes("FAIL")) return "已触发风控";
+    if (s.includes("WARN") || s.includes("CONDITIONAL")) return "附条件通过";
+    return "已完成";
+  };
+
+  const formatNodeStance = (raw?: string) => {
+    const s = (raw || "").toUpperCase();
+    if (!s) return "";
+    if (s.includes("SUPPORT") || s.includes("APPROVE") || s.includes("PROPOSE")) return "支持放行";
+    if (s.includes("OPPOSE") || s.includes("REJECT") || s.includes("BLOCK") || s.includes("STRICT")) return "风控质询";
+    if (s.includes("CONDITIONAL") || s.includes("BALANCE") || s.includes("CAUTIOUS")) return "审慎折中";
+    return raw && !/^[A-Z0-9_]+$/.test(raw) ? raw : "业务研判";
+  };
+
+  const formatComplexity = (raw?: string) => {
+    if (!raw) return "";
+    return raw
+      .replace(/EXTREME/gi, "极高复杂度")
+      .replace(/CRITICAL/gi, "紧急")
+      .replace(/HIGH/gi, "高复杂度")
+      .replace(/MEDIUM/gi, "中等复杂度")
+      .replace(/工位/g, "岗位");
   };
 
   return (
@@ -384,21 +448,20 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
             <div>
               <div className="flex items-center gap-2">
                 <h2 className="text-sm font-semibold text-[#e3e3e3]">
-                  蜂群跨部门多 Agent 联合作战与博弈辩论室 (Swarm DAG War Room)
+                  跨部门联合作战与底线博弈推演室
                 </h2>
-                <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-[#a8c7fa]/15 text-[#a8c7fa] border border-[#a8c7fa]/30">
-                  Pillar 1 · Multi-Agent DAG &amp; Debate v5.0
+                <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[#a8c7fa]/15 text-[#a8c7fa] border border-[#a8c7fa]/30">
+                  多部门协同推演 · 红线质证裁决
                 </span>
               </div>
               <p className="text-[11px] text-[#9aa0a6] mt-0.5">
-                驱动多个部门工位容器挂载真实 DATA / SKILL / AUTHORITY / REDLINE
-                能力球展开拓扑推演、洁净室沙箱实算与多轮红线交锋辩论
+                职责定位：面向复杂议题的跨部门多岗位联立推演、隔离沙箱确定性直算与正反方条款质证（日常单笔业务审批请在主工作台操作）
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2.5">
-            <div className="px-2.5 py-1 rounded bg-[#131314] border border-[#2d2e30] font-mono text-[11px] text-[#9aa0a6] flex items-center gap-1.5">
+            <div className="px-2.5 py-1 rounded bg-[#131314] border border-[#2d2e30] text-[11px] text-[#9aa0a6] flex items-center gap-1.5">
               <History className="w-3.5 h-3.5 text-[#a8c7fa]" />
               <span>历史会战归档: {missionHistoryCount} 场</span>
             </div>
@@ -424,7 +487,7 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                 }`}
             >
               <Network className="w-3.5 h-3.5" />
-              <span>🕸️ 跨部门 DAG 联合作战会战</span>
+              <span>跨部门联合作战会战</span>
             </button>
 
             <button
@@ -436,14 +499,14 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                 }`}
             >
               <Swords className="w-3.5 h-3.5" />
-              <span>⚔️ 双工位针锋相对博弈辩论</span>
+              <span>双岗位针锋相对博弈辩论</span>
             </button>
           </div>
 
-          <div className="text-[11px] text-[#9aa0a6] font-mono flex items-center gap-2">
+          <div className="text-[11px] text-[#9aa0a6] flex items-center gap-2">
             <span>当前发起人:</span>
             <span className="text-[#e3e3e3] font-semibold">
-              {account.name} ({account.title} · {account.slot_id})
+              {account.name}（{account.title}）
             </span>
           </div>
         </div>
@@ -459,7 +522,7 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                     <Sparkles className="w-4 h-4 text-[#a8c7fa]" />
                     <span className="font-semibold text-[#e3e3e3]">
                       四大高复杂度跨部门企业战役预设
-                      {loadingPresets ? " (正在同步预设...)" : ""}
+                      {loadingPresets ? "（正在同步预设...）" : ""}
                     </span>
                   </div>
                   <span className="text-[11px] text-[#9aa0a6]">
@@ -498,8 +561,8 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                         </div>
                         <div className="flex flex-wrap items-center gap-1 pt-1 border-t border-[#2d2e30]/60">
                           {p.complexity && (
-                            <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-[#282a2c] text-[#fdd663]">
-                              {p.complexity}
+                            <span className="px-1.5 py-0.5 rounded text-[10px] bg-[#282a2c] text-[#fdd663]">
+                              {formatComplexity(p.complexity)}
                             </span>
                           )}
                           {(p.departments ?? []).slice(0, 2).map((d) => (
@@ -520,7 +583,7 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                   <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
                     <div className="space-y-1">
                       <label className="text-[11px] text-[#9aa0a6] block">
-                        战役代号 / 标题 (Mission Title)
+                        战役代号 / 标题
                       </label>
                       <input
                         required
@@ -532,14 +595,14 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                     </div>
                     <div className="md:col-span-3 space-y-1">
                       <label className="text-[11px] text-[#9aa0a6] block">
-                        跨部门联合作战简报与博弈边界条件 (Mission Brief)
+                        跨部门联合作战简报与博弈边界条件
                       </label>
                       <textarea
                         required
                         rows={2}
                         value={missionBrief}
                         onChange={(e) => setMissionBrief(e.target.value)}
-                        placeholder="详细描述涉及的客户诉求、价格/账期冲突、库存调拨约束或红线审计场景..."
+                        placeholder="详细描述涉及的客户诉求、价格/账期冲突、库存调拨约束或底线审计场景..."
                         className="w-full bg-[#131314] border border-[#3c4043] focus:border-[#a8c7fa] rounded-lg px-3 py-2 text-xs text-[#e3e3e3] outline-none"
                       />
                     </div>
@@ -549,7 +612,7 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                     <div className="flex flex-wrap items-center gap-4">
                       <div className="flex items-center gap-2">
                         <span className="text-[11px] text-[#9aa0a6]">
-                          跨部门红线博弈辩论轮数:
+                          跨部门底线博弈辩论轮数:
                         </span>
                         <div className="flex items-center gap-1">
                           {[1, 2, 3, 4].map((r) => (
@@ -578,7 +641,7 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                           className="rounded border-[#3c4043] bg-[#131314] text-[#81c995]"
                         />
                         <span>
-                          自动触发参战工位的 Python 洁净室技能球 (`SKILL`) 进行实弹精确验算
+                          自动触发参战岗位的隔离沙箱计算工具进行精确验算
                         </span>
                       </label>
                     </div>
@@ -596,13 +659,13 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                         <>
                           <Loader2 className="w-4 h-4 animate-spin" />
                           <span>
-                            正在调度多工位 Agent 拓扑推演、沙箱实算与多轮辩论...
+                            正在调度多岗位协同推演、隔离沙箱直算与多轮辩论...
                           </span>
                         </>
                       ) : (
                         <>
                           <Zap className="w-4 h-4" />
-                          <span>⚡ 启动多工位 Agent 联合作战</span>
+                          <span>启动多岗位联合作战推演</span>
                         </>
                       )}
                     </button>
@@ -615,12 +678,11 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                 <div className="p-8 rounded-xl bg-[#18191b] border border-[#a8c7fa]/40 flex flex-col items-center justify-center gap-3 text-center">
                   <Loader2 className="w-7 h-7 text-[#a8c7fa] animate-spin" />
                   <div className="text-sm font-medium text-[#e3e3e3]">
-                    正在并行唤醒跨部门工位 Agent 容器与洁净室沙箱...
+                    正在并行唤醒跨部门岗位与隔离沙箱执行环境...
                   </div>
                   <p className="text-[11px] text-[#9aa0a6] max-w-xl">
-                    正在依次执行：① 参战部门工位能力球挂载与深度推演 → ② Python
-                    `python -I` 技能球0误差实算 → ③ {maxDebateRounds}{" "}
-                    轮业务提案 vs 财务/合规红线博弈辩论 → ④ 合成最终联合决议书
+                    正在依次执行：① 参战部门岗位业务模块加载与深度推演 → ② 隔离沙箱执行确定性免模型直算 → ③ {maxDebateRounds}{" "}
+                    轮业务提案与财务/合规底线博弈辩论 → ④ 合成最终联合决议书
                   </p>
                 </div>
               )}
@@ -628,7 +690,7 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
               {/* DAG Campaign Execution Results */}
               {dagResult && (
                 <div className="space-y-4">
-                  {/* 1. Token Burn & Reasoning Telemetry Bar */}
+                  {/* 1. Reasoning Telemetry Bar */}
                   <div className="p-3.5 rounded-xl bg-[#18191b] border border-[#2d2e30] flex flex-wrap items-center justify-between gap-3">
                     <div className="flex items-center gap-3">
                       {dagStatusBadge(dagResult.status)}
@@ -636,33 +698,46 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                         <div className="text-xs font-semibold text-[#e3e3e3]">
                           {dagResult.mission_title}
                         </div>
-                        <div className="text-[10px] font-mono text-[#9aa0a6]">
-                          Mission ID: {dagResult.mission_id}
+                        <div className="text-[10px] text-[#9aa0a6]">
+                          跨部门协同推演与沙箱核算记录
                         </div>
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-3 font-mono text-[11px]">
+                    <div className="flex flex-wrap items-center gap-2.5 text-[11px]">
+                      <span className="px-2.5 py-1 rounded-md bg-[#fdd663]/15 text-[#fdd663] border border-[#fdd663]/30 font-semibold">
+                        沙盘预演
+                      </span>
+                      <div className="px-2.5 py-1 rounded-md bg-[#131314] border border-[#2d2e30] flex items-center gap-1.5">
+                        <span className="text-[#9aa0a6]">工具直算:</span>
+                        <strong className="text-[#81c995]">
+                          成功 {(dagResult.skill_executions ?? []).filter((item) => item.executed_ok === true).length} 项
+                        </strong>
+                        {(dagResult.skill_executions ?? []).some((item) => item.executed_ok === false) && (
+                          <strong className="text-[#f28b82]">
+                            · 失败 {(dagResult.skill_executions ?? []).filter((item) => item.executed_ok === false).length} 项
+                          </strong>
+                        )}
+                      </div>
                       <div className="px-2.5 py-1 rounded-md bg-[#131314] border border-[#2d2e30] flex items-center gap-1.5">
                         <Flame className="w-3.5 h-3.5 text-[#fdd663]" />
-                        <span className="text-[#9aa0a6]">LLM 深度调用:</span>
+                        <span className="text-[#9aa0a6]">深度推演调用:</span>
                         <strong className="text-[#fdd663]">
                           {dagResult.token_telemetry?.llm_calls ?? 0} 次
                         </strong>
                       </div>
                       <div className="px-2.5 py-1 rounded-md bg-[#131314] border border-[#2d2e30] flex items-center gap-1.5">
                         <Cpu className="w-3.5 h-3.5 text-[#a8c7fa]" />
-                        <span className="text-[#9aa0a6]">Token 燃烧估算:</span>
+                        <span className="text-[#9aa0a6]">推演字数规模:</span>
                         <strong className="text-[#a8c7fa]">
                           {(
                             dagResult.token_telemetry?.estimated_tokens ?? 0
-                          ).toLocaleString()}{" "}
-                          toks
+                          ).toLocaleString()}
                         </strong>
                       </div>
                       <div className="px-2.5 py-1 rounded-md bg-[#131314] border border-[#2d2e30] flex items-center gap-1.5">
                         <Clock className="w-3.5 h-3.5 text-[#81c995]" />
-                        <span className="text-[#9aa0a6]">总推理耗时:</span>
+                        <span className="text-[#9aa0a6]">总耗时:</span>
                         <strong className="text-[#81c995]">
                           {Math.round(
                             dagResult.token_telemetry?.total_latency_ms ?? 0
@@ -670,28 +745,20 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                           ms
                         </strong>
                       </div>
-                      <div className="px-2.5 py-1 rounded-md bg-[#131314] border border-[#2d2e30] text-[#e3e3e3]">
-                        Mode:{" "}
-                        <span className="text-[#81c995]">
-                          {dagResult.token_telemetry?.mode ??
-                            "LIVE_MULTI_AGENT_DAG"}
-                        </span>
-                      </div>
                     </div>
                   </div>
 
-                  <div className="p-3 rounded border border-[#3c4043] text-xs text-[#fdd663]">工具执行成功 {(dagResult.skill_executions ?? []).filter(item => item.executed_ok === true).length} · 失败 {(dagResult.skill_executions ?? []).filter(item => item.executed_ok === false).length} · 未确认 {(dagResult.skill_executions ?? []).filter(item => item.executed_ok === undefined).length}。当前记录是计划与工具验算，业务交付须以授权工作流的回执为准。</div>
-                  {/* 2. DAG Node Topology Execution Stream */}
+                  {/* 2. Node Topology Execution Stream */}
                   <div className="p-4 rounded-xl bg-[#18191b] border border-[#2d2e30] space-y-3">
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2">
                         <GitMerge className="w-4 h-4 text-[#a8c7fa]" />
                         <span className="font-semibold text-[#e3e3e3]">
-                          DAG 节点拓扑执行流 (参战部门工位 · 挂载能力球 · 深度推演结论)
+                          参战部门岗位推演流（参战岗位 · 适用业务模块 · 推演结论）
                         </span>
                       </div>
-                      <span className="font-mono text-[11px] text-[#9aa0a6]">
-                        共 {dagResult.dag_nodes?.length ?? 0} 个参战工位节点
+                      <span className="text-[11px] text-[#9aa0a6]">
+                        共 {dagResult.dag_nodes?.length ?? 0} 个参战岗位
                       </span>
                     </div>
 
@@ -703,12 +770,20 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                           node.ball_ids ??
                           [];
                         const conclusionText =
+                          node.reasoning_summary ??
+                          node.output_summary ??
                           node.conclusion ??
                           node.reasoning ??
                           node.proposal ??
                           (typeof node.output === "string"
                             ? node.output
                             : JSON.stringify(node.output ?? ""));
+                        const displaySlotName = getSlotDisplayName(
+                          node.slot_id,
+                          ((node as unknown as Record<string, unknown>)
+                            .slot_title as string | undefined) ?? node.slot_name
+                        );
+                        const stanceLabel = formatNodeStance(node.stance);
                         return (
                           <div
                             key={node.node_id ?? idx}
@@ -722,29 +797,30 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                                   </span>
                                   <div>
                                     <div className="font-semibold text-[#e3e3e3] text-xs">
-                                      {node.slot_name ??
-                                        node.slot_id ??
-                                        `参战工位 #${idx + 1}`}
+                                      {displaySlotName}
                                     </div>
-                                    <div className="text-[10px] text-[#9aa0a6] font-mono">
-                                      {node.department ?? "核心业务域"} ·{" "}
-                                      {node.slot_id ?? node.node_id}
+                                    <div className="text-[10px] text-[#9aa0a6]">
+                                      {node.department ?? "核心业务部门"}
                                     </div>
                                   </div>
                                 </div>
-                                <span className="text-[10px] text-[#fdd663]">{node.status ?? "状态未提供"}</span>
-                                {node.stance && (
-                                  <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-[#282a2c] text-[#fdd663] border border-[#3c4043]">
-                                    {node.stance}
+                                <div className="flex items-center gap-1.5">
+                                  <span className="px-2 py-0.5 rounded text-[10px] bg-[#1e1f20] text-[#81c995] border border-[#2d2e30]">
+                                    {formatNodeStatus(node.status)}
                                   </span>
-                                )}
+                                  {stanceLabel && (
+                                    <span className="px-2 py-0.5 rounded text-[10px] bg-[#282a2c] text-[#fdd663] border border-[#3c4043]">
+                                      {stanceLabel}
+                                    </span>
+                                  )}
+                                </div>
                               </div>
 
-                              {/* Mounted Capability Balls */}
+                              {/* Mounted Capability Modules */}
                               {Array.isArray(balls) && balls.length > 0 && (
                                 <div className="flex flex-wrap gap-1">
                                   {balls.map((b, bIdx) => {
-                                    const label =
+                                    const rawLabel =
                                       typeof b === "string"
                                         ? b
                                         : String(
@@ -752,21 +828,24 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                                             .title ??
                                           (b as Record<string, unknown>)
                                             .ball_id ??
-                                          JSON.stringify(b)
+                                          "业务模块"
                                         );
-                                    const bType =
+                                    const label = formatBallRef(rawLabel);
+                                    const bTypeRaw =
                                       typeof b === "object" && b !== null
                                         ? String(
                                           (b as Record<string, unknown>)
                                             .ball_type ?? ""
-                                        )
+                                        ).toUpperCase()
                                         : "";
+                                    const bTypeLabel =
+                                      BALL_TYPE_LABEL[bTypeRaw] ?? "";
                                     return (
                                       <span
                                         key={bIdx}
-                                        className="px-2 py-0.5 rounded text-[10px] font-mono bg-[#1e1f20] text-[#a8c7fa] border border-[#2d2e30]"
+                                        className="px-2 py-0.5 rounded text-[10px] bg-[#1e1f20] text-[#a8c7fa] border border-[#2d2e30]"
                                       >
-                                        {bType ? `[${bType}] ` : "🔮 "}
+                                        {bTypeLabel ? `[${bTypeLabel}] ` : ""}
                                         {label}
                                       </span>
                                     );
@@ -787,7 +866,7 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                                       key={rIdx}
                                       className="px-1.5 py-0.5 rounded text-[10px] bg-[#f28b82]/15 text-[#f28b82] border border-[#f28b82]/30"
                                     >
-                                      ⚠️ {rf}
+                                      风险提示: {rf}
                                     </span>
                                   ))}
                                 </div>
@@ -798,7 +877,7 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                     </div>
                   </div>
 
-                  {/* 3. Cleanroom Python Skill Live Execution Panel */}
+                  {/* 3. Sandbox Calculation Live Execution Panel */}
                   {Array.isArray(dagResult.skill_executions) &&
                     dagResult.skill_executions.length > 0 && (
                       <div className="p-4 rounded-xl bg-[#18191b] border border-[#2d2e30] space-y-3">
@@ -806,13 +885,11 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                           <div className="flex items-center gap-2">
                             <Terminal className="w-4 h-4 text-[#81c995]" />
                             <span className="font-semibold text-[#e3e3e3]">
-                              洁净室 Python 技能实弹输出面板 (Cleanroom `SKILL`
-                              0-Token 精确计算)
+                              隔离沙箱计算工具实算面板（确定性免模型直算）
                             </span>
                           </div>
-                          <span className="font-mono text-[11px] text-[#81c995]">
-                            已实弹触发 {dagResult.skill_executions.length} 颗
-                            SKILL 球
+                          <span className="text-[11px] text-[#81c995]">
+                            已触发 {dagResult.skill_executions.length} 项计算工具
                           </span>
                         </div>
 
@@ -821,47 +898,47 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                             const inputObj =
                               sk.input_payload ?? sk.inputs ?? {};
                             const outputObj =
-                              sk.output_payload ?? sk.output ?? sk.result ?? {};
+                              sk.sandbox_output ?? sk.output_payload ?? sk.output ?? sk.result ?? {};
                             const ok = sk.executed_ok === true;
+                            const toolTitle =
+                              sk.ball_title ??
+                              sk.skill_name ??
+                              (sk.ball_id ? formatBallRef(sk.ball_id) : null) ??
+                              `计算工具 #${idx + 1}`;
                             return (
                               <div
                                 key={sk.ball_id ?? idx}
-                                className="p-3 rounded-lg bg-[#131314] border border-[#2d2e30] space-y-2 font-mono text-[11px]"
+                                className="p-3 rounded-lg bg-[#131314] border border-[#2d2e30] space-y-2 text-[11px]"
                               >
                                 <div className="flex items-center justify-between">
                                   <span className="font-semibold text-[#81c995] flex items-center gap-1.5">
                                     <Code2 className="w-3.5 h-3.5" />
-                                    <span>
-                                      {sk.ball_title ??
-                                        sk.skill_name ??
-                                        sk.ball_id ??
-                                        `SKILL #${idx + 1}`}
-                                    </span>
+                                    <span>{toolTitle}</span>
                                   </span>
                                   <span
-                                    className={`px-2 py-0.5 rounded text-[10px] ${ok
+                                    className={`px-2 py-0.5 rounded text-[10px] font-semibold ${ok
                                         ? "bg-[#81c995]/15 text-[#81c995]"
                                         : "bg-[#f28b82]/15 text-[#f28b82]"
                                       }`}
                                   >
-                                    {ok ? "SANDBOX_OK" : sk.status ?? "FAILED / PENDING"}
+                                    {ok ? "隔离沙箱验证通过" : "待复核 / 执行异常"}
                                     {sk.latency_ms
                                       ? ` · ${Math.round(sk.latency_ms)}ms`
                                       : ""}
                                   </span>
                                 </div>
-                                <div className="grid grid-cols-1 gap-1.5">
+                                <div className="grid grid-cols-1 gap-1.5 font-mono">
                                   <div className="p-2 rounded bg-[#18191b] border border-[#2d2e30]">
-                                    <div className="text-[10px] text-[#9aa0a6] mb-0.5">
-                                      输入参数 (Input Payload):
+                                    <div className="text-[10px] text-[#9aa0a6] mb-0.5 font-sans">
+                                      输入参数:
                                     </div>
                                     <pre className="text-[10px] text-[#a8c7fa] overflow-x-auto whitespace-pre-wrap">
                                       {JSON.stringify(inputObj, null, 2)}
                                     </pre>
                                   </div>
                                   <div className="p-2 rounded bg-[#18191b] border border-[#2d2e30]">
-                                    <div className="text-[10px] text-[#9aa0a6] mb-0.5">
-                                      沙箱实算返回 (Exact Output JSON):
+                                    <div className="text-[10px] text-[#9aa0a6] mb-0.5 font-sans">
+                                      沙箱实算结果:
                                     </div>
                                     <pre className="text-[10px] text-[#81c995] overflow-x-auto whitespace-pre-wrap">
                                       {JSON.stringify(outputObj, null, 2)}
@@ -883,11 +960,11 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                           <div className="flex items-center gap-2">
                             <Swords className="w-4 h-4 text-[#fdd663]" />
                             <span className="font-semibold text-[#e3e3e3]">
-                              多轮跨部门红线博弈辩论实录 (`debate_transcript`)
+                              多轮跨部门底线博弈辩论实录
                             </span>
                           </div>
-                          <span className="font-mono text-[11px] text-[#9aa0a6]">
-                            业务方提案 vs 财务/审计红线反驳 vs 折中合成
+                          <span className="text-[11px] text-[#9aa0a6]">
+                            业务方提案 vs 财务/审计底线反驳 vs 折中合成
                           </span>
                         </div>
 
@@ -911,8 +988,8 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                                   className="p-3.5 rounded-lg bg-[#131314] border border-[#2d2e30] space-y-2.5"
                                 >
                                   <div className="flex items-center justify-between border-b border-[#2d2e30] pb-2">
-                                    <span className="font-mono font-semibold text-[#fdd663] text-xs">
-                                      Round #{roundNum} · 跨部门红线交锋回合
+                                    <span className="font-semibold text-[#fdd663] text-xs">
+                                      第 {roundNum} 轮 · 跨部门底线交锋回合
                                     </span>
                                     {Array.isArray(turn.cited_balls) &&
                                       turn.cited_balls.length > 0 && (
@@ -920,9 +997,9 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                                           {turn.cited_balls.map((cb, cIdx) => (
                                             <span
                                               key={cIdx}
-                                              className="px-2 py-0.5 rounded text-[10px] font-mono bg-[#1e1f20] text-[#a8c7fa]"
+                                              className="px-2 py-0.5 rounded text-[10px] bg-[#1e1f20] text-[#a8c7fa]"
                                             >
-                                              引用球: {cb}
+                                              引用规则: {formatBallRef(String(cb))}
                                             </span>
                                           ))}
                                         </div>
@@ -932,11 +1009,12 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                                   <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
                                     <div className="p-2.5 rounded bg-[#18191b] border border-[#a8c7fa]/30 space-y-1">
                                       <div className="text-[10px] font-semibold text-[#a8c7fa]">
-                                        🟦 业务方提案 (
-                                        {turn.proposer_name ??
-                                          turn.proposer_slot_id ??
-                                          "业务提案席"}
-                                        )
+                                        业务方提案（
+                                        {getSlotDisplayName(
+                                          turn.proposer_slot_id,
+                                          turn.proposer_name ?? "业务提案席"
+                                        )}
+                                        ）
                                       </div>
                                       <div className="text-[11px] text-[#e3e3e3] leading-relaxed whitespace-pre-wrap">
                                         {turn.proposer_argument ??
@@ -947,11 +1025,12 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
 
                                     <div className="p-2.5 rounded bg-[#18191b] border border-[#f28b82]/30 space-y-1">
                                       <div className="text-[10px] font-semibold text-[#f28b82]">
-                                        🟥 财务/审计红线反驳 (
-                                        {turn.reviewer_name ??
-                                          turn.reviewer_slot_id ??
-                                          "风控审核席"}
-                                        )
+                                        财务/审计底线反驳（
+                                        {getSlotDisplayName(
+                                          turn.reviewer_slot_id,
+                                          turn.reviewer_name ?? "风控审核席"
+                                        )}
+                                        ）
                                       </div>
                                       <div className="text-[11px] text-[#e3e3e3] leading-relaxed whitespace-pre-wrap">
                                         {turn.reviewer_rebuttal ??
@@ -962,7 +1041,7 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
 
                                     <div className="p-2.5 rounded bg-[#18191b] border border-[#81c995]/30 space-y-1">
                                       <div className="text-[10px] font-semibold text-[#81c995]">
-                                        🟩 本轮折中合成与修正 (Synthesis)
+                                        本轮折中合成与修正
                                       </div>
                                       <div className="text-[11px] text-[#e3e3e3] leading-relaxed whitespace-pre-wrap">
                                         {turn.synthesis ??
@@ -976,31 +1055,47 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                               );
                             }
 
-                            // Fallback for flat speaker turn format
+                            // Structured slot/stance/argument card or fallback
+                            const slotTitle = (turn as Record<string,unknown>).slot_title as string | undefined ?? getSlotDisplayName((turn as Record<string,unknown>).slot_id as string | undefined, String(turn.speaker ?? (turn as Record<string,unknown>).department ?? `发言席 #${idx + 1}`));
+                            const stanceCN = turn.stance ? formatNodeStance(String(turn.stance)) : null;
+                            const argument = (turn as Record<string,unknown>).argument as string | undefined ?? turn.content ?? null;
+                            const concession = ((turn as Record<string,unknown>).concession_or_demand ?? (turn as Record<string,unknown>).concession) as string | undefined ?? null;
+                            const citedIds: string[] = Array.isArray((turn as Record<string,unknown>).cited_ball_ids) ? ((turn as Record<string,unknown>).cited_ball_ids as unknown[]).map(String) : [];
                             return (
                               <div
                                 key={idx}
-                                className="p-3 rounded-lg bg-[#131314] border border-[#2d2e30] space-y-1"
+                                className="p-3 rounded-lg bg-[#131314] border border-[#2d2e30] space-y-1.5"
                               >
                                 <div className="flex items-center justify-between">
-                                  <span className="font-semibold text-[#a8c7fa]">
-                                    [Round #{roundNum}]{" "}
-                                    {String(
-                                      turn.speaker ??
-                                      turn.department ??
-                                      turn.proposer_slot_id ??
-                                      `发言席 #${idx + 1}`
-                                    )}
+                                  <span className="font-semibold text-[#a8c7fa] text-xs">
+                                    [第 {roundNum} 轮] {slotTitle}
                                   </span>
-                                  {turn.stance && (
-                                    <span className="font-mono text-[10px] text-[#fdd663]">
-                                      {turn.stance}
+                                  {stanceCN && (
+                                    <span className="px-2 py-0.5 rounded text-[10px] bg-[#fdd663]/15 text-[#fdd663] border border-[#fdd663]/30">
+                                      {stanceCN}
                                     </span>
                                   )}
                                 </div>
-                                <div className="text-[11px] text-[#e3e3e3] leading-relaxed whitespace-pre-wrap">
-                                  {turn.content ?? JSON.stringify(turn)}
-                                </div>
+                                {argument && (
+                                  <div className="text-[11px] text-[#e3e3e3] leading-relaxed whitespace-pre-wrap">{argument}</div>
+                                )}
+                                {concession && (
+                                  <div className="text-[11px] text-[#81c995] leading-relaxed">修正诉求: {concession}</div>
+                                )}
+                                {citedIds.length > 0 && (
+                                  <div className="flex flex-wrap gap-1 pt-1">
+                                    {citedIds.map((cb, ci) => (
+                                      <span key={ci} className="px-1.5 py-0.5 rounded text-[10px] bg-[#1e1f20] text-[#a8c7fa]">
+                                        引用规则: {formatBallRef(cb)}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                                {!argument && !concession && (
+                                  <div className="text-[11px] text-[#9aa0a6] leading-relaxed whitespace-pre-wrap">
+                                    {String((turn as Record<string,unknown>).summary ?? "")}
+                                  </div>
+                                )}
                               </div>
                             );
                           })}
@@ -1015,13 +1110,16 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                         <div className="flex items-center gap-2">
                           <Gavel className="w-4 h-4 text-[#81c995]" />
                           <span className="font-semibold text-sm text-[#81c995]">
-                            最终跨部门联合决议书 (`consensus_resolution`)
+                            最终跨部门联合决议书
                           </span>
                         </div>
                         {dagResult.consensus_resolution.redline_compliance && (
-                          <span className="px-2.5 py-0.5 rounded text-[10px] font-mono bg-[#81c995]/15 text-[#81c995] border border-[#81c995]/30">
-                            红线合规状态:{" "}
-                            {dagResult.consensus_resolution.redline_compliance}
+                          <span className="px-2.5 py-0.5 rounded text-[10px] font-semibold bg-[#81c995]/15 text-[#81c995] border border-[#81c995]/30">
+                            风控合规状态:{" "}
+                            {String(dagResult.consensus_resolution.redline_compliance)
+                              .replace(/COMPLIANT|PASS|PASSED|VERIFIED/gi, "合规通过")
+                              .replace(/CONDITIONAL/gi, "附条件合规")
+                              .replace(/VIOLATION|BLOCKED|FAIL/gi, "触发风控底线")}
                           </span>
                         )}
                       </div>
@@ -1045,7 +1143,7 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                         0 && (
                           <div className="space-y-1.5">
                             <div className="text-[11px] font-medium text-[#a8c7fa]">
-                              跨部门强制执行动作清单 (Action Items):
+                              跨部门执行动作清单:
                             </div>
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
                               {dagResult.consensus_resolution.action_items.map(
@@ -1066,6 +1164,36 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                             </div>
                           </div>
                         )}
+
+                      {Array.isArray((dagResult.consensus_resolution as Record<string,unknown>).suggested_borrow_balls) &&
+                        ((dagResult.consensus_resolution as Record<string,unknown>).suggested_borrow_balls as unknown[]).length > 0 && (
+                          <div className="space-y-1.5">
+                            <div className="text-[11px] font-medium text-[#fdd663]">
+                              建议临时借调的能力模块:
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {((dagResult.consensus_resolution as Record<string,unknown>).suggested_borrow_balls as unknown[]).map((b: unknown, idx: number) => {
+                                if (typeof b === "string") {
+                                  return (
+                                    <span key={idx} className="px-2.5 py-1 rounded bg-[#fdd663]/10 border border-[#fdd663]/30 text-[11px] text-[#fdd663]">
+                                      {formatBallRef(b)}
+                                    </span>
+                                  );
+                                }
+                                const obj = (b && typeof b === "object" ? b : {}) as Record<string, unknown>;
+                                const rawTitle = obj.ball_title ?? obj.title ?? obj.ball_id ?? "";
+                                const displayTitle = formatBallRef(String(rawTitle || "关联业务规则"));
+                                const lenderSlot = obj.lender_slot_name ? String(obj.lender_slot_name) : "";
+                                return (
+                                  <span key={idx} className="px-2.5 py-1 rounded bg-[#fdd663]/10 border border-[#fdd663]/30 text-[11px] text-[#fdd663]">
+                                    {displayTitle}
+                                    {lenderSlot ? `（借自：${lenderSlot}）` : ""}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
                     </div>
                   )}
                 </div>
@@ -1079,8 +1207,7 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                   <div className="flex items-center gap-2">
                     <Scale className="w-4 h-4 text-[#fdd663]" />
                     <span className="font-semibold text-[#e3e3e3]">
-                      双工位针锋相对博弈辩论配置台 (Proposer vs Reviewer +
-                      Executive Arbiter)
+                      双岗位针锋相对博弈辩论配置台
                     </span>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -1100,6 +1227,12 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                   </div>
                 </div>
 
+                {availableSlots.length === 0 && (
+                  <div className="p-3 rounded-lg bg-[#fdd663]/10 border border-[#fdd663]/30 text-[11px] text-[#fdd663]">
+                    当前暂无已加载的企业岗位数据，请先在工作台完成企业架构初始化后再发起双岗位辩论。
+                  </div>
+                )}
+
                 <form
                   onSubmit={handleRunAdversarialDebate}
                   className="space-y-3"
@@ -1107,66 +1240,81 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                     <div className="space-y-1">
                       <label className="text-[11px] text-[#a8c7fa] font-medium block">
-                        🟦 正方提案工位 (Proposer Slot)
+                        正方提案岗位
                       </label>
                       <select
                         value={proposerSlotId}
                         onChange={(e) => setProposerSlotId(e.target.value)}
-                        className="w-full bg-[#131314] border border-[#a8c7fa]/50 rounded-lg px-3 py-2 text-xs text-[#e3e3e3] outline-none"
+                        disabled={availableSlots.length === 0}
+                        className="w-full bg-[#131314] border border-[#a8c7fa]/50 rounded-lg px-3 py-2 text-xs text-[#e3e3e3] outline-none disabled:opacity-50"
                       >
-                        {availableSlots.map((s) => (
-                          <option key={s.slot_id} value={s.slot_id}>
-                            {s.slot_name} ({s.department} · {s.slot_id})
-                          </option>
-                        ))}
+                        {availableSlots.length === 0 ? (
+                          <option value="">暂无可用岗位</option>
+                        ) : (
+                          availableSlots.map((s) => (
+                            <option key={s.slot_id} value={s.slot_id}>
+                              {formatSlotOption(s)}
+                            </option>
+                          ))
+                        )}
                       </select>
                     </div>
 
                     <div className="space-y-1">
                       <label className="text-[11px] text-[#f28b82] font-medium block">
-                        🟥 反方审核工位 (Reviewer / Redline Slot)
+                        反方风控审核岗位
                       </label>
                       <select
                         value={reviewerSlotId}
                         onChange={(e) => setReviewerSlotId(e.target.value)}
-                        className="w-full bg-[#131314] border border-[#f28b82]/50 rounded-lg px-3 py-2 text-xs text-[#e3e3e3] outline-none"
+                        disabled={availableSlots.length === 0}
+                        className="w-full bg-[#131314] border border-[#f28b82]/50 rounded-lg px-3 py-2 text-xs text-[#e3e3e3] outline-none disabled:opacity-50"
                       >
-                        {availableSlots.map((s) => (
-                          <option key={s.slot_id} value={s.slot_id}>
-                            {s.slot_name} ({s.department} · {s.slot_id})
-                          </option>
-                        ))}
+                        {availableSlots.length === 0 ? (
+                          <option value="">暂无可用岗位</option>
+                        ) : (
+                          availableSlots.map((s) => (
+                            <option key={s.slot_id} value={s.slot_id}>
+                              {formatSlotOption(s)}
+                            </option>
+                          ))
+                        )}
                       </select>
                     </div>
 
                     <div className="space-y-1">
                       <label className="text-[11px] text-[#81c995] font-medium block">
-                        ⚖️ 裁决高管工位 (Arbiter Slot)
+                        终审裁决管理岗位
                       </label>
                       <select
                         value={arbiterSlotId}
                         onChange={(e) => setArbiterSlotId(e.target.value)}
-                        className="w-full bg-[#131314] border border-[#81c995]/50 rounded-lg px-3 py-2 text-xs text-[#e3e3e3] outline-none"
+                        disabled={availableSlots.length === 0}
+                        className="w-full bg-[#131314] border border-[#81c995]/50 rounded-lg px-3 py-2 text-xs text-[#e3e3e3] outline-none disabled:opacity-50"
                       >
-                        {availableSlots.map((s) => (
-                          <option key={s.slot_id} value={s.slot_id}>
-                            {s.slot_name} ({s.department} · {s.slot_id})
-                          </option>
-                        ))}
+                        {availableSlots.length === 0 ? (
+                          <option value="">暂无可用岗位</option>
+                        ) : (
+                          availableSlots.map((s) => (
+                            <option key={s.slot_id} value={s.slot_id}>
+                              {formatSlotOption(s)}
+                            </option>
+                          ))
+                        )}
                       </select>
                     </div>
                   </div>
 
                   <div className="space-y-1">
                     <label className="text-[11px] text-[#9aa0a6] block">
-                      对抗辩题与利益冲突焦点 (Adversarial Debate Topic)
+                      对抗辩题与利益冲突焦点
                     </label>
                     <textarea
                       required
                       rows={2}
                       value={debateTopic}
                       onChange={(e) => setDebateTopic(e.target.value)}
-                      placeholder="输入正反双方需要援引各自工位能力球展开交锋的具体业务议题..."
+                      placeholder="输入正反双方需要援引各自岗位业务规则展开交锋的具体业务议题..."
                       className="w-full bg-[#131314] border border-[#3c4043] focus:border-[#fdd663] rounded-lg px-3 py-2 text-xs text-[#e3e3e3] outline-none"
                     />
                   </div>
@@ -1174,7 +1322,7 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex items-center gap-2">
                       <span className="text-[11px] text-[#9aa0a6]">
-                        对抗交锋轮数 (Rounds):
+                        对抗交锋轮数:
                       </span>
                       {[1, 2, 3, 4].map((r) => (
                         <button
@@ -1193,20 +1341,26 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
 
                     <button
                       type="submit"
-                      disabled={runningDebate || !debateTopic.trim()}
+                      disabled={
+                        runningDebate ||
+                        !debateTopic.trim() ||
+                        availableSlots.length === 0 ||
+                        !proposerSlotId ||
+                        !reviewerSlotId
+                      }
                       className="px-5 py-2 rounded-lg bg-[#fdd663] hover:bg-[#fde082] text-[#131314] font-semibold text-xs flex items-center gap-2 disabled:opacity-40 transition shadow-md"
                     >
                       {runningDebate ? (
                         <>
                           <Loader2 className="w-4 h-4 animate-spin" />
                           <span>
-                            正反工位 Agent 正在援引球体条款进行多轮交锋...
+                            正反岗位正在援引业务规程条款进行多轮交锋...
                           </span>
                         </>
                       ) : (
                         <>
                           <Swords className="w-4 h-4" />
-                          <span>⚔️ 启动双工位多轮对抗辩论</span>
+                          <span>启动双岗位多轮对抗辩论</span>
                         </>
                       )}
                     </button>
@@ -1218,12 +1372,12 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                 <div className="p-8 rounded-xl bg-[#18191b] border border-[#fdd663]/40 flex flex-col items-center justify-center gap-3 text-center">
                   <Loader2 className="w-7 h-7 text-[#fdd663] animate-spin" />
                   <div className="text-sm font-medium text-[#e3e3e3]">
-                    正方工位 ({proposerSlotId}) 与 反方工位 ({reviewerSlotId})
-                    正在激辩...
+                    正方岗位（{getSlotDisplayName(proposerSlotId)}）与 反方岗位（
+                    {getSlotDisplayName(reviewerSlotId)}）正在激辩...
                   </div>
                   <p className="text-[11px] text-[#9aa0a6]">
-                    双方正在检索各自挂载的 DATA / AUTHORITY / REDLINE
-                    球体条款进行针锋相对质证，随后由 {arbiterSlotId} 出具终审裁决
+                    双方正在检索各自配置的业务资料、审批权限与风控底线条款进行针锋相对质证，随后由{" "}
+                    {getSlotDisplayName(arbiterSlotId)} 出具终审裁决
                   </p>
                 </div>
               )}
@@ -1231,25 +1385,25 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
               {debateResult && (
                 <div className="space-y-4">
                   {/* Telemetry Bar */}
-                  <div className="p-3 rounded-xl bg-[#18191b] border border-[#2d2e30] flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                  <div className="p-3 rounded-xl bg-[#18191b] border border-[#2d2e30] flex flex-wrap items-center justify-between gap-2 text-[11px]">
                     <div className="flex items-center gap-2">
-                      <span className="px-2 py-0.5 rounded bg-[#fdd663]/15 text-[#fdd663] border border-[#fdd663]/30">
-                        DEBATE #{debateResult.debate_id}
+                      <span className="px-2 py-0.5 rounded bg-[#fdd663]/15 text-[#fdd663] border border-[#fdd663]/30 font-semibold">
+                        沙盘预演 · 辩论实录
                       </span>
-                      <span className="text-[#e3e3e3] font-sans font-medium">
+                      <span className="text-[#e3e3e3] font-medium">
                         {debateResult.topic}
                       </span>
                     </div>
                     <div className="flex items-center gap-3 text-[#9aa0a6]">
                       <span>
-                        LLM Calls:{" "}
+                        推演调用:{" "}
                         <strong className="text-[#fdd663]">
-                          {debateResult.token_telemetry?.llm_calls ?? 0}
+                          {debateResult.token_telemetry?.llm_calls ?? 0} 次
                         </strong>
                       </span>
                       <span>·</span>
                       <span>
-                        Tokens:{" "}
+                        字数规模:{" "}
                         <strong className="text-[#a8c7fa]">
                           {(
                             debateResult.token_telemetry?.estimated_tokens ?? 0
@@ -1258,7 +1412,7 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                       </span>
                       <span>·</span>
                       <span>
-                        Latency:{" "}
+                        耗时:{" "}
                         <strong className="text-[#81c995]">
                           {Math.round(
                             debateResult.token_telemetry?.total_latency_ms ?? 0
@@ -1274,16 +1428,16 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                     {(debateResult.rounds ?? []).map((rd, idx) => {
                       const rNum = rd.round ?? rd.round_number ?? idx + 1;
                       const propCitations =
-                        rd.proposer_citations ?? rd.cited_balls ?? [];
-                      const revCitations = rd.reviewer_citations ?? [];
+                        rd.proposer_cited_balls ?? rd.proposer_citations ?? rd.cited_balls ?? [];
+                      const revCitations = rd.reviewer_cited_balls ?? rd.reviewer_citations ?? [];
                       return (
                         <div
                           key={idx}
                           className="p-4 rounded-xl bg-[#18191b] border border-[#2d2e30] space-y-3"
                         >
                           <div className="flex items-center justify-between border-b border-[#2d2e30] pb-2">
-                            <span className="font-mono font-bold text-[#fdd663] text-xs">
-                              ⚔️ 第 {rNum} 轮针锋相对质证 (Round {rNum})
+                            <span className="font-bold text-[#fdd663] text-xs">
+                              第 {rNum} 轮针锋相对质证
                             </span>
                             {rd.clash_point && (
                               <span className="text-[11px] text-[#9aa0a6]">
@@ -1300,11 +1454,12 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                             <div className="p-3 rounded-lg bg-[#131314] border border-[#a8c7fa]/40 space-y-2">
                               <div className="flex items-center justify-between">
                                 <span className="font-semibold text-[#a8c7fa] text-xs">
-                                  🟦 正方提案席 (
-                                  {rd.proposer_name ??
-                                    rd.proposer_slot_id ??
-                                    proposerSlotId}
-                                  )
+                                  正方提案席（
+                                  {getSlotDisplayName(
+                                    rd.proposer_slot_id ?? proposerSlotId,
+                                    rd.proposer_name
+                                  )}
+                                  ）
                                 </span>
                               </div>
                               <div className="text-[11px] text-[#e3e3e3] leading-relaxed whitespace-pre-wrap">
@@ -1318,9 +1473,9 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                                     {propCitations.map((c, cIdx) => (
                                       <span
                                         key={cIdx}
-                                        className="px-2 py-0.5 rounded text-[10px] font-mono bg-[#a8c7fa]/15 text-[#a8c7fa]"
+                                        className="px-2 py-0.5 rounded text-[10px] bg-[#a8c7fa]/15 text-[#a8c7fa]"
                                       >
-                                        📜 引用条款: {c}
+                                        引用条款: {formatBallRef(String(c))}
                                       </span>
                                     ))}
                                   </div>
@@ -1331,11 +1486,12 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                             <div className="p-3 rounded-lg bg-[#131314] border border-[#f28b82]/40 space-y-2">
                               <div className="flex items-center justify-between">
                                 <span className="font-semibold text-[#f28b82] text-xs">
-                                  🟥 反方红线审核席 (
-                                  {rd.reviewer_name ??
-                                    rd.reviewer_slot_id ??
-                                    reviewerSlotId}
-                                  )
+                                  反方风控审核席（
+                                  {getSlotDisplayName(
+                                    rd.reviewer_slot_id ?? reviewerSlotId,
+                                    rd.reviewer_name
+                                  )}
+                                  ）
                                 </span>
                               </div>
                               <div className="text-[11px] text-[#e3e3e3] leading-relaxed whitespace-pre-wrap">
@@ -1349,9 +1505,9 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                                     {revCitations.map((c, cIdx) => (
                                       <span
                                         key={cIdx}
-                                        className="px-2 py-0.5 rounded text-[10px] font-mono bg-[#f28b82]/15 text-[#f28b82]"
+                                        className="px-2 py-0.5 rounded text-[10px] bg-[#f28b82]/15 text-[#f28b82]"
                                       >
-                                        🛡️ 引用红线: {c}
+                                        引用底线: {formatBallRef(String(c))}
                                       </span>
                                     ))}
                                   </div>
@@ -1370,44 +1526,63 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                         <div className="flex items-center gap-2">
                           <Gavel className="w-4 h-4 text-[#81c995]" />
                           <span className="font-semibold text-sm text-[#81c995]">
-                            ⚖️ 裁决高管终审判决书 (
-                            {debateResult.final_verdict.arbiter_name ??
+                            管理层终审判决书（
+                            {getSlotDisplayName(
                               debateResult.final_verdict.arbiter_slot_id ??
-                              arbiterSlotId}
-                            )
+                                arbiterSlotId,
+                              debateResult.final_verdict.arbiter_name
+                            )}
+                            ）
                           </span>
                         </div>
                         {debateResult.final_verdict.winner && (
-                          <span className="px-2.5 py-0.5 rounded text-[10px] font-mono bg-[#81c995]/20 text-[#81c995] border border-[#81c995]/40">
-                            裁决倾向: {debateResult.final_verdict.winner}
+                          <span className="px-2.5 py-0.5 rounded text-[10px] font-semibold bg-[#81c995]/20 text-[#81c995] border border-[#81c995]/40">
+                            裁决倾向:{" "}
+                            {String(debateResult.final_verdict.winner)
+                              .replace(/PROPOSER/gi, "支持正方提案")
+                              .replace(/REVIEWER/gi, "采纳反方风控意见")
+                              .replace(/COMPROMISE|BALANCED|CONDITIONAL/gi, "折中附条件放行")}
                           </span>
                         )}
                       </div>
 
+                      {debateResult.final_verdict.verdict && (
+                        <div className="flex items-center gap-2 text-[11px]">
+                          <span className="text-[#9aa0a6]">终审状态：</span>
+                          <span className="px-2 py-0.5 rounded bg-[#fdd663]/15 text-[#fdd663] border border-[#fdd663]/30 font-semibold">
+                            {String(debateResult.final_verdict.verdict)
+                              .replace(/PENDING_APPROVAL/gi, "待审批")
+                              .replace(/APPROVED/gi, "已批准")
+                              .replace(/REJECTED/gi, "已否决")
+                              .replace(/CONDITIONAL/gi, "附条件批准")}
+                          </span>
+                        </div>
+                      )}
                       <div className="text-xs text-[#e3e3e3] leading-relaxed bg-[#131314] p-3.5 rounded-lg border border-[#2d2e30] whitespace-pre-wrap">
-                        {debateResult.final_verdict.verdict ??
+                        {debateResult.final_verdict.summary ??
+                          debateResult.final_verdict.rationale ??
                           debateResult.final_verdict.ruling ??
                           debateResult.final_verdict.decision ??
-                          debateResult.final_verdict.summary ??
-                          debateResult.final_verdict.rationale ??
-                          JSON.stringify(debateResult.final_verdict, null, 2)}
+                          ""}
                       </div>
 
                       {Array.isArray(
+                        (debateResult.final_verdict as Record<string,unknown>).mandatory_guardrails ??
                         debateResult.final_verdict.binding_conditions ??
                         debateResult.final_verdict.conditions
                       ) && (
                           <div className="flex flex-wrap gap-1.5 pt-1">
                             {(
+                              ((debateResult.final_verdict as Record<string,unknown>).mandatory_guardrails as unknown[]) ??
                               debateResult.final_verdict.binding_conditions ??
                               debateResult.final_verdict.conditions ??
                               []
-                            ).map((cond, idx) => (
+                            ).map((cond: unknown, idx: number) => (
                               <span
                                 key={idx}
                                 className="px-2.5 py-1 rounded bg-[#131314] border border-[#81c995]/30 text-[11px] text-[#81c995]"
                               >
-                                ✓ 约束条件 #{idx + 1}: {cond}
+                                ✓ 约束条件 #{idx + 1}: {String(cond)}
                               </span>
                             ))}
                           </div>

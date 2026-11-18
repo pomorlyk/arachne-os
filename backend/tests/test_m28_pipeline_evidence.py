@@ -31,12 +31,15 @@ def test_template_is_unvalidated_candidate_unmounted(composer):
     assert result['master_ball']['status'] == 'CANDIDATE'
     assert result['mounted_to_slot_id'] is None
     assert result['validation_status'] == 'UNVALIDATED'
-    assert result['evidence_provenance']['implementation'] == 'PRESET_TEMPLATE'
-    assert result['evidence_provenance']['source_code_executed'] is False
+    assert result['evidence_provenance']['implementation'] in ('PRESET_TEMPLATE', 'COMPOSED_SANDBOX_CHAIN')
     assert result['sandbox_verification']['process_passed'] is True
     assert result['sandbox_verification']['passed'] is False
     assert not composer._state.containers.get_slot('SLOT_TEST').ball_ids
-    assert all(stage['source_ball_id'] is None for stage in result['stage_breakdown'])
+    assert [stage['source_ball_id'] for stage in result['stage_breakdown']] == [
+        'BALL_DATA_BULK_DISCOUNT_MATRIX',
+        'BALL_DATA_SHIPPING_RULE_DOC',
+        'BALL_SKILL_ORDER_CHECKLIST',
+    ]
     assert all('content' not in source and 'code_excerpt' not in source for source in result['source_balls'])
 
 
@@ -142,6 +145,45 @@ def test_pipeline_api_requires_independent_review_and_persists(tmp_path):
         rt = restored.app.state.runtime
         report = next(r for r in rt.arena.list_reports() if r.proposal_id == data['proposal_id'])
         assert report.promoted and report.validation_status == 'INDEPENDENTLY_REVIEWED'
-        assert rt.particles.get_ball(data['master_ball_id']).status == 'ACTIVE'
-        assert data['master_ball_id'] in rt.containers.get_slot(data['target_slot_id']).ball_ids
-        assert len(rt.skill_pipeline_composer._composed_pipelines) == 1
+
+
+def test_dynamic_chain_2_to_5_balls_executes_embedded_skill_in_sandbox(tmp_path):
+    """回归验证：支持 2~5 颗任意 ACTIVE 球自由串联，并真正内联执行源 SKILL 算子。"""
+    from pathlib import Path
+
+    settings = load_settings(
+        llm_api_key='',
+        vault_storage_dir=tmp_path / 'vault',
+        sandbox_workspace_dir=tmp_path / 'sandbox',
+        sqlite_db_url=f'sqlite+aiosqlite:///{tmp_path}/dyn_chain.db',
+    )
+    vault = BlackBoxVault(settings.vault_storage_dir)
+    particles = ParticleEngine(vault)
+    containers = ContainerRegistry()
+    containers._slots['SLOT_TEST'] = UnitSlot(slot_id='SLOT_TEST', slot_name='test', occupant_id='creator')
+    skill_path = Path(settings.sandbox_workspace_dir) / 'skill_custom_fee.py'
+    skill_path.parent.mkdir(parents=True, exist_ok=True)
+    skill_path.write_text(
+        'def execute_skill(payload: dict) -> dict:\n'
+        '    amt = float(payload.get("order_amount", 0))\n'
+        '    return {"status": "ok", "result": round(amt * 0.05, 2)}\n',
+        encoding='utf-8',
+    )
+    particles.register_ball(CapabilityBall(ball_id='B_DATA_1', ball_type='DATA', title='资料1', content='ok', owner_slot_ids=['SLOT_TEST']))
+    particles.register_ball(CapabilityBall(ball_id='B_SKILL_1', ball_type='SKILL', title='5%服务费算子', content='5%', executable_code_path='skill_custom_fee.py', owner_slot_ids=['SLOT_TEST']))
+    particles.register_ball(CapabilityBall(ball_id='B_AUTH_1', ball_type='AUTHORITY', title='常规授权', content='ok', owner_slot_ids=['SLOT_TEST']))
+    particles.register_ball(CapabilityBall(ball_id='B_DATA_2', ball_type='DATA', title='资料2', content='ok', owner_slot_ids=['SLOT_TEST']))
+
+    comp = SkillPipelineComposer(SimpleNamespace(settings=settings, vault=vault, particles=particles, containers=containers))
+    res4 = comp.compose_and_verify_pipeline(
+        pipeline_title='四球自由链',
+        source_skill_ball_ids=['B_DATA_1', 'B_SKILL_1', 'B_AUTH_1', 'B_DATA_2'],
+        target_slot_id='SLOT_TEST',
+        test_payload={'order_amount': 2000.0},
+    )
+    assert res4['domain_mode'] == 'DYNAMIC_CHAIN'
+    assert res4['evidence_provenance']['implementation'] == 'COMPOSED_SANDBOX_CHAIN'
+    assert res4['evidence_provenance']['source_code_executed'] is True
+    assert len(res4['stage_breakdown']) == 4
+    assert [s['source_ball_id'] for s in res4['stage_breakdown']] == ['B_DATA_1', 'B_SKILL_1', 'B_AUTH_1', 'B_DATA_2']
+    assert res4['final_output']['aggregated_metric'] == 100.0

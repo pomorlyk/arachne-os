@@ -5,6 +5,7 @@ from typing import Any, Literal, Optional
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from core.security import get_authenticated_account
 from swarm.red_blue_crucible import RedBlueCrucible
 
 crucible_router = APIRouter(prefix="/api/v1/crucible", tags=["crucible"])
@@ -36,6 +37,7 @@ class StressTestSkillPayload(BaseModel):
     max_generations: int = Field(default=3, ge=1, le=5)
     vulnerable_code: Optional[str] = None
     skill_title: Optional[str] = None
+    actor_user_id: Optional[str] = None
 
 
 class RedlinePenetrationPayload(BaseModel):
@@ -49,6 +51,8 @@ async def stress_test_and_heal_skill_endpoint(
     payload: StressTestSkillPayload, request: Request
 ) -> dict[str, Any]:
     rt, crucible = _get_crucible(request)
+    account = get_authenticated_account(request)
+    actor_uid = account.user_id if account is not None else payload.actor_user_id
     try:
         res = await crucible.stress_test_and_heal_skill(
             ball_id=payload.ball_id,
@@ -57,6 +61,7 @@ async def stress_test_and_heal_skill_endpoint(
             max_generations=payload.max_generations,
             vulnerable_code=payload.vulnerable_code,
             skill_title=payload.skill_title,
+            actor_user_id=actor_uid,
         )
         if rt is not None and hasattr(rt, "sync_persistence"):
             await rt.sync_persistence()

@@ -43,7 +43,7 @@ def verify_password(plain: str, stored: str) -> bool:
 from core.blackbox_vault import BlackBoxVault
 from core.containers import ContainerRegistry
 from core.particles import ParticleEngine
-from core.schemas import DualEmployeeProfile, RoleViewType, UnitSlot, utc_now_iso
+from core.schemas import DualEmployeeProfile, EmployeeViewA, RoleViewType, UnitSlot, utc_now_iso
 
 
 class AccountDirectoryEntry(BaseModel):
@@ -60,6 +60,20 @@ class AccountDirectoryEntry(BaseModel):
     mounted_ball_count: int = 0
     has_password: bool = True
     is_disabled: bool = False
+    leave_delegation: Optional[dict[str, Any]] = None
+
+
+def _public_leave_delegation(meta: dict[str, Any]) -> Optional[dict[str, Any]]:
+    leave = meta.get("_leave_delegation")
+    if not isinstance(leave, dict) or not leave.get("slot_id"):
+        return None
+    return {
+        "original_slot_id": str(leave.get("slot_id") or ""),
+        "standby_slot_id": str(leave.get("standby_slot_id") or ""),
+        "delegate_user_id": str(leave.get("delegate_user_id") or ""),
+        "original_title": str(leave.get("title") or ""),
+        "original_role_view": str(leave.get("role_view") or "employee"),
+    }
 
 
 class BallAccessRequestItem(BaseModel):
@@ -208,10 +222,17 @@ class AuthAndCustodyService:
         account_directory: dict[str, dict[str, Any]] | None = None,
         *,
         preserve_password_user_ids: set[str] | None = None,
+        preserve_session_token: Optional[str] = None,
+        preserve_user_id: Optional[str] = None,
     ) -> None:
-        """Revoke identity state; preserve explicitly selected active credentials only."""
+        """Revoke identity state; preserve explicitly selected active credentials and optional operator session."""
         active_ids = {p.user_id for p in self._containers.list_profiles()}
         preserve = (preserve_password_user_ids or set()) & active_ids
+        prior_session_uid = (
+            self._sessions.get(preserve_session_token)
+            if preserve_session_token
+            else None
+        )
         self._passwords = {uid: pw for uid, pw in self._passwords.items() if uid in preserve}
         self.invalidate_sessions()
         self._requests.clear()
@@ -219,6 +240,14 @@ class AuthAndCustodyService:
             uid: dict(meta) for uid, meta in (account_directory or {}).items() if uid in active_ids
         }
         self.sync_accounts_from_containers()
+        if preserve_session_token:
+            target_uid = preserve_user_id or prior_session_uid
+            if (
+                target_uid
+                and target_uid in active_ids
+                and not self.account_directory.get(target_uid, {}).get("_disabled")
+            ):
+                self._sessions[preserve_session_token] = target_uid
 
     def restore_identity_metadata(self, account_directory: dict[str, dict[str, Any]]) -> None:
         """Restore business metadata without reviving revoked or unknown identities."""
@@ -235,8 +264,13 @@ class AuthAndCustodyService:
         self._requests = {
             rid: item for rid, item in self._requests.items()
             if item.requester_id in active_ids and item.custodian_id in active_ids
-            and not restored[item.requester_id].get("_disabled")
-            and not restored[item.custodian_id].get("_disabled")
+            and (
+                item.status in ("APPROVED", "REJECTED")
+                or (
+                    not restored[item.requester_id].get("_disabled")
+                    and not restored[item.custodian_id].get("_disabled")
+                )
+            )
         }
         self.invalidate_sessions()
 
@@ -284,6 +318,7 @@ class AuthAndCustodyService:
                         meta.get("_disabled", False)
                         or "（已离岗交接）" in (prof.title or "")
                     ),
+                    leave_delegation=_public_leave_delegation(meta),
                 )
             )
         return entries
@@ -535,7 +570,7 @@ class AuthAndCustodyService:
         ball_id: str,
         grant_mode: Literal["LEASE_TTL", "PERMANENT"] = "LEASE_TTL",
         ttl_minutes: int = 120,
-        reason: str = "跨岗业务协同需要调用该权能球",
+        reason: str = "跨岗业务协同需要调用该能力模块",
     ) -> BallAccessRequestItem:
         prof = self._containers.get_profile(requester_id)
         ball = self._particles.get_ball(ball_id)
@@ -770,14 +805,16 @@ class AuthAndCustodyService:
                 }
             )
 
+        user_meta = self.account_directory.get(user_id, {})
         is_leader = bool(
-            self.account_directory.get(user_id, {}).get("is_custodian_leader", False)
+            user_meta.get("is_custodian_leader", False)
             or prof.role_view in ("leader", "manager", "boss")
         )
         return {
             "user_id": user_id,
             "slot_id": prof.slot_id,
             "is_custodian_leader": is_leader,
+            "leave_delegation": _public_leave_delegation(user_meta),
             "mounted_balls": mounted_balls,
             "requestable_balls": requestable_balls,
             "my_requests": my_requests,
@@ -811,27 +848,44 @@ class AuthAndCustodyService:
         target_slot_id: str,
         new_user_id: str,
         new_person_name: str,
-        handover_mode: Literal["LEAVE_DELEGATION", "RESIGN_HANDOVER"] = "RESIGN_HANDOVER",
+        handover_mode: Literal["LEAVE_DELEGATION", "TEMP_RELIEF", "RESIGN_HANDOVER"] = "RESIGN_HANDOVER",
         reason: str = "员工离岗/请假工位容器无缝交接",
         initial_password: Optional[str] = None,
     ) -> dict[str, Any]:
         """岗人分离核心事件：在不丢失岗位容器内全部权能球与借用契约的前提下，将工位无缝移交给接替员工。"""
-        self.assert_can_manage_target_slot(actor_user_id, target_slot_id)
-        actor_prof = self._containers.get_profile(actor_user_id)
-        is_authorized = (
-            self._is_exec_user(actor_user_id)
-            or bool(self.account_directory.get(actor_user_id, {}).get("is_custodian_leader", False))
-            or actor_prof.role_view in ("leader", "manager", "boss")
-        )
-        if not is_authorized:
-            raise PermissionError("仅分管领导、主管或总控有权执行工位换人/代班交接")
-
         slot = self._containers.get_slot(target_slot_id)
         old_uid = slot.occupant_id
         clean_new_uid = new_user_id.strip()
         clean_new_name = new_person_name.strip()
         if not clean_new_uid or not clean_new_name:
             raise ValueError("接替人员 user_id 与姓名不能为空")
+
+        returning_meta = dict(self.account_directory.get(clean_new_uid, {}))
+        leave = returning_meta.get("_leave_delegation", {})
+        is_self_leave_return = False
+        if (
+            actor_user_id == clean_new_uid
+            and clean_new_uid != old_uid
+            and clean_new_uid in self._containers._profiles
+            and isinstance(leave, dict)
+            and leave.get("slot_id") == slot.slot_id
+            and leave.get("delegate_user_id") == old_uid
+            and not returning_meta.get("_disabled")
+        ):
+            candidate = self._containers.get_profile(clean_new_uid)
+            if leave.get("standby_slot_id") == candidate.slot_id:
+                is_self_leave_return = True
+
+        actor_prof = self._containers.get_profile(actor_user_id)
+        if not is_self_leave_return:
+            self.assert_can_manage_target_slot(actor_user_id, target_slot_id)
+            is_authorized = (
+                self._is_exec_user(actor_user_id)
+                or bool(self.account_directory.get(actor_user_id, {}).get("is_custodian_leader", False))
+                or actor_prof.role_view in ("leader", "manager", "boss")
+            )
+            if not is_authorized:
+                raise PermissionError("仅分管领导、主管或总控有权执行工位换人/代班交接")
 
         old_prof = (
             self._containers.get_profile(old_uid)
@@ -846,8 +900,6 @@ class AuthAndCustodyService:
         )
         old_meta = dict(self.account_directory.get(old_uid, {}))
         returning_prof = None
-        returning_meta = dict(self.account_directory.get(clean_new_uid, {}))
-        leave = returning_meta.get("_leave_delegation", {})
         returning_standby_sid = None
         if clean_new_uid != old_uid and clean_new_uid in self._containers._profiles:
             candidate = self._containers.get_profile(clean_new_uid)
@@ -885,7 +937,15 @@ class AuthAndCustodyService:
             )
             old_prof.slot_id = standby_sid
             displaced_meta = self.account_directory.setdefault(old_uid, {})
-            if handover_mode == "LEAVE_DELEGATION":
+            if returning_prof is None and handover_mode in ("LEAVE_DELEGATION", "TEMP_RELIEF"):
+                for holder_uid, holder_meta in self.account_directory.items():
+                    if holder_uid in (old_uid, clean_new_uid) or not isinstance(holder_meta, dict):
+                        continue
+                    if holder_meta.get("_disabled"):
+                        continue
+                    existing_leave = holder_meta.get("_leave_delegation")
+                    if isinstance(existing_leave, dict) and existing_leave.get("slot_id") == slot.slot_id:
+                        existing_leave["delegate_user_id"] = clean_new_uid
                 displaced_meta["_leave_delegation"] = {
                     "slot_id": slot.slot_id, "standby_slot_id": standby_sid,
                     "delegate_user_id": clean_new_uid, "title": inherited_title,
@@ -897,16 +957,27 @@ class AuthAndCustodyService:
             # Authority belongs to the occupied business post, not its isolation slot.
             old_prof.role_view = "employee"
             displaced_meta["is_custodian_leader"] = False
-            status_suffix = "（休假代班中）" if handover_mode == "LEAVE_DELEGATION" else "（已离岗交接）"
+            retiring_on_return = returning_prof is not None
+            status_suffix = (
+                "（已离岗交接）"
+                if handover_mode == "RESIGN_HANDOVER" or retiring_on_return
+                else "（休假代班中）"
+                if handover_mode == "LEAVE_DELEGATION"
+                else "（临时顶班中）"
+            )
             if status_suffix not in old_prof.title:
                 old_prof.title = f"{old_prof.title}{status_suffix}"
-            if handover_mode == "RESIGN_HANDOVER":
+            if handover_mode == "RESIGN_HANDOVER" or retiring_on_return:
                 self.account_directory.setdefault(old_uid, {})["_disabled"] = True
                 stale_tokens = [tok for tok, u in self._sessions.items() if u == old_uid]
                 for tok in stale_tokens:
                     self._sessions.pop(tok, None)
 
-        clean_title = inherited_title.replace("（已离岗交接）", "").replace("（休假代班中）", "")
+        clean_title = (
+            inherited_title.replace("（已离岗交接）", "")
+            .replace("（休假代班中）", "")
+            .replace("（临时顶班中）", "")
+        )
         new_prof = returning_prof or (old_prof if clean_new_uid == old_uid else None)
         if new_prof is not None:
             new_prof.name = clean_new_name
@@ -920,7 +991,7 @@ class AuthAndCustodyService:
                 title=clean_title,
                 role_view=inherited_role,
                 slot_id=slot.slot_id,
-                employee_view=old_prof.employee_view.model_copy(deep=True) if old_prof else {},
+                employee_view=EmployeeViewA(),
             )
         self._containers.register_profile(new_prof)
         if returning_standby_sid is not None:

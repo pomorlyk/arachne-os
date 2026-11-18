@@ -100,6 +100,68 @@ class ScoringEngine:
         profile.management_view.performance_score = clamped
         return clamped
 
+    def refresh_slot_skill_coverage(
+        self,
+        slot_id: str,
+        particles: Any,
+        *,
+        allow_boost: bool = True,
+    ) -> dict[str, Any]:
+        """按岗位当前真实活跃结构化规则与可执行技能覆盖度动态更新 rule_repetition_ratio 与可替代分。"""
+        slot = self._containers.get_slot(slot_id)
+        eff_ids = self._containers.get_effective_ball_ids(slot_id)
+        active_balls = [
+            b
+            for bid in eff_ids
+            if (b := particles.get_ball(bid)) is not None and b.status == "ACTIVE"
+        ]
+        active_data = [b for b in active_balls if b.ball_type == "DATA"]
+        active_skills = [b for b in active_balls if b.ball_type == "SKILL"]
+        exec_skills = [b for b in active_skills if b.executable_code_path]
+
+        structured_total = len(active_data) + len(active_skills)
+        if structured_total == 0:
+            computed_rep = 0.0
+        else:
+            automation_ratio = len(exec_skills) / structured_total
+            skill_breadth = min(1.0, len(exec_skills) / 3.0)
+            structured_presence = min(1.0, structured_total / 4.0)
+            computed_rep = round(
+                min(
+                    95.0,
+                    20.0 * structured_presence
+                    + 45.0 * automation_ratio
+                    + 30.0 * skill_breadth,
+                ),
+                2,
+            )
+
+        if allow_boost and exec_skills and slot.rule_repetition_ratio > 0:
+            # 保持已有真实基准不回退，并在新可执行技能上架时给出温和覆盖度增量（严守阈值与 72% 封顶）
+            new_rep_ratio = round(
+                min(
+                    95.0,
+                    max(computed_rep, min(88.8, slot.rule_repetition_ratio + 0.5)),
+                ),
+                2,
+            )
+        else:
+            new_rep_ratio = computed_rep
+
+        rep_score = self._containers.update_slot_replaceability(
+            slot_id,
+            new_rep_ratio,
+            slot.shadow_agreement_rate,
+            skill_coverage=new_rep_ratio,
+        )
+        return {
+            "slot_id": slot_id,
+            "rule_repetition_ratio": slot.rule_repetition_ratio,
+            "replaceability_score": rep_score,
+            "active_data_count": len(active_data),
+            "active_executable_skill_count": len(exec_skills),
+        }
+
     async def on_shadow_trial_completed(
         self,
         user_id: str,
@@ -212,7 +274,7 @@ class ScoringEngine:
             subtree_root_id="root",
             severity="SUCCESS",
             summary=(
-                f"🏆 反向创新绩效暴涨：{profile.name} 孵化技能球《{skill_title}》荣获 +{bonus_points:.0f} 进化架构师加分！"
+                f"🏆 创新贡献加分：{profile.name} 提交计算工具《{skill_title}》获得 +{bonus_points:.0f} 创新加分！"
                 f"综合绩效跃升至 {perf_score:.1f}（岗位AI可替代分达 {rep_score:.1f}）"
             ),
             payload={

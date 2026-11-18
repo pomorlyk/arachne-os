@@ -435,3 +435,38 @@ def test_connector_public_projection_omits_signing_secret(tmp_path: Path) -> Non
     assert public[0]["slot_id"] == "SLOT_FINANCE_BOX"
     assert "private-override" not in str(public)
     assert "hmac_secret_override" not in public[0]
+
+
+
+@pytest.mark.asyncio
+async def test_runtime_transaction_rollback_appends_worm_rollback_seal(tmp_path: Path) -> None:
+    from config import ArachneSettings
+    from surfaces.api_routes import create_arachne_runtime
+
+    settings = ArachneSettings(
+        _env_file=None,
+        llm_api_key="",
+        enforce_bearer_auth=False,
+        sqlite_db_url=f"sqlite+aiosqlite:///{(tmp_path / 'm25_worm_rb.db').as_posix()}",
+        vault_storage_dir=tmp_path / "vault",
+        sandbox_workspace_dir=tmp_path / "sandbox",
+    )
+    rt = await create_arachne_runtime(settings)
+    try:
+        before_count = len(rt.vault.read_records())
+        with pytest.raises(RuntimeError, match="forced_tx_abort"):
+            async with rt.mutation_scope():
+                rt.vault.append_event(
+                    event_kind="HALF_WRITTEN_EVENT",
+                    subtree_root_id="SUBTREE_TEST",
+                    actor_slot_id="SLOT_FOLLOWUP_01",
+                    payload={"step": "partial"},
+                )
+                raise RuntimeError("forced_tx_abort")
+
+        records = rt.vault.read_records()
+        assert len(records) >= before_count + 2
+        assert any(r.event_kind == "TRANSACTION_ROLLED_BACK" for r in records)
+        assert rt.vault.verify_chain_integrity().intact is True
+    finally:
+        await rt.close()

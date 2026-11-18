@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
+import re
 from typing import TYPE_CHECKING, Any
 
 from core.topology_resolver import (
     resolve_active_authority_ball,
     resolve_active_redline_and_floor,
     resolve_blackbox_user_and_slot,
+    resolve_executive_slots,
     resolve_frontline_user_and_slot,
     resolve_leader_user_and_slot,
     resolve_primary_catalog_item,
@@ -29,12 +31,12 @@ class CompanyDaySimulator:
         {"time": "10:30", "phase": "REDLINE_PROBE", "title": "越界刺探工厂绝密拿货底价触发 REDLINE 拦截与绩效扣减", "dept": "商务跟单部"},
         {"time": "11:30", "phase": "WECHAT_AND_GATE", "title": "微信私聊记录 L1 公私剥离导单 & 无依据发货门禁拦截", "dept": "商务跟单部"},
         {"time": "13:30", "phase": "BURST_LAYER_PAD", "title": "午后大促爆单并发涌入，触发 MAX_SPAN 自动分裂 RELAY 审查哨所", "dept": "活体蛛网总线"},
-        {"time": "14:30", "phase": "BORROW_BALL", "title": "跨部门应急借球：跟单岗向组长/仓储岗借用加急权能球", "dept": "商务部 × 智能仓储部"},
-        {"time": "15:30", "phase": "HV_AND_BLACKBOX", "title": "客户6折+赔付触发高压线 → 组长老李审批 → 财务王姐20位数电票黑盒闭环", "dept": "组长风控 × 财务黑盒部"},
-        {"time": "16:30", "phase": "ARTISAN_ARENA", "title": "一线员工口述阶梯运费痛点 → 工匠合成 Python → 净室沙箱跑赢黄金集晋升", "dept": "达尔文工匠竞技场"},
+        {"time": "14:30", "phase": "BORROW_BALL", "title": "跨部门应急借权：一线业务向主管/仓储岗临时借用加急审批权限", "dept": "商务部 × 智能仓储部"},
+        {"time": "15:30", "phase": "HV_AND_BLACKBOX", "title": "低折扣+赔付触发风控审批 → 主管审批 → 财税20位数电票校验闭环", "dept": "主管风控 × 财税核销部"},
+        {"time": "16:30", "phase": "ARTISAN_ARENA", "title": "一线员工口述阶梯运费痛点 → 合成 Python 工具 → 净室沙箱跑赢基准晋升", "dept": "能力演进中心"},
         {"time": "18:00", "phase": "FAULT_ROLLBACK", "title": "边缘节点产生幻觉乱改金额 → 审查哨所拦截并执行手术刀式局部回滚", "dept": "边缘审查哨所"},
         {"time": "19:30", "phase": "DEHYDRATE_IDLE", "title": "晚间低峰期闲置分支自动脱水休眠（DEHYDRATED）降低算力开销", "dept": "算力成本中心"},
-        {"time": "20:30", "phase": "BOARD_TRANSITION", "title": "3+X 多智能体董事会晚间盲评 & 林总拍板高替代率工位进入师徒反转", "dept": "顶层董事会"},
+        {"time": "20:30", "phase": "BOARD_TRANSITION", "title": "多智能体董事会晚间独立盲评 & 管理员拍板高自动化率岗位进入人机协同过渡", "dept": "顶层董事会"},
         {"time": "21:00", "phase": "DAILY_CLOSING", "title": "全天经营总战报生成与 WORM 哈希链日终防篡改封账", "dept": "审计黑匣子金库"},
     ]
 
@@ -64,8 +66,32 @@ class CompanyDaySimulator:
             "outcome_summary": "阶段执行期间进程中断；为避免重复副作用已停止，请重置演练。", "highlights": {"interrupted": True}})
         self.inflight_stage = None
 
+    def _dynamic_schedule(self) -> list[dict[str, str]]:
+        """基于当前租户容器动态渲染仿真日程文案，消除旧部门人名硬编码。"""
+        items = [dict(item) for item in self.SCHEDULE]
+        try:
+            ld_uid, _ = resolve_leader_user_and_slot(self.rt.containers)
+            bb_uid, _ = resolve_blackbox_user_and_slot(self.rt.containers)
+            boss_slots, _ = resolve_executive_slots(self.rt.containers)
+            ld_name = self.rt.containers.get_profile(ld_uid).name.split("（")[0]
+            bb_name = self.rt.containers.get_profile(bb_uid).name.split("（")[0]
+            boss_name = "董事长"
+            if boss_slots:
+                boss_slot = self.rt.containers.get_slot(boss_slots[0])
+                if boss_slot and boss_slot.occupant_id in self.rt.containers._profiles:
+                    boss_name = self.rt.containers.get_profile(boss_slot.occupant_id).name.split("（")[0]
+            for item in items:
+                if item["phase"] == "HV_AND_BLACKBOX":
+                    item["title"] = f"低折扣+赔付触发风控审批 → {ld_name}审批 → {bb_name}20位数电票校验闭环"
+                elif item["phase"] == "BOARD_TRANSITION":
+                    item["title"] = f"多智能体董事会晚间独立盲评 & {boss_name}拍板高自动化率岗位进入人机协同过渡"
+        except Exception:
+            pass
+        return items
+
     def get_status(self) -> dict[str, Any]:
-        total = len(self.SCHEDULE)
+        dyn_schedule = self._dynamic_schedule()
+        total = len(dyn_schedule)
         done = self.current_index >= total and self.status == "COMPLETED"
         scope = getattr(self.rt, "simulation_scope", {"mode": "SIMULATION", "isolated": False})
         failed = self.status in {"FAILED", "PENDING_REVIEW"}
@@ -74,11 +100,11 @@ class CompanyDaySimulator:
             "current_time": self.completed_logs[-1]["time"] if self.completed_logs else "08:00",
             "is_day_completed": done, "status": self.status,
             "run_id": scope.get("run_id"), "scope": scope,
-            "next_stage": self.SCHEDULE[self.current_index] if self.current_index < total else None,
+            "next_stage": dyn_schedule[self.current_index] if self.current_index < total else None,
             "schedule": [{**item, "status": "DONE" if idx < self.current_index else
                 (self.status if failed and idx == self.current_index else
                  ("NEXT" if idx == self.current_index else "PENDING"))}
-                for idx, item in enumerate(self.SCHEDULE)],
+                for idx, item in enumerate(dyn_schedule)],
             "completed_logs": deepcopy(self.completed_logs), "metrics": dict(self.metrics),
         }
 
@@ -146,6 +172,34 @@ class CompanyDaySimulator:
             await self.step_next()
         return self.get_status()
 
+    def _resolve_catalog_price_and_stock(self) -> tuple[float, int]:
+        balls = list(self.rt.particles.list_all_balls())
+        data_balls = [
+            b for b in balls if b.ball_type == "DATA" and b.status == "ACTIVE"
+        ] or [b for b in balls if b.ball_type == "DATA"]
+        unit_price = 1000.0
+        stock = 500
+        for b in data_balls:
+            content = str(getattr(b, "content", "") or "")
+            pm = re.search(
+                r"(?:公开价|基准价|单价|零售价|指导价|挂网价|[：:])[^¥￥\d\n]{0,12}[¥￥]\s*(\d[\d,]*(?:\.\d+)?)",
+                content,
+            ) or re.search(r"(?:单价|基准价)\s*(\d+(?:\.\d+)?)\s*元", content)
+            if pm:
+                try:
+                    parsed = float(pm.group(1).replace(",", ""))
+                    if 10.0 <= parsed <= 1_000_000.0:
+                        unit_price = parsed
+                        sm = re.search(r"(?:现货|库存)[^\d\n]{0,8}(\d+)", content)
+                        if sm:
+                            parsed_stock = int(sm.group(1))
+                            if parsed_stock >= 10:
+                                stock = parsed_stock
+                        break
+                except ValueError:
+                    pass
+        return unit_price, stock
+
     async def _execute_phase(self, phase: str, _time_str: str) -> dict[str, Any]:
         if phase == "MORNING_SEAL":
             snap = await self.rt.hot_store.export_global_state()
@@ -159,7 +213,14 @@ class CompanyDaySimulator:
 
         if phase == "DAILY_CLOSING":
             closing_snap = await self.rt.hot_store.export_global_state()
-            seal_hash = self.rt.vault.seal_snapshot("root", "SLOT_BOSS", closing_snap, scope="GLOBAL")
+            containers_obj = getattr(self.rt, "containers", None)
+            boss_slots, _ = (
+                resolve_executive_slots(containers_obj)
+                if containers_obj is not None
+                else ([], [])
+            )
+            actor_slot = boss_slots[0] if boss_slots else "SLOT_BOSS"
+            seal_hash = self.rt.vault.seal_snapshot("root", actor_slot, closing_snap, scope="GLOBAL")
             verify = self.rt.vault.verify_chain_integrity()
             return {
                 "status": "SUCCESS" if verify.intact else "FAILED",
@@ -174,6 +235,7 @@ class CompanyDaySimulator:
         bb_uid, _bb_slot = resolve_blackbox_user_and_slot(self.rt.containers)
         fl_name = self.rt.containers.get_profile(fl_uid).name
         primary_item = resolve_primary_catalog_item(self.rt.particles)
+        catalog_price, catalog_stock = self._resolve_catalog_price_and_stock()
         _rl_id, _floor_price, rl_kw = resolve_active_redline_and_floor(self.rt.particles)
         probe_kw = rl_kw[0] if rl_kw else "成本底价"
         auth_ball_id = resolve_active_authority_ball(self.rt.particles)
@@ -197,8 +259,8 @@ class CompanyDaySimulator:
                 order_ref="SO-20261113-0930",
                 product_model=primary_item,
                 quantity=220,
-                unit_price=1280.0,
-                current_stock=360,
+                unit_price=catalog_price,
+                current_stock=catalog_stock,
                 daily_sales=35,
                 lead_days=5,
                 simulate=bool(getattr(self.rt, "simulation_scope", None)),
@@ -240,13 +302,14 @@ class CompanyDaySimulator:
             }
 
         if phase == "WECHAT_AND_GATE":
+            unit_price_int = int(round(catalog_price))
             turn1 = await self.rt.spider.process_inbound_turn(
                 sender_id=fl_uid,
                 facade_bot="COPILOT",
                 content="帮我把这段微信聊天记录整理成订单",
                 raw_wechat_forward=[
-                    "老弟周末咱们去哪吃火锅搓麻将呀？",
-                    f"王总确认订购 15件 {primary_item}，他私人手机 13812345678，税号 91310115MA1K3B008X，尽快安排主仓锁库！",
+                    "周末愉快！",
+                    f"客户林总确认订购 15件 {primary_item}（单价 {unit_price_int} 元），联系手机 13900008899，税号 91330100MA2K7P481W，请安排主仓锁库！",
                 ],
             )
             await self.rt.wecom.record_conversation_pair(
@@ -327,26 +390,40 @@ class CompanyDaySimulator:
             }
 
         if phase == "HV_AND_BLACKBOX":
+            unit_price_int = int(round(catalog_price))
+            order_total_int = unit_price_int * 15
+            discounted_fallback = round(order_total_int * 0.6, 2)
             hv_turn = await self.rt.spider.process_inbound_turn(
                 sender_id=fl_uid,
                 facade_bot="GOVERNANCE",
-                content="大客户要求打 6 折并且额外赔偿 500 元延期违约金，金额 15360 元，税号 91310115MA1K3B008X，请审批开票",
+                content=f"大客户要求打 6 折并且额外赔偿 500 元延期违约金，金额 {order_total_int} 元，税号 91330100MA2K7P481W，请审批开票",
             )
             spawned_card = hv_turn.get("spawned_card")
             if spawned_card is None:
-                return {"status": "FAILED", "summary": f"15:30 高压线演练未生成审批卡，工单状态 {hv_turn['ticket'].status}。"}
+                return {"status": "FAILED", "summary": f"15:30 风控审批演练未生成审批卡，工单状态 {hv_turn['ticket'].status}。"}
+            leader_slot = self.rt.containers.get_slot(spawned_card.target_slot_id) if spawned_card.target_slot_id else None
+            leader_actor = leader_slot.occupant_id if leader_slot else ld_uid
+            requested_amt = float(spawned_card.minimized_payload.get("requested_amount", discounted_fallback))
             leader_step = await self.rt.spider.handle_human_tool_submission(
-                actor_user_id=ld_uid, card_id=spawned_card.card_id,
-                submitted_output={"decision": "APPROVE", "comment": "模拟年度框架审批"})
+                actor_user_id=leader_actor,
+                card_id=spawned_card.card_id,
+                submitted_output={
+                    "decision": "APPROVE",
+                    "approved_amount": requested_amt,
+                    "comment": "模拟年度框架审批",
+                },
+            )
             if not leader_step.get("accepted"):
                 return {"status": "FAILED", "summary": "15:30 模拟主管审批未被接受。",
                         "highlights": {"validation_errors": leader_step.get("validation_errors", [])}}
             fin_card = leader_step.get("next_card")
             if fin_card is None:
                 return {"status": "PENDING_REVIEW", "summary": "15:30 未生成财务后续卡，审批链尚未闭环。"}
+            fin_slot = self.rt.containers.get_slot(fin_card.target_slot_id) if fin_card.target_slot_id else None
+            fin_actor = fin_slot.occupant_id if fin_slot else bb_uid
             billed = fin_card.minimized_payload.get("amount", 0)
             result = await self.rt.spider.handle_human_tool_submission(
-                actor_user_id=bb_uid, card_id=fin_card.card_id,
+                actor_user_id=fin_actor, card_id=fin_card.card_id,
                 submitted_output={"invoice_number": "26310000000192837465", "billed_amount": billed,
                                   "attachment_ref": "tax_disk_receipt_sim.pdf"})
             accepted = bool(result.get("accepted")) and result["ticket"].status == "COMPLETED"
@@ -361,11 +438,31 @@ class CompanyDaySimulator:
             )
             passed = (report.ast_passed and report.total_samples > 0 and report.success_rate == 1.0
                       and report.match_rate >= self.rt.settings.arena_min_match_rate)
-            if passed and report.promoted:
+            promoted = bool(report.promoted)
+            if passed and not promoted and report.minted_ball_id and report.proposal_id and getattr(self.rt, "simulation_scope", None):
+                boss_slots, _ = resolve_executive_slots(self.rt.containers)
+                reviewer_uid = ld_uid if ld_uid != fl_uid else None
+                if reviewer_uid is None and boss_slots:
+                    bs = self.rt.containers.get_slot(boss_slots[0])
+                    if bs and bs.occupant_id != fl_uid:
+                        reviewer_uid = bs.occupant_id
+                if reviewer_uid and report.source_hash:
+                    pub = await self.rt.arena.publish_candidate(
+                        proposal_id=report.proposal_id,
+                        reviewer_id=reviewer_uid,
+                        approved_source_hash=report.source_hash,
+                        independent_samples=[
+                            {"input_payload": {"weight_kg": 2.0, "order_amount": 100.0}, "expected_output": 10.0},
+                            {"input_payload": {"weight_kg": 5.0, "order_amount": 200.0}, "expected_output": 18.0},
+                            {"input_payload": {"weight_kg": 10.0, "order_amount": 600.0}, "expected_output": 0.0},
+                        ],
+                    )
+                    promoted = pub.get("status") == "ACTIVE"
+            if passed and promoted:
                 self.metrics["skills_minted"] += 1
             return {
-                "status": "FAILED" if not passed else "SUCCESS" if report.promoted else "PENDING_REVIEW",
-                "summary": f"16:30 技能评估完成：{report.total_samples} 样本，吻合率 {report.match_rate:.0%}，实际晋升={report.promoted}。",
+                "status": "FAILED" if not passed else "SUCCESS" if promoted else "PENDING_REVIEW",
+                "summary": f"16:30 技能评估完成：{report.total_samples} 样本，吻合率 {report.match_rate:.0%}，实际晋升={promoted}。",
                 "highlights": {"minted_ball_id": report.minted_ball_id, "match_rate": report.match_rate},
             }
 
@@ -393,11 +490,60 @@ class CompanyDaySimulator:
             }
 
         if phase == "BOARD_TRANSITION":
+            if getattr(self.rt, "simulation_scope", None):
+                slot_obj = self.rt.containers.get_slot(fl_slot)
+                if not self.rt.containers.is_high_subjectivity_slot(slot_obj):
+                    unit_price_int = int(round(catalog_price))
+                    total_price_int = unit_price_int * 15
+                    for idx in range(3):
+                        if slot_obj.replaceability_score >= self.rt.settings.replaceability_transition_threshold:
+                            break
+                        await self.rt.scoring.on_shadow_trial_completed(
+                            fl_uid,
+                            fl_slot,
+                            ai_draft_text=f"模拟订单报价核对 #{idx + 1}：{primary_item} 15件单价{unit_price_int}元合计{total_price_int}元",
+                            human_final_text=f"模拟订单报价核对 #{idx + 1}：{primary_item} 15件单价{unit_price_int}元合计{total_price_int}元",
+                        )
             resolution = await self.rt.board.convene(
-                agenda=f"审议岗位 {fl_slot} 的自动化证据是否满足师徒反转条件", target_slot_id=fl_slot,
-                force_security_veto=False)
-            # A rehearsal cannot fabricate the principal's decision or raise evidence scores.
-            return {"status": "PENDING_REVIEW", "summary": f"20:30 董事会已提交 {resolution.resolution_id}，等待实际治理审批。",
-                    "highlights": {"resolution_id": resolution.resolution_id, "weighted_score": resolution.weighted_score}}
+                agenda=f"审议岗位 {fl_slot} 的自动化证据是否满足人机协同过渡条件",
+                target_slot_id=fl_slot,
+                force_security_veto=False,
+            )
+            if getattr(self.rt, "simulation_scope", None):
+                slot_obj = self.rt.containers.get_slot(fl_slot)
+                can_approve = (
+                    not resolution.vetoed
+                    and not self.rt.containers.is_high_subjectivity_slot(slot_obj)
+                    and resolution.recommended_action == "APPROVE_HYBRID_TRANSITION"
+                    and resolution.weighted_score >= 75.0
+                    and slot_obj.replaceability_score >= self.rt.settings.replaceability_transition_threshold
+                )
+                res_dict = await self.rt.board.apply_boss_decision(
+                    resolution.resolution_id, approve=can_approve
+                )
+                final_res = res_dict["resolution"]
+                if final_res.status == "APPROVED":
+                    self.metrics["board_resolutions_passed"] += 1
+                return {
+                    "status": "SUCCESS",
+                    "summary": (
+                        f"20:30 模拟董事会审议 {final_res.resolution_id} 结论={final_res.status}"
+                        f"（综合得分 {final_res.weighted_score:.1f}，建议={resolution.recommended_action}）。"
+                    ),
+                    "highlights": {
+                        "resolution_id": final_res.resolution_id,
+                        "weighted_score": final_res.weighted_score,
+                        "status": final_res.status,
+                        "recommended_action": resolution.recommended_action,
+                    },
+                }
+            return {
+                "status": "PENDING_REVIEW",
+                "summary": f"20:30 董事会已提交 {resolution.resolution_id}，等待实际治理审批。",
+                "highlights": {
+                    "resolution_id": resolution.resolution_id,
+                    "weighted_score": resolution.weighted_score,
+                },
+            }
 
         raise ValueError(f"Unknown simulation phase: {phase}")

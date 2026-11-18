@@ -254,18 +254,25 @@ def test_handover_initial_password_and_dynamic_pipeline_presets(
                 == 200
             )
 
-        # 非家具企业调用流水线预设：不得包含 CHAIR-PRO-A1 且保持 SKU-STD-01；未传源球时按 M17 契约拒绝合成，传真实 ACTIVE 源球可正常合成
+        # 非家具企业调用流水线预设：不得包含 CHAIR-PRO-A1 且保持 SKU-STD-01；动态映射当前企业 ACTIVE 球，未知 preset_id 仍拒绝
         presets_res = client.get("/api/v1/pipelines/presets", headers=boss_headers)
         assert presets_res.status_code == 200
         assert "CHAIR-PRO-A1" not in presets_res.text
         assert "SKU-STD-01" in presets_res.text
 
-        unpaired_compose = client.post(
+        unknown_preset = client.post(
+            "/api/v1/pipelines/compose",
+            json={"preset_id": "non_existent_preset_id"},
+            headers=boss_headers,
+        )
+        assert unknown_preset.status_code == 400
+
+        dynamic_compose = client.post(
             "/api/v1/pipelines/compose",
             json={"preset_id": "pipe_end_to_end_order_profit"},
             headers=boss_headers,
         )
-        assert unpaired_compose.status_code == 400
+        assert dynamic_compose.status_code == 200, dynamic_compose.text
 
         active_ids = [
             b.ball_id

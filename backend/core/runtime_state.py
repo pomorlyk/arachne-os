@@ -76,6 +76,22 @@ def restore_modules(runtime: Any, states: dict[str, Any]) -> None:
                 module._crystals_by_slot.setdefault(crystal.slot_id, []).append(crystal)
 
 
+def export_extension_state(runtime: Any) -> dict[str, Any]:
+    """Export only dynamic extension state not already persisted in dedicated ORM tables."""
+    return {
+        "schema_version": 2,
+        "messages": {
+            uid: [m.model_dump(mode="json") for m in items]
+            for uid, items in runtime.wecom._messages_by_user.items()
+        },
+        "wecom_state": runtime.wecom.export_state()
+        if hasattr(runtime.wecom, "export_state")
+        else {},
+        "shadow_reviews": deepcopy(getattr(runtime, "shadow_reviews", {})),
+        "modules": export_modules(runtime),
+    }
+
+
 def export_runtime_state(runtime: Any) -> dict[str, Any]:
     records = []
     for item in runtime.particles.export_balls_with_source(
@@ -104,15 +120,7 @@ def export_runtime_state(runtime: Any) -> dict[str, Any]:
         else {},
         "human_tools_state": runtime.human_tools.export_state(),
         "connector_state": connector_state,
-        "messages": {
-            uid: [m.model_dump(mode="json") for m in items]
-            for uid, items in runtime.wecom._messages_by_user.items()
-        },
-        "wecom_state": runtime.wecom.export_state()
-        if hasattr(runtime.wecom, "export_state")
-        else {},
-        "shadow_reviews": deepcopy(getattr(runtime, "shadow_reviews", {})),
-        "modules": export_modules(runtime),
+        **{k: v for k, v in export_extension_state(runtime).items() if k != "schema_version"},
     }
 
 
@@ -120,103 +128,110 @@ async def restore_runtime_state(
     runtime: Any, payload: dict[str, Any], preserve_security: bool
 ) -> None:
     source = deepcopy(payload)
-    current_profiles = {p.user_id: p for p in runtime.containers.list_profiles()}
-    records = source.get("capability_balls", [])
-    runtime.particles._balls.clear()
-    runtime.particles._vectors.clear()
-    sandbox = Path(runtime.settings.sandbox_workspace_dir)
-    sandbox.mkdir(parents=True, exist_ok=True)
-    if "script_files" in source:
-        original_scripts = source["script_files"]
-        for existing in sandbox.rglob("*.py"):
-            relative = existing.relative_to(sandbox)
-            if (
-                "simulations" not in relative.parts
-                and str(relative) not in original_scripts
-            ):
-                existing.unlink()
-        for relative, content in original_scripts.items():
-            target = sandbox / relative
-            if not target.resolve().is_relative_to(sandbox.resolve()):
-                raise ValueError("运行恢复脚本路径超出沙箱")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
-    for record in records:
-        code = record.pop("source_code", "") or record.pop("executable_code_source", "")
-        if record.get("executable_code_path"):
-            filename = Path(record["executable_code_path"]).name
-            record["executable_code_path"] = filename
-            if code:
-                (sandbox / filename).write_text(code, encoding="utf-8")
-        runtime.particles.register_ball(CapabilityBall(**record), record_to_vault=False)
-    restored_profiles = [DualEmployeeProfile(**p) for p in source.get("profiles", [])]
-    if preserve_security:
-        for profile in restored_profiles:
-            current = current_profiles.get(profile.user_id)
-            if current is not None:
-                profile.role_view = current.role_view
-                profile.title = current.title
-    runtime.containers.load_persisted_containers(
-        [UnitSlot(**s) for s in source.get("unit_slots", [])],
-        restored_profiles,
-    )
-    runtime.containers.clear_slot_aliases()
-    runtime.containers.register_slot_aliases(source.get("slot_aliases", {}))
-    if runtime.cave_explorer:
-        runtime.cave_explorer.restore_meta_state(source.get("cave_meta", {}))
-    runtime.human_tools.restore_state(
-        source.get("human_tools_state", {"contracts": [], "cards": []})
-    )
-    if runtime.connectors:
-        connector_state = source.get(
-            "private_connector_state", source.get("connector_state", {"bindings": []})
+    has_core_snapshot = "capability_balls" in source or "unit_slots" in source or "profiles" in source
+    if has_core_snapshot:
+        current_profiles = {p.user_id: p for p in runtime.containers.list_profiles()}
+        records = source.get("capability_balls", [])
+        runtime.particles._balls.clear()
+        runtime.particles._vectors.clear()
+        sandbox = Path(runtime.settings.sandbox_workspace_dir)
+        sandbox.mkdir(parents=True, exist_ok=True)
+        if "script_files" in source:
+            original_scripts = source["script_files"]
+            for existing in sandbox.rglob("*.py"):
+                relative = existing.relative_to(sandbox)
+                if (
+                    "simulations" not in relative.parts
+                    and str(relative) not in original_scripts
+                ):
+                    existing.unlink()
+            for relative, content in original_scripts.items():
+                target = sandbox / relative
+                if not target.resolve().is_relative_to(sandbox.resolve()):
+                    raise ValueError("运行恢复脚本路径超出沙箱")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+        for record in records:
+            code = record.pop("source_code", "") or record.pop("executable_code_source", "")
+            if record.get("executable_code_path"):
+                filename = Path(record["executable_code_path"]).name
+                record["executable_code_path"] = filename
+                if code:
+                    (sandbox / filename).write_text(code, encoding="utf-8")
+            runtime.particles.register_ball(CapabilityBall(**record), record_to_vault=False)
+        restored_profiles = [DualEmployeeProfile(**p) for p in source.get("profiles", [])]
+        if preserve_security:
+            for profile in restored_profiles:
+                current = current_profiles.get(profile.user_id)
+                if current is not None:
+                    profile.role_view = current.role_view
+                    profile.title = current.title
+        runtime.containers.load_persisted_containers(
+            [UnitSlot(**s) for s in source.get("unit_slots", [])],
+            restored_profiles,
         )
-        if "private_connector_state" not in source:
-            current_bindings = {
-                (b.slot_id, b.connector_type, b.endpoint_url): b.hmac_secret_override
-                for b in runtime.connectors.list_bindings()
-            }
-            for binding in connector_state.get("bindings", []):
-                binding["hmac_secret_override"] = current_bindings.get(
-                    (
-                        binding["slot_id"],
-                        binding["connector_type"],
-                        binding.get("endpoint_url", ""),
-                    ),
-                    "",
-                )
-        runtime.connectors.restore_state(connector_state)
-    runtime.wecom._messages_by_user = {
-        uid: [ChatMessageItem(**m) for m in items]
-        for uid, items in source.get("messages", {}).items()
-    }
+        runtime.containers.clear_slot_aliases()
+        runtime.containers.register_slot_aliases(source.get("slot_aliases", {}))
+        if runtime.cave_explorer:
+            runtime.cave_explorer.restore_meta_state(source.get("cave_meta", {}))
+        runtime.human_tools.restore_state(
+            source.get("human_tools_state", {"contracts": [], "cards": []})
+        )
+        if runtime.connectors:
+            connector_state = source.get(
+                "private_connector_state", source.get("connector_state", {"bindings": []})
+            )
+            if "private_connector_state" not in source:
+                current_bindings = {
+                    (b.slot_id, b.connector_type, b.endpoint_url): b.hmac_secret_override
+                    for b in runtime.connectors.list_bindings()
+                }
+                for binding in connector_state.get("bindings", []):
+                    binding["hmac_secret_override"] = current_bindings.get(
+                        (
+                            binding["slot_id"],
+                            binding["connector_type"],
+                            binding.get("endpoint_url", ""),
+                        ),
+                        "",
+                    )
+            runtime.connectors.restore_state(connector_state)
+    if "messages" in source:
+        runtime.wecom._messages_by_user = {
+            uid: [ChatMessageItem(**m) for m in items]
+            for uid, items in source.get("messages", {}).items()
+        }
     if source.get("wecom_state") and hasattr(runtime.wecom, "restore_state"):
         runtime.wecom.restore_state(source["wecom_state"])
-    auth = runtime.auth_custody
-    if auth:
-        security = source.get("security_state") if not preserve_security else None
-        if security is not None:
-            auth.restore_from_persistence(
-                security.get("account_directory", {}),
-                security.get("passwords", {}),
-                security.get("custody_requests", []),
-            )
-            # Only the private rollback journal restores a pre-request session.
-            auth._sessions = dict(security.get("sessions", {}))
-        else:
-            if preserve_security and hasattr(auth, "restore_identity_metadata"):
-                auth.restore_identity_metadata(source.get("account_directory", {}))
+    if has_core_snapshot:
+        auth = runtime.auth_custody
+        if auth:
+            security = source.get("security_state") if not preserve_security else None
+            if security is not None:
+                auth.restore_from_persistence(
+                    security.get("account_directory", {}),
+                    security.get("passwords", {}),
+                    security.get("custody_requests", []),
+                )
+                # Only the private rollback journal restores a pre-request session.
+                auth._sessions = dict(security.get("sessions", {}))
             else:
-                auth.invalidate_sessions()
-                auth.account_directory = deepcopy(source.get("account_directory", {}))
-                auth.sync_accounts_from_containers()
+                if preserve_security and hasattr(auth, "restore_identity_metadata"):
+                    auth.restore_identity_metadata(source.get("account_directory", {}))
+                else:
+                    auth.invalidate_sessions()
+                    auth.account_directory = deepcopy(source.get("account_directory", {}))
+                    auth.sync_accounts_from_containers()
     if "hot_state" in source:
         await runtime.hot_store.restore_global_state(source["hot_state"])
-    restore_modules(runtime, source.get("modules", {}))
-    runtime.shadow_reviews = deepcopy(source.get("shadow_reviews", {}))
-    runtime.containers.sync_slot_node_map_from_nodes(
-        await runtime.hot_store.list_nodes()
-    )
+    if has_core_snapshot or "modules" in source:
+        restore_modules(runtime, source.get("modules", {}))
+    if has_core_snapshot or "shadow_reviews" in source:
+        runtime.shadow_reviews = deepcopy(source.get("shadow_reviews", {}))
+    if has_core_snapshot:
+        runtime.containers.sync_slot_node_map_from_nodes(
+            await runtime.hot_store.list_nodes()
+        )
 
 
 def clear_workspace_runtime(runtime: Any) -> None:

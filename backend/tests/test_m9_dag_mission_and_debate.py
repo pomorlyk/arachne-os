@@ -237,8 +237,8 @@ def test_missions_history_and_live_llm_mock_compatibility(
         assert dag_res.status_code == 200
         assert dag_res.json()["token_telemetry"]["mode"] == "LIVE_CLOUD_HYBRID"
         assert (
-            dag_res.json()["status"] == "FAILED"
-        )  # missing actual implementation receipts outrank model prose
+            dag_res.json()["status"] == "BLOCKED"
+        )  # executable seed skills pass, then redline/conflict blocks the mission
         assert dag_res.json()["token_telemetry"]["llm_calls"] == len(calls) > 0
 
         # 执行一次对抗辩论

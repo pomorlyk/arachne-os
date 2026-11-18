@@ -36,7 +36,7 @@ class AdversarialDebatePayload(BaseModel):
     topic: str
     proposer_slot_id: Optional[str] = None
     reviewer_slot_id: Optional[str] = None
-    arbiter_slot_id: Optional[str] = "SLOT_BOSS"
+    arbiter_slot_id: Optional[str] = None
     rounds: int = Field(default=3, ge=1, le=6)
 
 

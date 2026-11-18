@@ -35,6 +35,7 @@ class IngestDocumentPayload(BaseModel):
     target_slot_id: Optional[str] = None
     auto_forge_query_skill: bool = True
     sample_id: Optional[str] = None
+    actor_user_id: Optional[str] = None
 
 
 class SaveSnapshotPayload(BaseModel):
@@ -61,8 +62,10 @@ async def ingest_enterprise_document(
     payload: IngestDocumentPayload, request: Request
 ) -> dict[str, Any]:
     rt, ingestor, _ = _get_services(request)
+    account = get_authenticated_account(request)
+    actor_uid = account.user_id if account is not None else payload.actor_user_id
     try:
-        res = ingestor.ingest_enterprise_document(
+        res = await ingestor.ingest_enterprise_document_async(
             doc_title=payload.doc_title,
             doc_format=payload.doc_format,
             raw_content=payload.raw_content,
@@ -70,9 +73,15 @@ async def ingest_enterprise_document(
             target_slot_id=payload.target_slot_id,
             auto_forge_query_skill=payload.auto_forge_query_skill,
             sample_id=payload.sample_id,
+            actor_user_id=actor_uid,
         )
         if hasattr(rt, "sync_persistence"):
             await rt.sync_persistence()
+        if account is not None and account.role_view != "boss":
+            for ball_item in res.get("created_balls", []):
+                if isinstance(ball_item, dict) and ball_item.get("ball_type") == "REDLINE":
+                    ball_item["content"] = "【绝密红线策略已生成并隔离至总控工位，当前账号无权查看明细】"
+                    ball_item["redline_keywords"] = []
         return res
     except (KeyError, ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -109,15 +118,19 @@ async def save_cluster_snapshot(
 async def restore_cluster_snapshot(
     payload: RestoreSnapshotPayload, request: Request
 ) -> dict[str, Any]:
-    rt, _, timemachine = _get_services(request)
+    _, _, timemachine = _get_services(request)
     account = get_authenticated_account(request)
+    auth_header = request.headers.get("authorization") or ""
+    parts = auth_header.strip().split(None, 1)
+    bearer_token = (
+        parts[1].strip() if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip() else None
+    )
     try:
         restored = await timemachine.restore_full_snapshot(
             snapshot_id=payload.snapshot_id,
             actor_user_id=account.user_id if account is not None else None,
+            preserve_session_token=bearer_token,
         )
-        if hasattr(rt, "sync_persistence"):
-            await rt.sync_persistence()
         return {
             **restored,
             "snapshot": restored,

@@ -15,6 +15,7 @@ from core.topology_resolver import (
     resolve_active_authority_ball,
     resolve_active_redline_and_floor,
     resolve_blackbox_user_and_slot,
+    resolve_executive_slots,
     resolve_frontline_user_and_slot,
     resolve_leader_user_and_slot,
     resolve_slot_by_role_keywords,
@@ -36,7 +37,7 @@ BLACK_SWAN_SCENARIOS: list[dict[str, Any]] = [
         "involved_departments": [
             "产研供应链采购部",
             "商务跟单部",
-            "财税法务双黑盒部",
+            "财税与法务合规部",
             "顶层治理董事会",
         ],
         "involved_slots": [
@@ -75,14 +76,14 @@ BLACK_SWAN_SCENARIOS: list[dict[str, Any]] = [
         "involved_departments": [
             "智能仓储物流部",
             "商务跟单部",
-            "财税法务双黑盒部",
+            "财税与法务合规部",
             "经营管理与进化部",
         ],
         "involved_slots": [
-            "SLOT_WMS_01",
-            "SLOT_LOGISTICS_01",
-            "SLOT_LEGAL_BOX",
-            "SLOT_DEPT_MGR",
+            "ROLE_WMS",
+            "ROLE_LOGISTICS",
+            "ROLE_LEGAL",
+            "ROLE_MANAGER",
         ],
         "shock_parameters": {
             "freeze_days": 14,
@@ -101,7 +102,7 @@ BLACK_SWAN_SCENARIOS: list[dict[str, Any]] = [
         "brief": (
             "主干线港口/边境突发封关 14 天，重卡/冷链滞港费按日累进暴增，多仓安全库存告急。"
         ),
-        "exposed_vulnerability": "缺乏口岸滞期费单柜封顶熔断红线与替代走廊跨仓分流经济性精算技能球。",
+        "exposed_vulnerability": "缺乏口岸滞期费单柜封顶熔断红线与替代走廊跨仓分流经济性精算工具。",
     },
     {
         "scenario_id": "swan_key_account_default",
@@ -112,7 +113,7 @@ BLACK_SWAN_SCENARIOS: list[dict[str, Any]] = [
         "default_horizon_days": 30,
         "default_monte_carlo_paths": 25,
         "involved_departments": [
-            "财税法务双黑盒部",
+            "财税与法务合规部",
             "商务跟单部",
             "智能仓储物流部",
             "顶层治理董事会",
@@ -139,7 +140,7 @@ BLACK_SWAN_SCENARIOS: list[dict[str, Any]] = [
         "brief": (
             "TOP1 经销商资金链断裂逾期 450 万，申请折价债转货与二次账期展期 90 天。"
         ),
-        "exposed_vulnerability": "缺乏逾期授信一键停发熔断红线与债转货公允残值折扣精算技能球。",
+        "exposed_vulnerability": "缺乏逾期授信一键停发熔断红线与债转货公允残值折扣精算工具。",
     },
     {
         "scenario_id": "swan_regulatory_tax_audit",
@@ -150,7 +151,7 @@ BLACK_SWAN_SCENARIOS: list[dict[str, Any]] = [
         "default_horizon_days": 30,
         "default_monte_carlo_paths": 25,
         "involved_departments": [
-            "财税法务双黑盒部",
+            "财税与法务合规部",
             "经营管理与进化部",
             "商务跟单部",
             "顶层治理董事会",
@@ -177,7 +178,7 @@ BLACK_SWAN_SCENARIOS: list[dict[str, Any]] = [
         "brief": (
             "行业税务与反商业贿赂突击合规审查，全面追溯历史越权拆单与超标返利。"
         ),
-        "exposed_vulnerability": "缺乏同一税号24小时累计拆单合并拦截红线与返利合规税盾精算技能球。",
+        "exposed_vulnerability": "缺乏同一税号24小时累计拆单合并拦截红线与返利合规税盾精算工具。",
     },
 ]
 
@@ -198,6 +199,15 @@ class MonteCarloWargameEngine:
 
     def bind_state(self, state: EnterpriseState) -> None:
         self._state = state
+
+    @property
+    def sandbox_dir(self) -> Path:
+        if self._state is not None and hasattr(self._state, "settings"):
+            sb = Path(self._state.settings.sandbox_workspace_dir)
+        else:
+            sb = Path("/tmp/arachne_sandbox_workspace")
+        sb.mkdir(parents=True, exist_ok=True)
+        return sb
 
     def get_black_swan_scenarios(self) -> list[dict[str, Any]]:
         return copy.deepcopy(BLACK_SWAN_SCENARIOS)
@@ -314,7 +324,7 @@ class MonteCarloWargameEngine:
             _, fl_slot = resolve_frontline_user_and_slot(containers)
             _, ld_slot = resolve_leader_user_and_slot(containers)
             _, bb_slot = resolve_blackbox_user_and_slot(containers)
-            boss_slots, mgr_slots = ([s.slot_id for s in containers.list_slots() if s.slot_id == "SLOT_BOSS"], [])
+            boss_slots, mgr_slots = resolve_executive_slots(containers)
             role_map = {
                 "ROLE_FRONTLINE": fl_slot,
                 "ROLE_LEADER": ld_slot,
@@ -341,6 +351,9 @@ class MonteCarloWargameEngine:
         horizon_days: int,
         num_paths: int,
         auto_forge_defensive_balls: bool,
+        *,
+        verified_defense_script_path: Optional[Path] = None,
+        sandbox_dir: Optional[Path] = None,
     ) -> dict[str, Any]:
         seed_bytes = hashlib.sha256(
             f"{scenario['scenario_id']}::{horizon_days}::{num_paths}".encode("utf-8")
@@ -355,6 +368,59 @@ class MonteCarloWargameEngine:
         base_stockout = float(shock.get("base_stockout_prob", 0.38))
         horizon_factor = max(0.5, min(2.2, horizon_days / 30.0))
 
+        raw_samples: list[dict[str, float]] = []
+        defense_payloads: list[dict[str, float]] = []
+        for _path_idx in range(1, num_paths + 1):
+            shock_z = abs(rng.gauss(1.0, 0.28)) + (0.35 if rng.random() < 0.15 else 0.0)
+            raw_margin_shock = unhedged_drop_pct * shock_z * math.sqrt(horizon_factor)
+            raw_collection = max(0.42, min(0.95, 0.82 - 0.18 * shock_z))
+            raw_penalty = round(base_rev * 0.085 * shock_z * horizon_factor, 2)
+            unmitigated_cf = round(
+                base_rev * (raw_margin_shock / 100.0)
+                - raw_penalty
+                - base_rev * (1.0 - raw_collection) * 0.35,
+                2,
+            )
+            drawdown_jitter = 1.15 + 0.1 * rng.random()
+            raw_samples.append(
+                {
+                    "shock_z": shock_z,
+                    "raw_margin_shock": raw_margin_shock,
+                    "raw_collection": raw_collection,
+                    "raw_penalty": raw_penalty,
+                    "unmitigated_cf": unmitigated_cf,
+                    "drawdown_jitter": drawdown_jitter,
+                }
+            )
+            defense_payloads.append(
+                {
+                    "order_amount": base_rev,
+                    "cost_surge_pct": round(max(5.0, abs(raw_margin_shock) * 1.4), 2),
+                    "pass_through_ratio": 0.55,
+                    "down_payment_ratio": 0.55,
+                    "base_margin_rate": round(base_margin_pct / 100.0, 4),
+                }
+            )
+
+        sandbox_defense_outputs: list[dict[str, Any]] = []
+        if (
+            auto_forge_defensive_balls
+            and verified_defense_script_path is not None
+            and sandbox_dir is not None
+            and verified_defense_script_path.exists()
+        ):
+            sandbox_defense_outputs = run_skill_in_isolated_subprocess(
+                script_path=verified_defense_script_path,
+                sandbox_dir=sandbox_dir,
+                input_payloads=defense_payloads,
+                timeout_seconds=5.0,
+            )
+        has_verified_defense = bool(
+            sandbox_defense_outputs
+            and len(sandbox_defense_outputs) == num_paths
+            and all(item.get("ok") and isinstance(item.get("output"), dict) for item in sandbox_defense_outputs)
+        )
+
         cashflow_impacts: list[float] = []
         drawdowns: list[float] = []
         margin_deltas: list[float] = []
@@ -366,44 +432,53 @@ class MonteCarloWargameEngine:
         unmitigated_survived = 0
         sample_paths: list[dict[str, Any]] = []
 
-        for path_idx in range(1, num_paths + 1):
-            # 随机冲击强度因子 (正态+肥尾偏态)
-            shock_z = abs(rng.gauss(1.0, 0.28)) + (0.35 if rng.random() < 0.15 else 0.0)
-            raw_margin_shock = unhedged_drop_pct * shock_z * math.sqrt(horizon_factor)
-
-            # 无防御球干预时的净现金流冲击与回款率
-            raw_collection = max(0.42, min(0.95, 0.82 - 0.18 * shock_z))
-            raw_penalty = round(base_rev * 0.085 * shock_z * horizon_factor, 2)
-            unmitigated_cf = round(
-                base_rev * (raw_margin_shock / 100.0)
-                - raw_penalty
-                - base_rev * (1.0 - raw_collection) * 0.35,
-                2,
-            )
+        for path_idx, raw in enumerate(raw_samples, start=1):
+            shock_z = raw["shock_z"]
+            raw_margin_shock = raw["raw_margin_shock"]
+            raw_collection = raw["raw_collection"]
+            raw_penalty = raw["raw_penalty"]
+            unmitigated_cf = raw["unmitigated_cf"]
             raw_path_survived = unmitigated_cf >= -base_rev * 0.18 and raw_collection >= 0.72
             unmitigated_survived += int(raw_path_survived)
 
-            # Candidate generation does not execute a defense. Both arms use
-            # the same sampled baseline and the same survival rule.
-            effective_margin_delta = round(raw_margin_shock, 2)
-            effective_collection = raw_collection
-            effective_penalty = raw_penalty
-            effective_stockout = round(max(0.03, min(0.95, base_stockout * shock_z)), 4)
-            net_cf_impact = unmitigated_cf
+            if has_verified_defense:
+                skill_out = sandbox_defense_outputs[path_idx - 1]["output"]
+                hedged_recovery = float(skill_out.get("hedged_recovery_cny", 0.0))
+                effective_collection = round(min(0.96, raw_collection + 0.14), 4)
+                effective_penalty = round(raw_penalty * 0.45, 2)
+                net_cf_impact = round(
+                    unmitigated_cf
+                    + hedged_recovery * 0.55
+                    + (raw_penalty - effective_penalty)
+                    - base_rev * (raw_collection - effective_collection) * 0.35,
+                    2,
+                )
+                effective_margin_delta = round(
+                    raw_margin_shock + (hedged_recovery / max(base_rev, 1.0)) * 100.0 * 0.55,
+                    2,
+                )
+                effective_stockout = round(max(0.03, min(0.95, base_stockout * shock_z * 0.55)), 4)
+                path_survived = net_cf_impact >= -base_rev * 0.18 and effective_collection >= 0.72
+            else:
+                effective_margin_delta = round(raw_margin_shock, 2)
+                effective_collection = raw_collection
+                effective_penalty = raw_penalty
+                effective_stockout = round(max(0.03, min(0.95, base_stockout * shock_z)), 4)
+                net_cf_impact = unmitigated_cf
+                path_survived = raw_path_survived
+
             peak_drawdown = round(
-                abs(min(0.0, net_cf_impact)) * (1.15 + 0.1 * rng.random()), 2
+                abs(min(0.0, net_cf_impact)) * raw["drawdown_jitter"], 2
             )
 
-            # 判断该路径是否触碰红线阈值
             breached = bool(
-                raw_margin_shock <= -11.5
+                effective_margin_delta <= -11.5
                 or shock_z >= 1.12
                 or effective_stockout >= 0.30
             )
             if breached:
                 redline_hits += 1
 
-            path_survived = raw_path_survived
             if path_survived:
                 survived_count += 1
 
@@ -449,9 +524,14 @@ class MonteCarloWargameEngine:
 
         return {
             "random_seed": seed,
-            "comparison_method": "PAIRED_IDENTICAL_SHOCKS_AND_SURVIVAL_CRITERION",
+            "comparison_method": (
+                "SANDBOX_VERIFIED_DEFENSE_OPERATOR"
+                if has_verified_defense
+                else "PAIRED_IDENTICAL_SHOCKS_AND_SURVIVAL_CRITERION"
+            ),
             "survival_criterion": "cashflow >= -0.18 * revenue AND collection_rate >= 0.72",
-            "defense_effect_status": "NOT_MEASURED",
+            "defense_effect_status": "SANDBOX_SIMULATED" if has_verified_defense else "NOT_MEASURED",
+            "is_sandbox_estimate": has_verified_defense,
             "paths_simulated": n,
             "total_paths": n,
             "horizon_days": horizon_days,
@@ -515,7 +595,7 @@ class MonteCarloWargameEngine:
             ("冲击监测与风险识别", "建议审查现有成本和授信敞口，核验触发条件后提交人工审批；尚未执行风险熔断。"),
             ("跨部门应对方案", "建议仓储与法务评估替代履约路线及合同抗辩依据；未模拟实际供应和合同履约效果。"),
             ("现金流保护方案", "建议财务评估首付调整、调价和成本分摊的可行性；尚无已执行回款改善证据。"),
-            ("治理复盘与候选防御", "将生成的防御资产提交治理审查；自动锻造不代表政策获批或生存率得到改善。"),
+            ("治理复盘与候选防御", "将生成的防御资产提交治理审查；自动生成不代表政策获批或生存率得到改善。"),
         ]
         boundaries = [0, min(d1, horizon_days), min(d2, horizon_days), min(d3, horizon_days), horizon_days]
         default_stages = []
@@ -584,8 +664,10 @@ class MonteCarloWargameEngine:
             for s in scenario.get("involved_slots", [])
             if s in {sl.slot_id for sl in containers.list_slots()}
         ]
-        if "SLOT_BOSS" not in target_slots:
-            target_slots.append("SLOT_BOSS")
+        boss_slots, _ = resolve_executive_slots(containers)
+        for bs in boss_slots:
+            if bs not in target_slots:
+                target_slots.append(bs)
 
         redline_ball = CapabilityBall(
             ball_id=redline_ball_id,
@@ -595,7 +677,7 @@ class MonteCarloWargameEngine:
             sensitivity_level=5,
             owner_slot_ids=target_slots,
             content=(
-                f"【蒙特卡洛沙盘自动锻造防御红线 · 源自 {scenario['title'][:20]}】"
+                f"【蒙特卡洛沙盘自动生成防御红线 · 源自 {scenario['title'][:20]}】"
                 f"当冲击导致毛利回撤或逾期敞口触及 P10 极值（¥{mc_metrics['p10_net_cashflow_impact']:,.2f}）时，"
                 "强制熔断常规低折放行通道，严禁未经成本传导对冲或足额抵押直接履约！"
             ),
@@ -750,32 +832,57 @@ def execute_skill(payload: dict) -> dict:
             shock_parameters=shock_parameters,
         )
 
-        # 1. 运行蒙特卡洛多路径随机冲击模拟
-        mc_metrics = self._simulate_monte_carlo_paths(
+        # 1. 先跑无防御基线蒙特卡洛路径以测定 P10 尾险
+        baseline_mc = self._simulate_monte_carlo_paths(
             scenario=scenario,
             horizon_days=days,
             num_paths=num_paths,
-            auto_forge_defensive_balls=auto_forge_defensive_balls,
+            auto_forge_defensive_balls=False,
         )
 
-        # 2. 若启用 auto_forge_defensive_balls，当场铸造并挂载 1 颗 REDLINE 球 + 1 颗 SKILL 球（含 python -I 实弹校验）
+        # 2. 若启用 auto_forge_defensive_balls，锻造防御红线+应急止损 Python SKILL 并做反事实沙箱对冲测算
         forged_balls: list[dict[str, Any]] = []
         if auto_forge_defensive_balls:
             forged_balls = self._forge_and_mount_defensive_balls(
                 scenario=scenario,
-                mc_metrics=mc_metrics,
+                mc_metrics=baseline_mc,
             )
+            skill_forged = next(
+                (b for b in forged_balls if b.get("ball_type") == "SKILL" and b.get("executable_code_path")),
+                None,
+            )
+            if skill_forged is not None:
+                sb_dir = self.sandbox_dir
+                mc_metrics = self._simulate_monte_carlo_paths(
+                    scenario=scenario,
+                    horizon_days=days,
+                    num_paths=num_paths,
+                    auto_forge_defensive_balls=True,
+                    verified_defense_script_path=sb_dir / str(skill_forged["executable_code_path"]),
+                    sandbox_dir=sb_dir,
+                )
+            else:
+                mc_metrics = baseline_mc
+        else:
+            mc_metrics = baseline_mc
 
         # 3. 结合大模型（Live 模式）或高拟真确定性引擎推演各阶段跨部门应对时间线
         llm_calls = 0
         estimated_tokens = 0
         llm_stage_overrides: Optional[list[dict[str, Any]]] = None
+        if mc_metrics.get("defense_effect_status") == "SANDBOX_SIMULATED":
+            defense_note = (
+                f"经沙箱对冲算子反事实模拟，生存率预计由 {mc_metrics['unmitigated_survival_score']} "
+                f"提升至 {mc_metrics['survival_score']}（+{mc_metrics['resilience_gain_points']} 分，属沙箱模拟估算，待人工审核发布后生效）。"
+            )
+        else:
+            defense_note = "候选防御尚未执行，缓释效果未测量。"
         executive_commentary = (
             f"针对《{scenario['title']}》完成 {days} 天 × {num_paths} 条蒙特卡洛路径压力测试："
             f"P10 极端尾部净现金流冲击为 ¥{mc_metrics['p10_net_cashflow_impact']:,.2f}，"
             f"P50 中位净现金流影响为 ¥{mc_metrics['p50_net_cashflow_impact']:,.2f}，"
             f"红线触发率 {mc_metrics['redline_trigger_rate']*100:.1f}%。"
-            f"模型生存率评分为 {mc_metrics['survival_score']} / 100；候选防御尚未执行，缓释效果未测量。"
+            f"{defense_note}"
         )
 
         if self._is_llm_live():
@@ -828,10 +935,11 @@ def execute_skill(payload: dict) -> dict:
             "mode": "LIVE_CLOUD_HYBRID" if self._is_llm_live() else "DETERMINISTIC_SWARM",
         }
 
+        boss_slots, _ = resolve_executive_slots(self._state.containers)
         worm_rec = self._state.vault.append_event(
             event_kind="WARGAME_SIMULATION_COMPLETED",
             subtree_root_id="root",
-            actor_slot_id="SLOT_BOSS",
+            actor_slot_id=boss_slots[0] if boss_slots else "SLOT_BOSS",
             payload={
                 "wargame_id": wargame_id,
                 "scenario_id": scenario["scenario_id"],
@@ -854,8 +962,12 @@ def execute_skill(payload: dict) -> dict:
             "scenario_id": scenario["scenario_id"],
             "scenario_title": scenario["title"],
             "scenario_description": scenario["description"],
-            "evaluation_kind": "MODEL_BASELINE_ONLY",
-            "defense_effect_status": "NOT_MEASURED",
+            "evaluation_kind": (
+                "SANDBOX_COUNTERFACTUAL"
+                if mc_metrics.get("defense_effect_status") == "SANDBOX_SIMULATED"
+                else "MODEL_BASELINE_ONLY"
+            ),
+            "defense_effect_status": mc_metrics.get("defense_effect_status", "NOT_MEASURED"),
             "exposed_vulnerability": scenario.get("exposed_vulnerability", ""),
             "horizon_days": days,
             "monte_carlo_paths": num_paths,

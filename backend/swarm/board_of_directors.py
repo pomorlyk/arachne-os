@@ -242,8 +242,19 @@ class BoardOfDirectors:
             final_score = round(
                 weighted_sum / weight_total if weight_total > 0 else 0.0, 2
             )
+            is_high_subj = self._containers.is_high_subjectivity_slot(slot)
+            effective_rep = (
+                min(slot.replaceability_score, 72.0)
+                if is_high_subj
+                else slot.replaceability_score
+            )
+            if is_high_subj and slot.replaceability_score > 72.0:
+                self._containers.update_slot_replaceability(
+                    target_slot_id, slot.rule_repetition_ratio, slot.shadow_agreement_rate
+                )
             can_transition = (
-                slot.replaceability_score
+                not is_high_subj
+                and effective_rep
                 >= self._settings.replaceability_transition_threshold
                 and final_score >= 75.0
             )
@@ -257,7 +268,7 @@ class BoardOfDirectors:
                 f"• 审议事项：{agenda}\n"
                 f"• 列席阵容：永恒铁三角 3 席 + 关联度最高动态业务域董事 {len(selected_aspects)}/{len(aspect_nodes)} 席（总席位 {len(roster)}/7，并发盲评完成）\n"
                 f"• 岗位 AI 可替代分：{slot.replaceability_score:.1f} / 100 | 董事会加权赞成度：{final_score:.1f} / 100\n"
-                f"• 建议行动：{'建议立即批准该岗位进入【师徒反转过渡期 (HYBRID_TRANSITION)】，由 Agent 主导输出、原员工抽检签字' if can_transition else '建议继续维持真人主导并积累更多技能球样本'}。"
+                f"• 建议行动：{'建议立即批准该岗位进入【人机协同过渡期 (HYBRID_TRANSITION)】，由 Agent 主导输出、原员工抽检签字' if can_transition else '建议继续维持真人主导并积累更多计算工具样本'}。"
             )
             resolution = BoardResolution(
                 resolution_id=f"RES_{uuid.uuid4().hex[:8].upper()}",
@@ -331,14 +342,16 @@ class BoardOfDirectors:
             if not target.target_slot_id:
                 raise ValueError("缺少目标岗位")
             slot = self._containers.get_slot(target.target_slot_id)
+            if any(v.stance == "VETO" for v in target.votes):
+                raise PermissionError("存在一票否决的议案严禁批准")
+            if self._containers.is_high_subjectivity_slot(slot):
+                raise ValueError("高主观协商/客诉岗位触发 72.0% 上限保护，禁止进入师徒反转接管")
             if (target.recommended_action != "APPROVE_HYBRID_TRANSITION"
                     or not math.isfinite(target.weighted_score)
                     or not math.isfinite(slot.replaceability_score)
                     or target.weighted_score < 75.0
                     or slot.replaceability_score < self._settings.replaceability_transition_threshold):
                 raise ValueError("议案尚未满足独立评估、董事会建议和岗位接管阈值")
-            if any(v.stance == "VETO" for v in target.votes):
-                raise PermissionError("存在一票否决的议案严禁批准")
 
         new_weights = self._scoring.calibrator.calibrate_on_boss_feedback(
             approved=approve, proposal_focus="AUTOMATION"

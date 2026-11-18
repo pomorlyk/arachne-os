@@ -41,6 +41,7 @@ async def list_connector_bindings(request: Request) -> dict[str, Any]:
     _, registry = _get_registry(request)
     return {
         "bindings": registry.public_bindings(),
+        "dispatches": registry.public_dispatches(),
         "supported_types": ["LOCAL_WORKBENCH", "HTTP_WEBHOOK", "WECOM_GROUP_BOT"],
         "health": registry.health_summary(),
     }
@@ -79,6 +80,7 @@ async def upsert_connector_binding(
     return {
         "binding": stored.model_dump(exclude={"hmac_secret_override"}),
         "bindings": registry.public_bindings(),
+        "dispatches": registry.public_dispatches(),
     }
 
 

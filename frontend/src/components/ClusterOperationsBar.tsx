@@ -3,6 +3,8 @@ import {
   Archive,
   CheckCircle2,
   ChevronDown,
+  Clock,
+  Cpu,
   Database,
   Loader2,
   Rocket,
@@ -35,6 +37,9 @@ interface Props {
   overview: UnifiedOverviewPayload | null;
   custody: CustodyOverviewPayload | null;
   telemetry: LLMTelemetrySnapshot | null;
+  showSimTimeline?: boolean;
+  onToggleSimTimeline?: () => void;
+  onOpenAiConfig?: () => void;
   onRefresh: () => Promise<void>;
   onSwitchAccount: (nextAccount: AccountDirectoryEntry) => void;
   onToast: (text: string, kind?: "ok" | "err") => void;
@@ -100,6 +105,9 @@ export const ClusterOperationsBar: React.FC<Props> = ({
   overview,
   custody,
   telemetry,
+  showSimTimeline = false,
+  onToggleSimTimeline,
+  onOpenAiConfig,
   onRefresh,
   onSwitchAccount,
   onToast,
@@ -121,6 +129,7 @@ export const ClusterOperationsBar: React.FC<Props> = ({
   const [warRoomOpen, setWarRoomOpen] = useState(false);
   const [crucibleOpen, setCrucibleOpen] = useState(false);
   const [ingestSnapshotOpen, setIngestSnapshotOpen] = useState(false);
+  const [ingestSnapshotTab, setIngestSnapshotTab] = useState<"ingest" | "snapshots">("ingest");
   const [autonomousStudioOpen, setAutonomousStudioOpen] = useState(false);
 
   useEffect(() => {
@@ -171,27 +180,11 @@ export const ClusterOperationsBar: React.FC<Props> = ({
         }
       }
       setDeployedAccounts(latestAccounts);
-
-      const preferredAccount =
-        res.default_account ??
-        latestAccounts.find((a) => a.role_view === "employee") ??
-        latestAccounts[0];
-
-      const currentStillExists = latestAccounts.some(
-        (a) => a.user_id === account.user_id
+      await onRefresh();
+      onToast(
+        `企业「${enterpriseName.trim()}」初始化完成，组织岗位与初始能力模块已就绪`,
+        "ok"
       );
-
-      if (preferredAccount && (resetExisting || !currentStillExists)) {
-        onSwitchAccount(preferredAccount);
-        setGenesisOpen(false);
-        onToast(
-          `企业「${enterpriseName.trim()}」已初始化，请重新登录确认新的岗位身份`,
-          "ok"
-        );
-      } else {
-        await onRefresh();
-        onToast(`企业「${enterpriseName.trim()}」初始化完成`, "ok");
-      }
     } catch (err: unknown) {
       onToast(
         err instanceof Error ? err.message : "企业初始化失败",
@@ -253,6 +246,7 @@ export const ClusterOperationsBar: React.FC<Props> = ({
               type="button"
               onClick={() => {
                 setMenuOpen(false);
+                setIngestSnapshotTab("ingest");
                 setIngestSnapshotOpen(true);
               }}
               className="w-full px-3 py-2 text-left hover:bg-[#282a2c] flex items-center gap-2.5 text-[#e3e3e3]"
@@ -269,6 +263,7 @@ export const ClusterOperationsBar: React.FC<Props> = ({
               type="button"
               onClick={() => {
                 setMenuOpen(false);
+                setIngestSnapshotTab("snapshots");
                 setIngestSnapshotOpen(true);
               }}
               className="w-full px-3 py-2 text-left hover:bg-[#282a2c] flex items-center gap-2.5 text-[#e3e3e3]"
@@ -335,6 +330,50 @@ export const ClusterOperationsBar: React.FC<Props> = ({
                 </div>
               </div>
             </button>
+
+            {(onOpenAiConfig || onToggleSimTimeline) && (
+              <>
+                <div className="my-1 border-t border-[#2d2e30]" />
+                {onOpenAiConfig && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onOpenAiConfig();
+                    }}
+                    className="w-full px-3 py-2 text-left hover:bg-[#282a2c] flex items-center gap-2.5 text-[#e3e3e3]"
+                  >
+                    <Cpu className="w-3.5 h-3.5 text-[#81c995]" />
+                    <div>
+                      <div className="font-medium">AI 引擎即插即用</div>
+                      <div className="text-[10px] text-[#9aa0a6]">
+                        一键切换内置引擎 / DeepSeek / OpenAI / Ollama
+                      </div>
+                    </div>
+                  </button>
+                )}
+                {onToggleSimTimeline && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onToggleSimTimeline();
+                    }}
+                    className="w-full px-3 py-2 text-left hover:bg-[#282a2c] flex items-center gap-2.5 text-[#e3e3e3]"
+                  >
+                    <Clock className="w-3.5 h-3.5 text-[#fdd663]" />
+                    <div>
+                      <div className="font-medium">
+                        {showSimTimeline ? "收起全天演练时间轴" : "展开全天演练时间轴"}
+                      </div>
+                      <div className="text-[10px] text-[#9aa0a6]">
+                        隔离演练 08:30–21:00 全时段调度沙盘
+                      </div>
+                    </div>
+                  </button>
+                )}
+              </>
+            )}
 
             <div className="mt-1 pt-1.5 border-t border-[#2d2e30] px-3 py-1 flex items-center justify-between text-[10px] text-[#9aa0a6]">
               <span>{isLiveCloud ? "智能引擎在线" : "本地引擎运行中"}</span>
@@ -468,8 +507,8 @@ export const ClusterOperationsBar: React.FC<Props> = ({
                       </span>
                     </span>
                     <span className="font-mono text-[11px] text-[#9aa0a6]">
-                      岗位数: {deployResult?.slots_created ?? deployedAccounts.length} · 能力模块:{" "}
-                      {deployResult?.balls_minted ?? "AUTO"}
+                      岗位数: {deployResult?.slot_count ?? deployResult?.slots_created ?? deployedAccounts.length} · 能力模块:{" "}
+                      {deployResult?.ball_count ?? deployResult?.balls_minted ?? "自动生成"}
                     </span>
                   </div>
                   {deployResult?.summary && (
@@ -492,10 +531,6 @@ export const ClusterOperationsBar: React.FC<Props> = ({
                               onClick={() => {
                                 onSwitchAccount(acc);
                                 setGenesisOpen(false);
-                                onToast(
-                                  `已切换至：${acc.name}（${acc.department} · ${acc.title}）`,
-                                  "ok"
-                                );
                               }}
                               className={`px-2.5 py-1 rounded-md text-[11px] border transition flex items-center gap-1.5 ${
                                 isCurrent
@@ -541,15 +576,26 @@ export const ClusterOperationsBar: React.FC<Props> = ({
         onToast={onToast}
       />
 
-      <EnterpriseIngestSnapshotModal
-        open={ingestSnapshotOpen}
-        onClose={() => setIngestSnapshotOpen(false)}
-        account={account}
-        overview={overview}
-        custody={custody}
-        onClusterMutated={onRefresh}
-        onToast={onToast}
-      />
+      {(() => {
+        const IngestModalWithInitialTab =
+          EnterpriseIngestSnapshotModal as React.ComponentType<
+            React.ComponentProps<typeof EnterpriseIngestSnapshotModal> & {
+              initialTab?: "ingest" | "snapshots";
+            }
+          >;
+        return (
+          <IngestModalWithInitialTab
+            open={ingestSnapshotOpen}
+            initialTab={ingestSnapshotTab}
+            onClose={() => setIngestSnapshotOpen(false)}
+            account={account}
+            overview={overview}
+            custody={custody}
+            onClusterMutated={onRefresh}
+            onToast={onToast}
+          />
+        );
+      })()}
 
       <AutonomousCommandStudioModal
         open={autonomousStudioOpen}

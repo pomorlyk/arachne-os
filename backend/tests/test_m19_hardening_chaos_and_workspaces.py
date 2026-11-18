@@ -46,8 +46,8 @@ def _bootstrap_enterprise_sync(
     def reauthenticate_after_reset() -> None:
         if not hdrs:
             return
-        # Reset/scout replace workspace identities and revoke the administrator too.
-        assert client.get("/api/v1/auth/me", headers=hdrs).status_code == 401
+        # Empty-shell preserves the active boss session token while replacing old employee accounts.
+        assert client.get("/api/v1/auth/me", headers=hdrs).status_code == 200
         boss = next(account for account in client.get("/api/v1/auth/accounts").json()["accounts"] if account["role_view"] == "boss")
         login = client.post("/api/v1/auth/login", json={"username": boss["username"], "password": "123456"})
         assert login.status_code == 200, login.text
@@ -527,9 +527,27 @@ def test_multi_enterprise_snapshot_profile_full_switch(tmp_path: Path) -> None:
             },
         )
         assert evo_res.status_code == 200
-        assert evo_res.json()["arena_report"]["promoted"] is True
-        minted_ball_id = evo_res.json()["arena_report"]["minted_ball_id"]
+        evo_rep = evo_res.json()["arena_report"]
+        assert evo_rep["benchmark_source"] == "SYNTHETIC_COLD_START"
+        assert evo_rep["candidate_status"] == "CANDIDATE"
+        assert evo_rep["promoted"] is False
+        minted_ball_id = evo_rep["minted_ball_id"]
         assert minted_ball_id
+
+        pub_res = client1.post(
+            f"/api/v1/evolution/candidates/{evo_rep['proposal_id']}/publish",
+            json={
+                "reviewer_id": leader_a["user_id"],
+                "approved_source_hash": evo_rep["source_hash"],
+                "independent_samples": [
+                    {"input_payload": {"weight_kg": 2.0, "order_amount": 0}, "expected_output": 10.0},
+                    {"input_payload": {"weight_kg": 6.0, "order_amount": 320}, "expected_output": 22.0},
+                    {"input_payload": {"weight_kg": 6.0, "order_amount": 600}, "expected_output": 0.0},
+                ],
+            },
+        )
+        assert pub_res.status_code == 200, pub_res.text
+        assert pub_res.json()["status"] == "ACTIVE"
 
         bind_res = client1.post(
             "/api/v1/connectors/bindings",

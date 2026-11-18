@@ -296,13 +296,26 @@ async def test_dag_missing_facts_and_debate_veto(runtime, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_missing_skill_implementation_has_explicit_continuation(runtime):
-    ball = runtime.particles.get_ball("BALL_SKILL_ORDER_CHECKLIST")
-    assert ball.executable_code_path is None
-    report = await RedBlueCrucible(runtime).stress_test_and_heal_skill(ball.ball_id)
+    seeded = runtime.particles.get_ball("BALL_SKILL_ORDER_CHECKLIST")
+    assert seeded.executable_code_path == "skill_ball_order_checklist.py"
+    from core.schemas import CapabilityBall
+    no_impl = CapabilityBall(
+        ball_id="BALL_SKILL_NO_IMPL_TEST",
+        ball_type="SKILL",
+        title="未绑定脚本的声明式技能占位",
+        domain_tags=["订单"],
+        sensitivity_level=1,
+        owner_slot_ids=["SLOT_FOLLOWUP_01"],
+        content="缺少可执行脚本实现",
+        executable_code_path=None,
+        status="ACTIVE",
+    )
+    runtime.particles.register_ball(no_impl, record_to_vault=False)
+    report = await RedBlueCrucible(runtime).stress_test_and_heal_skill(no_impl.ball_id)
     assert report["status"] == "BLOCKED"
     assert report["continuation"]["required_action"] == "SUPPLY_EXECUTABLE_CANDIDATE"
     assert not report["published"]
-    assert ball.executable_code_path is None
+    assert no_impl.executable_code_path is None
 
 
 def test_semantic_comparison_validates_all_known_fields_and_rejects_nonfinite():

@@ -131,12 +131,32 @@ class RuntimeTransactions:
                         before, preserve_security=False
                     )
                 await self.runtime.sync_persistence()
-            except BaseException:
+                if result.rollback and getattr(self.runtime, "vault", None) is not None:
+                    self.runtime.vault.append_event(
+                        event_kind="TRANSACTION_ROLLED_BACK",
+                        subtree_root_id="root",
+                        actor_slot_id="SYSTEM",
+                        payload={
+                            "transaction_id": transaction_id,
+                            "reason": "mutation_rollback",
+                        },
+                    )
+            except BaseException as exc:
                 result.rollback = True
                 await self.runtime.restore_runtime_state(
                     before, preserve_security=False
                 )
                 await self.runtime.sync_persistence()
+                if getattr(self.runtime, "vault", None) is not None:
+                    self.runtime.vault.append_event(
+                        event_kind="TRANSACTION_ROLLED_BACK",
+                        subtree_root_id="root",
+                        actor_slot_id="SYSTEM",
+                        payload={
+                            "transaction_id": transaction_id,
+                            "reason": type(exc).__name__,
+                        },
+                    )
                 self.journal.unlink(missing_ok=True)
                 raise
             finally:

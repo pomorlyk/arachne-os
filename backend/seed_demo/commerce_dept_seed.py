@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any
+from pathlib import Path
+from typing import Any, Optional
 
 from core.blackbox_vault import BlackBoxVault
 from core.containers import ContainerRegistry
@@ -15,6 +16,7 @@ from core.schemas import (
     UnitSlot,
 )
 from database import HotStateStore
+from seed_demo import materialize_seed_skill_scripts
 
 
 DEMO_SLOT_ALIASES: dict[str, str] = {
@@ -168,6 +170,7 @@ async def seed_commerce_department(
     particles: ParticleEngine,
     containers: ContainerRegistry,
     hot_store: HotStateStore,
+    sandbox_dir: Optional[Path] = None,
 ) -> None:
     """
     注入【商务跟单与客户运营部】完整初始沙盘：
@@ -177,6 +180,9 @@ async def seed_commerce_department(
     - 12 条封存于 BlackBoxVault 的真实历史运费核算黄金基准样本（覆盖首重/续重/满500免邮及各种格式单位）
     """
     from core.auth_custody import reset_account_directory
+
+    if sandbox_dir is not None:
+        materialize_seed_skill_scripts(sandbox_dir)
 
     reset_account_directory(DEFAULT_DEMO_ACCOUNT_DIRECTORY)
     containers.register_slot_aliases(DEMO_SLOT_ALIASES)
@@ -216,6 +222,7 @@ async def seed_commerce_department(
             sensitivity_level=2,
             owner_slot_ids=["SLOT_FOLLOWUP_01", "SLOT_LEADER_01"],
             content="收到外部微信询价须先执行 L1 公私剥离脱敏，确认商品型号、数量、收货地址及开票税号齐全后方可锁库。",
+            executable_code_path="skill_ball_order_checklist.py",
         ),
         CapabilityBall(
             ball_id="BALL_AUTH_FOLLOWUP_QUOTE",
@@ -272,6 +279,7 @@ async def seed_commerce_department(
         UnitSlot(
             slot_id="SLOT_FOLLOWUP_01",
             slot_name="商务跟单专员一号位",
+            department="商务跟单部",
             ball_ids=[
                 "BALL_DATA_CATALOG_2026",
                 "BALL_DATA_SHIPPING_RULE_DOC",
@@ -287,6 +295,7 @@ async def seed_commerce_department(
         UnitSlot(
             slot_id="SLOT_LEADER_01",
             slot_name="跟单基层组长风控岗",
+            department="商务跟单部",
             ball_ids=[
                 "BALL_DATA_CATALOG_2026",
                 "BALL_DATA_SHIPPING_RULE_DOC",
@@ -302,6 +311,7 @@ async def seed_commerce_department(
         UnitSlot(
             slot_id="SLOT_FINANCE_BOX",
             slot_name="财务税控盘黑盒开票岗",
+            department="财税法务双黑盒部",
             ball_ids=[],
             occupant_type="HUMAN",
             occupant_id="fin_wang",
@@ -312,6 +322,7 @@ async def seed_commerce_department(
         UnitSlot(
             slot_id="SLOT_DEPT_MGR",
             slot_name="商务运营部中层主管岗",
+            department="经营管理与进化部",
             ball_ids=[
                 "BALL_DATA_CATALOG_2026",
                 "BALL_DATA_SHIPPING_RULE_DOC",
@@ -327,6 +338,7 @@ async def seed_commerce_department(
         UnitSlot(
             slot_id="SLOT_BOSS",
             slot_name="公司顶层决策席",
+            department="顶层治理董事会",
             ball_ids=[
                 "BALL_DATA_CATALOG_2026",
                 "BALL_AUTH_LEADER_HV_GATE",

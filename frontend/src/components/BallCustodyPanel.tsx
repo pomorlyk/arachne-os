@@ -14,6 +14,7 @@ import {
 import {
   decideBallRequest,
   directGrantBall,
+  handoverSlotOccupant,
   requestBallAccess,
   revokeBallFromSlot,
 } from "../api";
@@ -21,6 +22,7 @@ import { CustodyBallItem, CustodyOverviewPayload } from "../types";
 
 interface Props {
   custody: CustodyOverviewPayload | null;
+  userName?: string;
   onRefresh: () => Promise<void>;
   onToast: (msg: string, kind?: "ok" | "err") => void;
   onQuickUse?: (
@@ -59,6 +61,7 @@ const TYPE_NAME_MAP: Record<CustodyBallItem["ball_type"], string> = {
 
 export const BallCustodyPanel: React.FC<Props> = ({
   custody,
+  userName,
   onRefresh,
   onToast,
   onQuickUse,
@@ -107,6 +110,15 @@ export const BallCustodyPanel: React.FC<Props> = ({
     }
     return map;
   }, [custody]);
+
+  const resolveSafeBallTitle = (ballId: string): string => {
+    const mapped = ballTitleById.get(ballId);
+    if (mapped) return mapped;
+    if (ballId.startsWith("ball_") || ballId.startsWith("BALL_")) {
+      return "岗位业务模块";
+    }
+    return ballId;
+  };
 
   if (!custody) return null;
 
@@ -178,7 +190,7 @@ export const BallCustodyPanel: React.FC<Props> = ({
         ttl_minutes: directGrantMode === "LEASE_TTL" ? 120 : undefined,
       });
       await onRefresh();
-      const title = ballTitleById.get(ballId) ?? ballId;
+      const title = resolveSafeBallTitle(ballId);
       onToast(
         `已为成员开通《${title}》（${directGrantMode === "LEASE_TTL" ? "临时 2小时" : "长期开通"
         }）`
@@ -199,7 +211,7 @@ export const BallCustodyPanel: React.FC<Props> = ({
         ball_id: ballId,
       });
       await onRefresh();
-      const title = ballTitleById.get(ballId) ?? ballId;
+      const title = resolveSafeBallTitle(ballId);
       onToast(`已收回《${title}》权限`);
     } catch (err: unknown) {
       onToast(err instanceof Error ? err.message : "收回失败", "err");
@@ -213,7 +225,61 @@ export const BallCustodyPanel: React.FC<Props> = ({
 
   return (
     <div className="space-y-4 text-xs">
-      {/* 1. 我的岗位能力 + [+ 申请权限] */}
+      {custody.leave_delegation?.original_slot_id && (
+        <div className="p-2.5 rounded-lg bg-[#fdd663]/10 border border-[#fdd663]/50 space-y-2 text-[11px]">
+          <div className="flex items-center justify-between text-[#fdd663] font-medium">
+            <span>当前状态：休假/顶班待命中</span>
+            <span className="text-[10px] px-1.5 py-0.2 rounded bg-[#fdd663]/20">
+              原岗已保留
+            </span>
+          </div>
+          <div className="text-[10px] text-[#c4c7c5] leading-relaxed">
+            您的原岗位权限当前处于委托代管状态，可随时一键办理本人销假回岗恢复全部能力。
+          </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={async () => {
+              const origSlotId = custody.leave_delegation?.original_slot_id;
+              if (!origSlotId) return;
+              setBusy(true);
+              try {
+                const personName =
+                  userName ||
+                  (typeof custody.leave_delegation?.original_person_name ===
+                    "string" &&
+                    custody.leave_delegation.original_person_name) ||
+                  custody.user_id;
+                const receipt = await handoverSlotOccupant({
+                  actor_user_id: custody.user_id,
+                  target_slot_id: origSlotId,
+                  new_user_id: custody.user_id,
+                  new_person_name: personName,
+                  handover_mode: "TEMP_RELIEF",
+                  reason: `${personName} 本人销假回岗，恢复原业务岗位权限与能力挂载`,
+                });
+                await onRefresh();
+                onToast(
+                  `已办理销假回岗：${receipt?.slot_name || "原岗位"}权限已恢复`
+                );
+              } catch (err: unknown) {
+                onToast(
+                  err instanceof Error ? err.message : "销假回岗失败",
+                  "err"
+                );
+              } finally {
+                setBusy(false);
+              }
+            }}
+            className="w-full py-1.5 px-2.5 rounded bg-[#81c995] hover:bg-[#97d6a8] text-[#062e1f] font-medium text-[11px] flex items-center justify-center gap-1 disabled:opacity-40"
+          >
+            <Check className="w-3.5 h-3.5" />
+            <span>休假/顶班待命中 · 一键本人销假回岗</span>
+          </button>
+        </div>
+      )}
+
+      {/* 1. 我的岗位能力 + [申请权限] */}
       <div className="space-y-2">
         <div className="flex items-center justify-between px-1">
           <span className="text-[11px] font-medium text-[#e3e3e3]">
@@ -226,7 +292,7 @@ export const BallCustodyPanel: React.FC<Props> = ({
               className="px-2 py-0.5 rounded bg-[#282a2c] hover:bg-[#35373a] border border-[#3c4043] text-[#a8c7fa] text-[10px] flex items-center gap-1"
             >
               <Plus className="w-3 h-3" />
-              <span>+ 申请权限</span>
+              <span>申请权限</span>
             </button>
           )}
         </div>
@@ -425,11 +491,11 @@ export const BallCustodyPanel: React.FC<Props> = ({
                     {ball.is_borrowed ? (
                       <span className="px-1.5 py-0.2 rounded bg-[#fdd663]/15 border border-[#fdd663]/40 text-[9px] text-[#fdd663] flex items-center gap-0.5 shrink-0">
                         <Clock className="w-2.5 h-2.5" />
-                        临时授权
+                        临时授权 · v{ball.version ?? 1}
                       </span>
                     ) : (
-                      <span className="text-[9px] text-[#9aa0a6] shrink-0">
-                        长期
+                      <span className="px-1.5 py-0.2 rounded bg-[#81c995]/15 border border-[#81c995]/30 text-[9px] text-[#81c995] shrink-0">
+                        已挂载生效 · v{ball.version ?? 1}
                       </span>
                     )}
                   </div>
@@ -715,7 +781,7 @@ export const BallCustodyPanel: React.FC<Props> = ({
                         <div className="space-y-1">
                           {activeSub.effective_ball_ids.map((bid) => {
                             const isBorrowed = borrowedSet.has(bid);
-                            const labelTitle = ballTitleById.get(bid) ?? bid;
+                            const labelTitle = resolveSafeBallTitle(bid);
                             return (
                               <div
                                 key={bid}

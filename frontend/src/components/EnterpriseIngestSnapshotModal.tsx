@@ -45,9 +45,17 @@ interface Props {
   custody: CustodyOverviewPayload | null;
   onClusterMutated: () => Promise<void>;
   onToast: (text: string, kind?: "ok" | "err") => void;
+  initialTab?: "ingest" | "snapshots";
 }
 
 type StudioTab = "document_ingestor" | "snapshot_timemachine";
+
+const BALL_TYPE_LABEL: Record<string, string> = {
+  DATA: "业务资料",
+  SKILL: "计算工具",
+  AUTHORITY: "审批权限",
+  REDLINE: "风控底线",
+};
 
 const FALLBACK_INGEST_SAMPLES: EnterpriseIngestSampleItem[] = [
   {
@@ -55,9 +63,8 @@ const FALLBACK_INGEST_SAMPLES: EnterpriseIngestSampleItem[] = [
     doc_title: "2026Q4 特种合金钢阶梯价格与全国分仓安全库存台账",
     doc_format: "CSV",
     target_department: "供应链与销售部",
-    target_slot_id: "slot_sales_01",
     description:
-      "包含6大特钢牌号的基础吨价、50吨/200吨阶梯折扣系数、保底毛利率红线与华东/华南/西南分仓实时库存水位",
+      "包含6大特钢牌号的基础吨价、50吨/200吨阶梯折扣系数、保底毛利率底线与华东/华南/西南分仓实时库存水位",
     raw_content: `sku_code,material_name,spec_grade,base_price_cny_per_ton,tier_50t_discount,tier_200t_discount,min_margin_redline,stock_tons_east,stock_tons_south,lead_time_days
 ST-316L-01,医用级超低碳奥氏体不锈钢棒,ASTM_316LVM,28500,0.96,0.92,0.18,145,80,3
 ST-TI64-02,航空级钛合金精密锻件坯料,TC4_ELI,168000,0.95,0.90,0.22,32,18,7
@@ -70,7 +77,6 @@ ST-H13-05,精密压铸热作模具钢模块,NADCA_207,19600,0.95,0.91,0.17,210,1
     doc_title: "800V碳化硅电驱系统核心BOM采购清单与供应商准入规范",
     doc_format: "JSON",
     target_department: "研发与采购中心",
-    target_slot_id: "slot_leader_01",
     description:
       "ERP导出的新能源汽车800V电驱总成BOM结构、单套定额成本、独家芯片断供备选切换阈值及采购特批权限规则",
     raw_content: JSON.stringify(
@@ -123,79 +129,32 @@ ST-H13-05,精密压铸热作模具钢模块,NADCA_207,19600,0.95,0.91,0.17,210,1
     doc_title: "2026年度省级核心经销商阶梯返利与断供违约金主合同",
     doc_format: "CONTRACT_MD",
     target_department: "法务与财务风控部",
-    target_slot_id: "slot_finance_01",
     description:
-      "涵盖季度提货阶梯返点核算公式、延误交付日违约金计算方法、授信账期审批权限边界及反商业贿赂与防窜货红线",
+      "涵盖季度提货阶梯返点核算公式、延误交付日违约金计算方法、授信账期审批权限边界及反商业贿赂与防窜货底线",
     raw_content: `# 2026年度省级核心经销商战略合作与风控主合同
 
-## 第一条：季度提货额阶梯返利核算公式 (SKILL & DATA)
+## 第一条：季度提货额阶梯返利核算公式
 1. 季度实际回款提货额 < 300 万元：不享受阶梯返利（返利比例 0%）；
 2. 季度回款提货额在 300 万元（含）至 800 万元之间：按全额的 3.5% 计提季度货款抵扣券；
 3. 季度回款提货额 ≥ 800 万元：基础返利 3.5%，且超出 800 万元部分额外奖励 6.0% 阶梯返利；
 4. 紧急加急冷链/专车配送费：距离 ≤ 500km 按 1200 元/车收取；超出 500km 部分按 2.2 元/公里累加。
 
-## 第二条：交付延误违约金与赔付上限 (SKILL)
+## 第二条：交付延误违约金与赔付上限
 1. 若因卖方排产或物流原因导致逾期交货超过 48 小时，每逾期 1 天，按逾期批次货值的 0.4% 计提履约违约金；
 2. 单笔订单累计逾期违约金总额最高不得超过该批次合同总额的 12.0%。
 
-## 第三条：授信账期与折扣特批权限边界 (AUTHORITY)
+## 第三条：授信账期与折扣特批权限边界
 1. 标准现汇结算或 30 天以内银行承兑汇票：由一线商务专员直接核准放行；
 2. 申请 31~60 天授信账期，或单笔促销折让在 5.0%~10.0% 之间：必须经大区业务组长审批；
 3. 申请超过 60 天账期，或单笔折让超过 10.0%：必须提交财务总监与总办联签。
 
-## 第四条：零容忍合规与防窜货高压红线 (REDLINE)
-1. 【防窜货红线】严禁经销商跨省低价倾销或涂改产品唯一追溯激光码，违者立即冻结全额返利并扣除 50 万元履约保证金；
-2. 【税务与底价红线】严禁通过拆分合同逃避单笔审批阈值、严禁开具无真实货物交易的虚开发票、严禁向外部透露集团出厂净毛利底线（≥18%）。`,
+## 第四条：零容忍合规与防窜货风控底线
+1. 【防窜货底线】严禁经销商跨省低价倾销或涂改产品唯一追溯激光码，违者立即冻结全额返利并扣除 50 万元履约保证金；
+2. 【税务与底价底线】严禁通过拆分合同逃避单笔审批阈值、严禁开具无真实货物交易的虚开发票、严禁向外部透露集团出厂净毛利底线（≥18%）。`,
   },
 ];
 
-const FALLBACK_SLOTS: UnitSlot[] = [
-  {
-    slot_id: "slot_sales_01",
-    slot_name: "一线业务与跟单工位",
-    department: "销售业务部",
-    ball_ids: [],
-    borrowed_balls: [],
-    occupant_type: "HUMAN",
-    occupant_id: "role_frontline_01",
-  },
-  {
-    slot_id: "slot_leader_01",
-    slot_name: "基层业务主管工位",
-    department: "销售管理部",
-    ball_ids: [],
-    borrowed_balls: [],
-    occupant_type: "HYBRID_TRANSITION",
-    occupant_id: "role_leader_01",
-  },
-  {
-    slot_id: "slot_finance_01",
-    slot_name: "财务风控与核算工位",
-    department: "财务风控部",
-    ball_ids: [],
-    borrowed_balls: [],
-    occupant_type: "HUMAN",
-    occupant_id: "role_finance_01",
-  },
-  {
-    slot_id: "slot_manager_01",
-    slot_name: "部门运营中枢主管工位",
-    department: "运营管理部",
-    ball_ids: [],
-    borrowed_balls: [],
-    occupant_type: "HYBRID_TRANSITION",
-    occupant_id: "role_manager_01",
-  },
-  {
-    slot_id: "slot_boss_01",
-    slot_name: "顶层总办与董事会席位",
-    department: "总办董事会",
-    ball_ids: [],
-    borrowed_balls: [],
-    occupant_type: "HUMAN",
-    occupant_id: "role_boss_01",
-  },
-];
+// FALLBACK_SLOTS 已移除：严格绑定 overview.all_slots，空数组时显示空态提示并禁用提交
 
 function normalizeIngestSamples(raw: unknown): EnterpriseIngestSampleItem[] {
   const list = Array.isArray(raw)
@@ -274,25 +233,52 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
   overview,
   onClusterMutated,
   onToast,
+  initialTab,
 }) => {
-  const [activeTab, setActiveTab] = useState<StudioTab>("document_ingestor");
+  const [activeTab, setActiveTab] = useState<StudioTab>(
+    initialTab === "snapshots" ? "snapshot_timemachine" : "document_ingestor"
+  );
 
-  // Available Slots
+  useEffect(() => {
+    if (!open || !initialTab) return;
+    setActiveTab(
+      initialTab === "snapshots" ? "snapshot_timemachine" : "document_ingestor"
+    );
+  }, [open, initialTab]);
+
+  // Available Real Slots (no FALLBACK_SLOTS)
   const availableSlots = useMemo<UnitSlot[]>(() => {
     const map = new Map<string, UnitSlot>();
     for (const s of overview?.all_slots ?? []) {
-      map.set(s.slot_id, s);
-    }
-    if (overview?.my_slot && !map.has(overview.my_slot.slot_id)) {
-      map.set(overview.my_slot.slot_id, overview.my_slot);
-    }
-    for (const fb of FALLBACK_SLOTS) {
-      if (!map.has(fb.slot_id)) {
-        map.set(fb.slot_id, fb);
+      if (s?.slot_id && !s.slot_id.startsWith("SLOT_STANDBY_")) {
+        map.set(s.slot_id, s);
       }
+    }
+    if (
+      overview?.my_slot &&
+      !overview.my_slot.slot_id.startsWith("SLOT_STANDBY_") &&
+      !map.has(overview.my_slot.slot_id)
+    ) {
+      map.set(overview.my_slot.slot_id, overview.my_slot);
     }
     return Array.from(map.values());
   }, [overview]);
+
+  const formatSlotOption = (s: UnitSlot) => {
+    const occ = overview?.all_profiles?.find(
+      (a) => a.user_id === s.occupant_id || a.slot_id === s.slot_id
+    );
+    const occLabel =
+      occ?.name || (s.occupant_type === "HUMAN" ? "在岗成员" : "智能协同");
+    return `${s.slot_name}（${s.department || "核心业务部门"} / ${occLabel}）`;
+  };
+
+  const getSlotDisplayName = (slotId?: string | null) => {
+    if (!slotId) return "待分配岗位";
+    const found = availableSlots.find((s) => s.slot_id === slotId);
+    if (found) return `${found.slot_name}（${found.department}）`;
+    return "目标业务岗位";
+  };
 
   // Tab 1 State: Document Ingestor
   const [samples, setSamples] = useState<EnterpriseIngestSampleItem[]>(
@@ -308,7 +294,7 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
   const [targetDepartment, setTargetDepartment] = useState(
     FALLBACK_INGEST_SAMPLES[0].target_department
   );
-  const [targetSlotId, setTargetSlotId] = useState<string>(account.slot_id);
+  const [targetSlotId, setTargetSlotId] = useState<string>(account.slot_id || "");
   const [rawContent, setRawContent] = useState(
     FALLBACK_INGEST_SAMPLES[0].raw_content
   );
@@ -324,11 +310,28 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
     "生产集群全量状态快照"
   );
   const [snapshotNote, setSnapshotNote] = useState<string>(
-    "多企业组织架构、工位权能球、外部连接器与 WORM 审计链全量快照"
+    "多部门组织架构、岗位业务模块、外部连接器与防篡改审计账本全量快照"
   );
   const [savingSnapshot, setSavingSnapshot] = useState<boolean>(false);
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [restoredSnapshotBanner, setRestoredSnapshotBanner] = useState<{
+    label: string;
+    enterpriseName?: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (availableSlots.length > 0) {
+      if (
+        !targetSlotId ||
+        !availableSlots.some((s) => s.slot_id === targetSlotId)
+      ) {
+        setTargetSlotId(availableSlots[0].slot_id);
+      }
+    } else if (targetSlotId !== "") {
+      setTargetSlotId("");
+    }
+  }, [availableSlots, targetSlotId]);
 
   const loadSnapshots = async () => {
     setLoadingSnapshots(true);
@@ -366,6 +369,12 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
 
   if (!open) return null;
 
+  const isAdminViewer = Boolean(
+    account.role_view === "boss" ||
+      account.role_view === "manager" ||
+      account.is_custodian_leader
+  );
+
   const handleIngestDocument = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!docTitle.trim() || !rawContent.trim() || ingesting) return;
@@ -382,13 +391,13 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
       setIngestResult(res);
       await onClusterMutated();
       onToast(
-        `📥 深度吞噬完成！已从「${res.doc_title}」编译生成 ${res.created_balls?.length ?? 0
-        } 颗可执行能力球并完成沙箱实测`,
+        `制度导入完成！已从「${res.doc_title}」解析生成 ${res.created_balls?.length ?? 0
+        } 项候选业务模块并完成隔离沙箱校验`,
         "ok"
       );
     } catch (err: unknown) {
       onToast(
-        err instanceof Error ? err.message : "企业文档/台账深度吞噬失败",
+        err instanceof Error ? err.message : "企业制度/台账导入解析失败",
         "err"
       );
     } finally {
@@ -407,7 +416,7 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
       });
       await loadSnapshots();
       onToast(
-        `⏱️ 集群快照「${created.label || snapshotLabel}」已持久化写入磁盘！`,
+        `集群快照「${created.label || snapshotLabel}」已保存写入磁盘！`,
         "ok"
       );
     } catch (err: unknown) {
@@ -429,10 +438,14 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
       });
       await onClusterMutated();
       await loadSnapshots();
+      setRestoredSnapshotBanner({
+        label: snap.label,
+        enterpriseName: snap.enterprise_name,
+      });
       onToast(
         res.message ??
         res.summary ??
-        `⏪ 时间机器回滚成功！全站集群已恢复至快照「${snap.label}」状态`,
+        `时间回滚成功！全站集群已恢复至快照「${snap.label}」状态`,
         "ok"
       );
     } catch (err: unknown) {
@@ -451,7 +464,7 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
     try {
       await deleteClusterSnapshot(snap.snapshot_id);
       await loadSnapshots();
-      onToast(`🗑️ 已删除集群快照「${snap.label}」`, "ok");
+      onToast(`已删除集群快照「${snap.label}」`, "ok");
     } catch (err: unknown) {
       onToast(
         err instanceof Error ? err.message : "删除集群快照失败",
@@ -477,6 +490,14 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
     }
   };
 
+  const formatWorkspaceMode = (mode?: string) => {
+    const m = (mode || "").toUpperCase();
+    if (!m || m === "DISK_READY") return "磁盘就绪 · 可回滚";
+    if (m.includes("CUSTOM") || m.includes("GENESIS")) return "自定义企业形态";
+    if (m.includes("SEED") || m.includes("DEFAULT")) return "标准基线形态";
+    return "可回滚快照";
+  };
+
   return (
     <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
       <div className="bg-[#131314] border border-[#2d2e30] rounded-xl w-full max-w-6xl max-h-[92vh] flex flex-col shadow-2xl overflow-hidden text-xs text-[#e3e3e3]">
@@ -489,22 +510,20 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
             <div>
               <div className="flex items-center gap-2">
                 <h2 className="text-sm font-semibold text-[#e3e3e3]">
-                  企业表格/合同深度吞噬器 &amp; 集群快照时间机器 (Enterprise Ingestor
-                  &amp; Time-Machine)
+                  企业制度导入中心与集群快照时间机器
                 </h2>
-                <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-[#81c995]/15 text-[#81c995] border border-[#81c995]/30">
-                  Pillar 3 · Multimodal Ingest &amp; Snapshots v5.0
+                <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[#81c995]/15 text-[#81c995] border border-[#81c995]/30">
+                  文档解析建规 · 集群状态回滚
                 </span>
               </div>
               <p className="text-[11px] text-[#9aa0a6] mt-0.5">
-                一键吞噬真实 CSV 台账、ERP BOM JSON 与法务主合同并自动锻造可查表计价的
-                Python 技能球；支持全量集群磁盘快照与一键时间回滚
+                职责定位：批量导入 CSV 台账、ERP 物料清单与法务主合同并解析为可执行查表/计价业务模块；支持全量集群快照保存与一键时间回滚（单条规则微调与拆分请前往「能力中心」）
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2.5">
-            <div className="px-2.5 py-1 rounded bg-[#131314] border border-[#2d2e30] font-mono text-[11px] text-[#9aa0a6] flex items-center gap-1.5">
+            <div className="px-2.5 py-1 rounded bg-[#131314] border border-[#2d2e30] text-[11px] text-[#9aa0a6] flex items-center gap-1.5">
               <HardDrive className="w-3.5 h-3.5 text-[#81c995]" />
               <span>磁盘快照点: {snapshots.length} 个</span>
             </div>
@@ -530,7 +549,7 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
                 }`}
             >
               <UploadCloud className="w-3.5 h-3.5" />
-              <span>📥 CSV台账 / ERP JSON / 合同深度吞噬拆球</span>
+              <span>CSV台账 / ERP清单 / 合同制度导入</span>
             </button>
 
             <button
@@ -545,12 +564,12 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
                 }`}
             >
               <Clock className="w-3.5 h-3.5" />
-              <span>⏱️ 集群状态快照与时间机器 (Time-Machine)</span>
+              <span>集群状态快照与时间回滚</span>
             </button>
           </div>
 
-          <div className="text-[11px] font-mono text-[#9aa0a6]">
-            当前操作工位: <span className="text-[#e3e3e3]">{account.slot_id}</span>
+          <div className="text-[11px] text-[#9aa0a6]">
+            当前操作岗位: <span className="text-[#e3e3e3] font-semibold">{account.name}（{account.title}）</span>
           </div>
         </div>
 
@@ -565,11 +584,11 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
                     <Sparkles className="w-4 h-4 text-[#81c995]" />
                     <span className="font-semibold text-[#e3e3e3]">
                       三份高保真企业原始数据样本一键载入
-                      {loadingSamples ? " (同步样本中...)" : ""}
+                      {loadingSamples ? "（同步样本中...）" : ""}
                     </span>
                   </div>
                   <span className="text-[11px] text-[#9aa0a6]">
-                    支持 CSV 价格库存台账 · JSON ERP BOM 清单 · Markdown 经销商主合同
+                    支持 CSV 价格库存台账 · JSON 物料清单 · Markdown 经销商主合同
                   </span>
                 </div>
 
@@ -577,6 +596,14 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
                   {samples.map((s, idx) => {
                     const isSelected = docTitle === s.doc_title;
                     const fmt = (s.doc_format || "AUTO").toUpperCase();
+                    const fmtLabel =
+                      fmt === "CONTRACT_MD"
+                        ? "合同文本"
+                        : fmt === "CSV"
+                          ? "CSV台账"
+                          : fmt === "JSON"
+                            ? "JSON清单"
+                            : "自动识别";
                     return (
                       <button
                         key={s.sample_id ?? idx}
@@ -593,7 +620,12 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
                           setTargetDepartment(
                             s.target_department || "核心业务部"
                           );
-                          if (s.target_slot_id) {
+                          if (
+                            s.target_slot_id &&
+                            availableSlots.some(
+                              (sl) => sl.slot_id === s.target_slot_id
+                            )
+                          ) {
                             setTargetSlotId(s.target_slot_id);
                           }
                           setRawContent(s.raw_content);
@@ -611,8 +643,8 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
                             >
                               {s.doc_title}
                             </span>
-                            <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-[#282a2c] text-[#a8c7fa] shrink-0">
-                              {fmt}
+                            <span className="px-1.5 py-0.5 rounded text-[10px] bg-[#282a2c] text-[#a8c7fa] shrink-0">
+                              {fmtLabel}
                             </span>
                           </div>
                           {s.description && (
@@ -621,7 +653,7 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
                             </p>
                           )}
                         </div>
-                        <div className="text-[10px] font-mono text-[#9aa0a6] pt-1 border-t border-[#2d2e30]/60">
+                        <div className="text-[10px] text-[#9aa0a6] pt-1 border-t border-[#2d2e30]/60">
                           归属部门: {s.target_department}
                         </div>
                       </button>
@@ -629,11 +661,17 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
                   })}
                 </div>
 
+                {availableSlots.length === 0 && (
+                  <div className="p-3 rounded-lg bg-[#fdd663]/10 border border-[#fdd663]/30 text-[11px] text-[#fdd663]">
+                    当前暂无已加载的企业岗位数据，请先在工作台完成企业架构初始化后再执行制度导入与岗位分配。
+                  </div>
+                )}
+
                 <form onSubmit={handleIngestDocument} className="space-y-3 pt-1">
                   <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
                     <div className="space-y-1">
                       <label className="text-[11px] text-[#9aa0a6] block">
-                        台账 / 合同名称 (`doc_title`)
+                        台账 / 合同名称
                       </label>
                       <input
                         required
@@ -645,7 +683,7 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
 
                     <div className="space-y-1">
                       <label className="text-[11px] text-[#9aa0a6] block">
-                        模态格式 (`doc_format`)
+                        文档格式
                       </label>
                       <select
                         value={docFormat}
@@ -660,18 +698,18 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
                         }
                         className="w-full bg-[#131314] border border-[#3c4043] focus:border-[#81c995] rounded-lg px-3 py-2 text-xs text-[#e3e3e3] outline-none"
                       >
-                        <option value="CSV">CSV (阶梯价格/库存结构化台账)</option>
-                        <option value="JSON">JSON (ERP BOM表/系统接口配置)</option>
+                        <option value="CSV">CSV 阶梯价格/库存结构化台账</option>
+                        <option value="JSON">JSON 物料清单/系统配置</option>
                         <option value="CONTRACT_MD">
-                          CONTRACT_MD (经销商返利/法务主合同)
+                          经销商返利/法务主合同文本
                         </option>
-                        <option value="AUTO">AUTO (自动嗅探识别格式)</option>
+                        <option value="AUTO">自动识别文档格式</option>
                       </select>
                     </div>
 
                     <div className="space-y-1">
                       <label className="text-[11px] text-[#9aa0a6] block">
-                        目标业务部门 (`target_department`)
+                        目标业务部门
                       </label>
                       <input
                         required
@@ -683,32 +721,37 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
 
                     <div className="space-y-1">
                       <label className="text-[11px] text-[#9aa0a6] block">
-                        自动挂载至目标工位 (`target_slot_id`)
+                        目标归属岗位
                       </label>
                       <select
                         value={targetSlotId}
                         onChange={(e) => setTargetSlotId(e.target.value)}
-                        className="w-full bg-[#131314] border border-[#3c4043] focus:border-[#81c995] rounded-lg px-3 py-2 text-xs text-[#e3e3e3] outline-none"
+                        disabled={availableSlots.length === 0}
+                        className="w-full bg-[#131314] border border-[#3c4043] focus:border-[#81c995] rounded-lg px-3 py-2 text-xs text-[#e3e3e3] outline-none disabled:opacity-50"
                       >
-                        {availableSlots.map((s) => (
-                          <option key={s.slot_id} value={s.slot_id}>
-                            {s.slot_name} ({s.slot_id})
-                          </option>
-                        ))}
+                        {availableSlots.length === 0 ? (
+                          <option value="">暂无可用岗位</option>
+                        ) : (
+                          availableSlots.map((s) => (
+                            <option key={s.slot_id} value={s.slot_id}>
+                              {formatSlotOption(s)}
+                            </option>
+                          ))
+                        )}
                       </select>
                     </div>
                   </div>
 
                   <div className="space-y-1">
                     <label className="text-[11px] text-[#9aa0a6] block">
-                      原始 CSV 台账 / ERP JSON / 合同全文内容 (`raw_content`)
+                      原始台账 / 清单 / 合同全文内容
                     </label>
                     <textarea
                       required
                       rows={6}
                       value={rawContent}
                       onChange={(e) => setRawContent(e.target.value)}
-                      placeholder="粘贴企业 CSV 表格、JSON 数据或合同 Markdown 文本..."
+                      placeholder="粘贴企业 CSV 表格、JSON 数据或合同文本..."
                       className="w-full bg-[#0d0e10] border border-[#3c4043] focus:border-[#81c995] rounded-lg px-3 py-2 font-mono text-[11px] text-[#e3e3e3] outline-none leading-relaxed"
                     />
                   </div>
@@ -722,15 +765,17 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
                         className="rounded border-[#3c4043] bg-[#131314] text-[#81c995]"
                       />
                       <span>
-                        内嵌原始字典并自动编译可执行的 Python 查表/计价技能球 (`SKILL`)，当场在
-                        `python -I` 沙箱中实弹验证
+                        内嵌原始数据字典并自动生成可执行的查表/计价计算工具，当场在隔离沙箱执行环境中校验
                       </span>
                     </label>
 
                     <button
                       type="submit"
                       disabled={
-                        ingesting || !docTitle.trim() || !rawContent.trim()
+                        ingesting ||
+                        !docTitle.trim() ||
+                        !rawContent.trim() ||
+                        availableSlots.length === 0
                       }
                       className="px-5 py-2 rounded-lg bg-[#81c995] hover:bg-[#95d5a7] text-[#0d3b1e] font-semibold text-xs flex items-center gap-2 disabled:opacity-40 transition shadow-md"
                     >
@@ -738,13 +783,13 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
                         <>
                           <Loader2 className="w-4 h-4 animate-spin" />
                           <span>
-                            正在解析 Schema 画像、编译四维球体并运行沙箱实测...
+                            正在解析结构画像、生成业务模块并运行隔离沙箱验证...
                           </span>
                         </>
                       ) : (
                         <>
                           <UploadCloud className="w-4 h-4" />
-                          <span>🧬 深度吞噬并编译可执行球体</span>
+                          <span>文档解析建规并生成业务模块</span>
                         </>
                       )}
                     </button>
@@ -762,7 +807,7 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
                         <CheckCircle2 className="w-5 h-5 text-[#81c995]" />
                         <div>
                           <div className="font-semibold text-sm text-[#e3e3e3]">
-                            {ingestResult.doc_title} · 深度吞噬完成
+                            {ingestResult.doc_title} · 制度导入完成
                           </div>
                           <div className="text-[11px] text-[#9aa0a6]">
                             {ingestResult.summary}
@@ -770,15 +815,34 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2 font-mono text-[11px]">
+                      <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                        <span className="px-2.5 py-1 rounded bg-[#fdd663]/15 text-[#fdd663] border border-[#fdd663]/30 font-semibold">
+                          待管理员复核
+                        </span>
                         <span className="px-2.5 py-1 rounded bg-[#131314] border border-[#2d2e30] text-[#a8c7fa]">
-                          Format: {ingestResult.detected_format}
+                          格式: {ingestResult.detected_format}
                         </span>
                         <span className="px-2.5 py-1 rounded bg-[#131314] border border-[#2d2e30] text-[#81c995]">
-                          Mounted: {ingestResult.mounted_to_slot_id ?? targetSlotId}
+                          归属岗位:{" "}
+                          {getSlotDisplayName(
+                            ingestResult.mounted_to_slot_id ?? targetSlotId
+                          )}
                         </span>
                       </div>
                     </div>
+
+                    {isAdminViewer && (
+                      <div className="p-3 rounded-lg bg-[#131314] border border-[#a8c7fa]/35 text-[11px] text-[#a8c7fa] flex items-start justify-between gap-3">
+                        <div className="space-y-0.5">
+                          <div className="font-semibold text-[#e3e3e3]">
+                            当前企业成员初始体验口令与登录指引（管理员可见）
+                          </div>
+                          <p className="text-[#9aa0a6]">
+                            制度导入并生成新业务模块后，生成的计算工具与操作规程默认进入「待管理员复核」候选池。若企业新设岗位成员尚未配置登录密码，请管理员前往「经营后台 → 岗位概览」为对应岗位成员初始化专属登录口令后再通知员工登录体验。
+                          </p>
+                        </div>
+                      </div>
+                    )}
 
                     {/* Schema Profile & Sandbox Verification Grid */}
                     <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-1">
@@ -787,10 +851,10 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
                         <div className="flex items-center justify-between">
                           <span className="font-semibold text-[#a8c7fa] flex items-center gap-1.5">
                             <Table className="w-3.5 h-3.5" />
-                            <span>数据表结构与统计画像 (`schema_profile`)</span>
+                            <span>数据表结构与统计画像</span>
                           </span>
-                          <span className="font-mono text-[10px] text-[#9aa0a6]">
-                            Ingestion #{ingestResult.ingestion_id}
+                          <span className="text-[10px] text-[#9aa0a6]">
+                            结构化解析完成
                           </span>
                         </div>
                         <pre className="p-2.5 rounded bg-[#18191b] border border-[#2d2e30] font-mono text-[10px] text-[#e3e3e3] overflow-x-auto max-h-44 whitespace-pre-wrap">
@@ -799,78 +863,117 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
                       </div>
 
                       {/* Sandbox Verification */}
-                      <div className="p-3 rounded-lg bg-[#131314] border border-[#81c995]/40 space-y-2">
-                        <div className="flex items-center justify-between">
-                          <span className="font-semibold text-[#81c995] flex items-center gap-1.5">
-                            <Terminal className="w-3.5 h-3.5" />
-                            <span>
-                              沙箱实弹验证徽章 (`sandbox_verification` · python -I)
-                            </span>
-                          </span>
-                          <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-[#81c995]/20 text-[#81c995] font-bold">
-                            {ingestResult.sandbox_verification?.verified !==
-                              false &&
-                              ingestResult.sandbox_verification?.executed_ok !==
-                              false
-                              ? "✓ CLEANROOM_VERIFIED"
-                              : "SANDBOX_CHECKED"}
-                          </span>
-                        </div>
-                        <pre className="p-2.5 rounded bg-[#18191b] border border-[#2d2e30] font-mono text-[10px] text-[#81c995] overflow-x-auto max-h-44 whitespace-pre-wrap">
-                          {JSON.stringify(
-                            ingestResult.sandbox_verification,
-                            null,
-                            2
-                          )}
-                        </pre>
-                      </div>
+                      {(() => {
+                        const sv = ingestResult.sandbox_verification;
+                        const isSandboxPassed =
+                          sv?.passed === true ||
+                          sv?.verified === true ||
+                          sv?.executed_ok === true;
+                        const isSandboxFailed = sv?.passed === false;
+                        const badgeCls = isSandboxPassed
+                          ? "bg-[#81c995]/20 text-[#81c995]"
+                          : isSandboxFailed
+                            ? "bg-[#f28b82]/20 text-[#f28b82]"
+                            : "bg-[#fdd663]/20 text-[#fdd663]";
+                        const badgeText = isSandboxPassed
+                          ? "✓ 隔离沙箱验证通过"
+                          : isSandboxFailed
+                            ? "⚠ 沙箱验证未通过，请人工复核"
+                            : "⚠ 待复核 · 未返回实算通过标志";
+                        return (
+                          <div
+                            className={`p-3 rounded-lg bg-[#131314] border space-y-2 ${
+                              isSandboxPassed
+                                ? "border-[#81c995]/40"
+                                : isSandboxFailed
+                                  ? "border-[#f28b82]/40"
+                                  : "border-[#fdd663]/40"
+                            }`}
+                          >
+                            <div className="flex items-center justify-between">
+                              <span
+                                className={`font-semibold flex items-center gap-1.5 ${
+                                  isSandboxPassed
+                                    ? "text-[#81c995]"
+                                    : isSandboxFailed
+                                      ? "text-[#f28b82]"
+                                      : "text-[#fdd663]"
+                                }`}
+                              >
+                                <Terminal className="w-3.5 h-3.5" />
+                                <span>隔离沙箱实算验证结果</span>
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded text-[10px] font-bold ${badgeCls}`}
+                              >
+                                {badgeText}
+                              </span>
+                            </div>
+                            <pre className="p-2.5 rounded bg-[#18191b] border border-[#2d2e30] font-mono text-[10px] text-[#81c995] overflow-x-auto max-h-44 whitespace-pre-wrap">
+                              {JSON.stringify(
+                                ingestResult.sandbox_verification,
+                                null,
+                                2
+                              )}
+                            </pre>
+                          </div>
+                        );
+                      })()}
                     </div>
                   </div>
 
-                  {/* Newly Minted Capability Balls */}
+                  {/* Newly Minted Capability Modules */}
                   <div className="p-4 rounded-xl bg-[#18191b] border border-[#2d2e30] space-y-3">
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2">
                         <Layers className="w-4 h-4 text-[#a8c7fa]" />
                         <span className="font-semibold text-[#e3e3e3]">
-                          新诞生的四维原子能力球 (`created_balls`: DATA / SKILL /
-                          AUTHORITY / REDLINE)
+                          新生成的业务模块（业务资料 / 计算工具 / 审批权限 / 风控底线）
                         </span>
                       </div>
-                      <span className="font-mono text-[11px] text-[#81c995]">
-                        共生成 {ingestResult.created_balls?.length ?? 0} 颗球体
+                      <span className="text-[11px] text-[#81c995]">
+                        共生成 {ingestResult.created_balls?.length ?? 0} 项业务模块
                       </span>
                     </div>
 
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                      {(ingestResult.created_balls ?? []).map((b, idx) => (
-                        <div
-                          key={b.ball_id ?? idx}
-                          className="p-3.5 rounded-lg bg-[#131314] border border-[#2d2e30] space-y-2"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2">
-                              <span
-                                className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold border ${ballTypeBadge(
-                                  b.ball_type
-                                )}`}
-                              >
-                                {b.ball_type}
-                              </span>
-                              <span className="font-semibold text-[#e3e3e3] text-xs">
-                                {b.title}
+                      {(ingestResult.created_balls ?? []).map((b, idx) => {
+                        const statusStr = String(b.status || "CANDIDATE").toUpperCase();
+                        const statusLabel =
+                          statusStr === "ACTIVE"
+                            ? "已生效"
+                            : statusStr === "REJECTED"
+                              ? "已驳回"
+                              : "待管理员复核";
+                        return (
+                          <div
+                            key={b.ball_id ?? idx}
+                            className="p-3.5 rounded-lg bg-[#131314] border border-[#2d2e30] space-y-2"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <span
+                                  className={`px-2 py-0.5 rounded text-[10px] font-bold border ${ballTypeBadge(
+                                    b.ball_type
+                                  )}`}
+                                >
+                                  {BALL_TYPE_LABEL[b.ball_type] ?? "业务模块"}
+                                </span>
+                                <span className="font-semibold text-[#e3e3e3] text-xs">
+                                  {b.title}
+                                </span>
+                              </div>
+                              <span className="px-2 py-0.5 rounded text-[10px] bg-[#fdd663]/15 text-[#fdd663] border border-[#fdd663]/30">
+                                {statusLabel}
                               </span>
                             </div>
-                            <span className="font-mono text-[10px] text-[#9aa0a6]">
-                              {b.ball_id}
-                            </span>
-                          </div>
 
-                          <pre className="p-2.5 rounded bg-[#18191b] border border-[#2d2e30] font-mono text-[10px] text-[#e3e3e3] max-h-36 overflow-y-auto whitespace-pre-wrap">
-                            {b.content}
-                          </pre>
-                        </div>
-                      ))}
+                            <pre className="p-2.5 rounded bg-[#18191b] border border-[#2d2e30] font-mono text-[10px] text-[#e3e3e3] max-h-36 overflow-y-auto whitespace-pre-wrap">
+                              {b.content}
+                            </pre>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 </div>
@@ -879,27 +982,53 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
           ) : (
             /* Tab 2: Cluster Snapshot & Time-Machine */
             <div className="space-y-4">
+              {restoredSnapshotBanner && isAdminViewer && (
+                <div className="p-3.5 rounded-xl bg-[#18191b] border border-[#81c995]/50 flex items-start justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="font-semibold text-xs text-[#81c995] flex items-center gap-1.5">
+                      <CheckCircle2 className="w-4 h-4" />
+                      <span>
+                        已恢复至快照「{restoredSnapshotBanner.label}」
+                        {restoredSnapshotBanner.enterpriseName
+                          ? `（企业：${restoredSnapshotBanner.enterpriseName}）`
+                          : ""}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[#9aa0a6]">
+                      当前企业成员初始体验口令与登录指引：恢复快照后，已配置口令的岗位成员可直接凭原口令登录；显示「待配密」的新增岗位成员，请管理员在「经营后台 → 岗位概览」为其设置初始登录密码后再通知成员使用。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setRestoredSnapshotBanner(null)}
+                    className="text-[#9aa0a6] hover:text-[#e3e3e3] text-[11px] shrink-0"
+                  >
+                    收起提示
+                  </button>
+                </div>
+              )}
+
               {/* Save New Snapshot Card */}
               <form
                 onSubmit={handleSaveSnapshot}
                 className="p-4 rounded-xl bg-[#18191b] border border-[#2d2e30] space-y-3"
               >
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <Save className="w-4 h-4 text-[#a8c7fa]" />
                     <span className="font-semibold text-[#e3e3e3]">
-                      创建全量集群磁盘快照 (`POST /api/v1/snapshots/save`)
+                      创建全量集群快照
                     </span>
                   </div>
                   <span className="text-[11px] text-[#9aa0a6]">
-                    完整冻结当前部门拓扑、工位容器、账号权限、能力球库与 WORM 审计链状态
+                    完整保存当前部门拓扑、岗位配置、账号权限、业务模块库与防篡改审计账本状态
                   </span>
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
                   <div className="space-y-1">
                     <label className="text-[11px] text-[#9aa0a6] block">
-                      快照标签名称 (`label`)
+                      快照名称
                     </label>
                     <input
                       required
@@ -912,12 +1041,12 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
 
                   <div className="space-y-1">
                     <label className="text-[11px] text-[#9aa0a6] block">
-                      快照备注说明 (`note`)
+                      备注说明
                     </label>
                     <input
                       value={snapshotNote}
                       onChange={(e) => setSnapshotNote(e.target.value)}
-                      placeholder="输入保存原因或实验节点说明..."
+                      placeholder="输入保存原因或阶段节点说明..."
                       className="w-full bg-[#131314] border border-[#3c4043] focus:border-[#a8c7fa] rounded-lg px-3 py-2 text-xs text-[#e3e3e3] outline-none"
                     />
                   </div>
@@ -930,12 +1059,12 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
                     {savingSnapshot ? (
                       <>
                         <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>正在序列化集群状态并写入磁盘...</span>
+                        <span>正在保存集群状态并写入磁盘...</span>
                       </>
                     ) : (
                       <>
                         <Save className="w-4 h-4" />
-                        <span>💾 立即保存当前全量集群快照</span>
+                        <span>立即保存当前全量集群快照</span>
                       </>
                     )}
                   </button>
@@ -948,7 +1077,7 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
                   <div className="flex items-center gap-2">
                     <History className="w-4 h-4 text-[#81c995]" />
                     <span className="font-semibold text-[#e3e3e3]">
-                      历史磁盘快照列表与一键时间回滚 (`GET /api/v1/snapshots/list`)
+                      历史快照列表与一键时间回滚
                     </span>
                   </div>
                   <button
@@ -956,7 +1085,7 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
                     onClick={loadSnapshots}
                     className="px-2.5 py-1 rounded bg-[#131314] hover:bg-[#282a2c] border border-[#3c4043] text-[11px] text-[#9aa0a6] hover:text-[#e3e3e3] transition"
                   >
-                    {loadingSnapshots ? "刷新中..." : "🔄 刷新快照列表"}
+                    {loadingSnapshots ? "刷新中..." : "刷新快照列表"}
                   </button>
                 </div>
 
@@ -967,7 +1096,7 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
                       当前暂无已保存的磁盘快照记录
                     </div>
                     <p className="text-[11px] text-[#9aa0a6]">
-                      点击上方「💾 立即保存当前全量集群快照」即可创建第一个时间锚点，随时一键回滚恢复
+                      点击上方「立即保存当前全量集群快照」即可创建第一个时间锚点，随时一键回滚恢复
                     </p>
                   </div>
                 ) : (
@@ -993,29 +1122,21 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
                                 <div className="font-semibold text-xs text-[#e3e3e3] flex items-center gap-2 flex-wrap">
                                   <span>{snap.label}</span>
                                 </div>
-                                <div className="font-mono text-[10px] text-[#9aa0a6] mt-0.5">
-                                  ID: {snap.snapshot_id} · 保存于:{" "}
-                                  {snap.created_at}
+                                <div className="text-[10px] text-[#9aa0a6] mt-0.5">
+                                  保存时间: {snap.created_at}
                                 </div>
                               </div>
-                              <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-[#81c995]/15 text-[#81c995] border border-[#81c995]/30 shrink-0">
-                                {snap.workspace_mode || "DISK_READY"}
+                              <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[#81c995]/15 text-[#81c995] border border-[#81c995]/30 shrink-0">
+                                {formatWorkspaceMode(snap.workspace_mode)}
                               </span>
                             </div>
 
-                            {(snap.enterprise_name || snap.workspace_mode) && (
+                            {snap.enterprise_name && (
                               <div className="flex flex-wrap items-center gap-1.5">
-                                {snap.enterprise_name && (
-                                  <span className="px-2 py-0.5 rounded text-[10px] bg-[#a8c7fa]/15 text-[#a8c7fa] border border-[#a8c7fa]/30 flex items-center gap-1">
-                                    <Building2 className="w-3 h-3 shrink-0" />
-                                    <span>{snap.enterprise_name}</span>
-                                  </span>
-                                )}
-                                {snap.workspace_mode && (
-                                  <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-[#fdd663]/10 text-[#fdd663] border border-[#fdd663]/30">
-                                    MODE: {snap.workspace_mode}
-                                  </span>
-                                )}
+                                <span className="px-2 py-0.5 rounded text-[10px] bg-[#a8c7fa]/15 text-[#a8c7fa] border border-[#a8c7fa]/30 flex items-center gap-1">
+                                  <Building2 className="w-3 h-3 shrink-0" />
+                                  <span>{snap.enterprise_name}</span>
+                                </span>
                               </div>
                             )}
 
@@ -1026,38 +1147,38 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
                             )}
 
                             {/* Stats Pills */}
-                            <div className="grid grid-cols-4 gap-1.5 pt-1 font-mono text-[10px]">
+                            <div className="grid grid-cols-4 gap-1.5 pt-1 text-[10px]">
                               <div className="p-1.5 rounded bg-[#18191b] border border-[#2d2e30] text-center">
                                 <div className="text-[#9aa0a6]">部门数</div>
-                                <div className="text-[#e3e3e3] font-bold">
+                                <div className="text-[#e3e3e3] font-mono font-bold">
                                   {String(deptsCount)}
                                 </div>
                               </div>
                               <div className="p-1.5 rounded bg-[#18191b] border border-[#2d2e30] text-center">
-                                <div className="text-[#9aa0a6]">工位容器</div>
-                                <div className="text-[#a8c7fa] font-bold">
+                                <div className="text-[#9aa0a6]">岗位数</div>
+                                <div className="text-[#a8c7fa] font-mono font-bold">
                                   {String(slotsCount)}
                                 </div>
                               </div>
                               <div className="p-1.5 rounded bg-[#18191b] border border-[#2d2e30] text-center">
                                 <div className="text-[#9aa0a6]">账号体系</div>
-                                <div className="text-[#fdd663] font-bold">
+                                <div className="text-[#fdd663] font-mono font-bold">
                                   {String(accountsCount)}
                                 </div>
                               </div>
                               <div className="p-1.5 rounded bg-[#18191b] border border-[#2d2e30] text-center">
-                                <div className="text-[#9aa0a6]">能力球数</div>
-                                <div className="text-[#81c995] font-bold">
+                                <div className="text-[#9aa0a6]">业务模块</div>
+                                <div className="text-[#81c995] font-mono font-bold">
                                   {String(ballsCount)}
                                 </div>
                               </div>
                             </div>
 
                             {snap.head_hash && (
-                              <div className="flex items-center gap-1.5 font-mono text-[10px] text-[#9aa0a6] pt-1">
+                              <div className="flex items-center gap-1.5 text-[10px] text-[#9aa0a6] pt-1">
                                 <ShieldCheck className="w-3.5 h-3.5 text-[#81c995] shrink-0" />
                                 <span className="truncate">
-                                  WORM Blackbox Hash: {snap.head_hash}
+                                  防篡改审计账本校验摘要: {snap.head_hash.slice(0, 16)}...
                                 </span>
                               </div>
                             )}
@@ -1093,7 +1214,7 @@ export const EnterpriseIngestSnapshotModal: React.FC<Props> = ({
                               ) : (
                                 <>
                                   <RotateCcw className="w-3.5 h-3.5" />
-                                  <span>⏪ 切换/恢复到此企业快照</span>
+                                  <span>切换/恢复到此企业快照</span>
                                 </>
                               )}
                             </button>

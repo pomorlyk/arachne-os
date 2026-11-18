@@ -6,9 +6,10 @@ import asyncio
 import hashlib
 import hmac
 import json
+import re
 import time
 from typing import Any, Literal, Optional
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from pydantic import BaseModel, Field
@@ -27,6 +28,33 @@ class ConnectorBinding(BaseModel):
     mention_list: list[str] = Field(default_factory=list)
     enabled: bool = True
     updated_at: str = Field(default_factory=utc_now_iso)
+
+
+def _sanitize_error_message(text: Any) -> str:
+    raw = str(text or "")
+    if not raw or "://" not in raw:
+        return raw
+
+    def _clean_url(match: re.Match[str]) -> str:
+        url = match.group(0)
+        trailing = ""
+        while url and url[-1] in ".,;:!?)'\"]":
+            trailing = url[-1] + trailing
+            url = url[:-1]
+        try:
+            parts = urlsplit(url)
+            if parts.scheme not in ("http", "https") or not parts.hostname:
+                return match.group(0)
+            host = parts.hostname
+            if ":" in host:
+                host = f"[{host}]"
+            port_part = f":{parts.port}" if parts.port else ""
+            cleaned = urlunsplit((parts.scheme, f"{host}{port_part}", parts.path, "", ""))
+            return f"{cleaned}{trailing}"
+        except Exception:
+            return match.group(0)
+
+    return re.sub(r"https?://[^\s'\"<>]+", _clean_url, raw)
 
 
 def compute_arachne_hmac_signature(
@@ -158,7 +186,7 @@ class HttpWebhookConnector(BaseExternalConnector):
                     if resp.status_code < 500 and resp.status_code != 429:
                         break
             except Exception as exc:
-                last_error = str(exc)
+                last_error = _sanitize_error_message(exc)
 
             if attempt + 1 < self._max_retries:
                 await asyncio.sleep(0.05 * (2**attempt))
@@ -239,7 +267,7 @@ class WeComGroupBotConnector(BaseExternalConnector):
                     "attempts": 1,
                     "dispatched_at": utc_now_iso(),
                     "provider_error": response_body.get("errcode"),
-                    "error": "" if accepted else str(response_body.get("errmsg") or f"HTTP {resp.status_code}"),
+                    "error": "" if accepted else _sanitize_error_message(response_body.get("errmsg") or f"HTTP {resp.status_code}"),
                 }
         except Exception as exc:
             return {
@@ -248,7 +276,7 @@ class WeComGroupBotConnector(BaseExternalConnector):
                 "card_id": card.card_id,
                 "slot_id": card.target_slot_id,
                 "idempotency_key": idemp_key,
-                "error": str(exc),
+                "error": _sanitize_error_message(exc),
                 "attempts": 1,
                 "dispatched_at": utc_now_iso(),
             }
@@ -378,6 +406,7 @@ class ExternalConnectorRegistry:
         if item.get("status") != "FAILED":
             raise ValueError("只能重试已失败的外部派发")
         item["status"] = "PENDING"
+        item["updated_at"] = utc_now_iso()
 
     def verify_callback_signature(
         self,
@@ -445,6 +474,60 @@ class ExternalConnectorRegistry:
         self._callback_receipts = deepcopy(state.get("callback_receipts") or {})
         self._dispatch_history = deepcopy(state.get("dispatch_history") or [])
         self._outbox = deepcopy(state.get("outbox") or {})
+
+    def public_dispatches(self) -> list[dict[str, Any]]:
+        """汇总脱敏后的外部投递队列记录，严禁暴露密钥或端点凭证。"""
+        items: list[dict[str, Any]] = []
+        for outbox_card_id, entry in self._outbox.items():
+            if not isinstance(entry, dict):
+                continue
+            card_data = entry.get("card") if isinstance(entry.get("card"), dict) else {}
+            receipt = entry.get("receipt") if isinstance(entry.get("receipt"), dict) else {}
+            card_id = str(
+                card_data.get("card_id") or receipt.get("card_id") or outbox_card_id or ""
+            )
+            slot_id = str(
+                card_data.get("target_slot_id") or receipt.get("slot_id") or ""
+            )
+            connector_type = str(
+                receipt.get("channel")
+                or (
+                    self.get_binding(slot_id).connector_type
+                    if slot_id
+                    else "LOCAL_WORKBENCH"
+                )
+            )
+            raw_status = str(entry.get("status") or "").upper()
+            status = (
+                raw_status
+                if raw_status in ("PENDING", "SENT", "FAILED")
+                else "PENDING"
+            )
+            attempts = int(receipt.get("attempts") or 0)
+            last_error = (
+                ""
+                if status == "SENT"
+                else _sanitize_error_message(receipt.get("error") or receipt.get("reason") or "")
+            )
+            updated_at = str(
+                entry.get("updated_at")
+                or receipt.get("dispatched_at")
+                or card_data.get("created_at")
+                or ""
+            )
+            items.append(
+                {
+                    "card_id": card_id,
+                    "slot_id": slot_id,
+                    "connector_type": connector_type,
+                    "status": status,
+                    "attempts": attempts,
+                    "last_error": last_error,
+                    "updated_at": updated_at,
+                }
+            )
+        items.sort(key=lambda item: item["updated_at"], reverse=True)
+        return items
 
     def health_summary(self) -> dict[str, Any]:
         counts: dict[str, int] = {}

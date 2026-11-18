@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import inspect
 import re
 import uuid
 from pathlib import Path
@@ -8,6 +10,7 @@ from typing import Any, Optional
 from pydantic import BaseModel, Field
 
 from core.auth_custody import AuthAndCustodyService
+from core.topology_resolver import resolve_slot_by_role_keywords
 from core.schemas import (
     BallType,
     CapabilityBall,
@@ -413,8 +416,8 @@ class EnterpriseGenesisAndFissionEngine:
                 ),
                 GenesisAccountSlotSpec(
                     user_id=f"{uid_prefix}_leader_li",
-                    name="老李（车队大队长）",
-                    title="跨境车队调度风控大队长",
+                    name="李队长（车队调度风控）",
+                    title="跨境车队调度风控负责人",
                     department="跨境重卡调度与报关部",
                     role_view="leader",
                     slot_id=f"SLOT_{prefix}_LEADER_01",
@@ -467,9 +470,9 @@ class EnterpriseGenesisAndFissionEngine:
                 ),
                 GenesisAccountSlotSpec(
                     user_id=f"{uid_prefix}_fin_wang",
-                    name="王姐（跨境外汇税控黑盒）",
-                    title="跨境外汇核销与税控盘黑盒专员",
-                    department="跨境财税与外汇黑盒部",
+                    name="王专员（跨境外汇税控核销）",
+                    title="跨境外汇核销与税控盘独立核销专员",
+                    department="跨境财税与外汇核销部",
                     role_view="finance_tool",
                     slot_id=f"SLOT_{prefix}_FIN_BOX",
                     slot_name="跨境税控盘黑盒开票岗",
@@ -626,7 +629,7 @@ class EnterpriseGenesisAndFissionEngine:
                         f"SLOT_{prefix}_MGR",
                         f"SLOT_{prefix}_BOSS",
                     ],
-                    content="允许车队大队长老李对低于 8.5 折的运价特批及 <= 2,000 元的口岸压车补偿工单执行人工拍板。",
+                    content="允许车队调度风控负责人对低于 8.5 折的运价特批及 <= 2,000 元的口岸压车补偿工单执行人工拍板。",
                 ),
                 GenesisBallSpec(
                     ball_id=f"BALL_REDLINE_{prefix}_DIESEL_FLOOR",
@@ -764,7 +767,7 @@ class EnterpriseGenesisAndFissionEngine:
             ),
             GenesisAccountSlotSpec(
                 user_id=f"{uid_prefix}_leader_li",
-                name="老李（业务风控组长）",
+                name="风控组长（业务风控主管）",
                 title=f"{enterprise_name[:6]}基层风控组长",
                 department="核心商务与客户运营部",
                 role_view="leader",
@@ -814,9 +817,9 @@ class EnterpriseGenesisAndFissionEngine:
             ),
             GenesisAccountSlotSpec(
                 user_id=f"{uid_prefix}_fin_wang",
-                name="王姐（财税合规黑盒）",
-                title="加密税控盘与合规审查黑盒专员",
-                department="财税法务双黑盒部",
+                name="财税专员（税控与合规核销）",
+                title="加密税控盘与合规审查独立核销专员",
+                department="财税与法务合规部",
                 role_view="finance_tool",
                 slot_id=f"SLOT_{prefix}_FIN_BOX",
                 slot_name="加密税控盘黑盒开票岗",
@@ -870,99 +873,100 @@ class EnterpriseGenesisAndFissionEngine:
 
         rate_m = re.search(r"(\d+(?:\.\d+)?)\s*%", business_description)
         rate_str = rate_m.group(1) if rate_m else "8.5"
-        balls = [
-            GenesisBallSpec(
-                ball_id=f"BALL_DATA_{prefix}_PRODUCT_CATALOG",
-                ball_type="DATA",
-                title=f"{enterprise_name}核心产品目录与实时现货库存表",
-                domain_tags=["报价", "订单", "库存"],
-                sensitivity_level=1,
-                owner_slot_ids=[
-                    f"SLOT_{prefix}_REP_01",
-                    f"SLOT_{prefix}_OPS_02",
-                    f"SLOT_{prefix}_LEADER_01",
-                    f"SLOT_{prefix}_MGR",
-                    f"SLOT_{prefix}_BOSS",
-                ],
-                content=(
-                    f"【{enterprise_name}标准主数据】A款主力型号公开指导单价 ¥1,280/件（中心仓现货 420 件）；"
-                    "B款高配型号公开指导单价 ¥2,190/件（现货 180 件）。"
+        if prefix == "ENT" and not any(
+            k in business_description
+            for k in ("家具", "座椅", "运费", "首重", "公斤", "kg")
+        ):
+            short_rule_desc = business_description.strip().splitlines()[0][:120] if business_description.strip() else f"{enterprise_name}标准业务计价规范"
+            balls = [
+                GenesisBallSpec(
+                    ball_id=f"BALL_DATA_{prefix}_PRODUCT_CATALOG",
+                    ball_type="DATA",
+                    title=f"{enterprise_name}业务项目与服务基准目录",
+                    domain_tags=["报价", "订单", "业务规范"],
+                    sensitivity_level=1,
+                    owner_slot_ids=[
+                        f"SLOT_{prefix}_REP_01",
+                        f"SLOT_{prefix}_OPS_02",
+                        f"SLOT_{prefix}_LEADER_01",
+                        f"SLOT_{prefix}_MGR",
+                        f"SLOT_{prefix}_BOSS",
+                    ],
+                    content=f"【{enterprise_name}公开业务目录】{short_rule_desc}",
                 ),
-            ),
-            GenesisBallSpec(
-                ball_id=f"BALL_DATA_{prefix}_SERVICE_FEE_RULE",
-                ball_type="DATA",
-                title=f"{enterprise_name}专项服务费率与阶梯计价规范（待自动化）",
-                domain_tags=["报价", "财税", "运费"],
-                sensitivity_level=2,
-                owner_slot_ids=[
-                    f"SLOT_{prefix}_REP_01",
-                    f"SLOT_{prefix}_OPS_02",
-                    f"SLOT_{prefix}_LEADER_01",
-                    f"SLOT_{prefix}_MGR",
-                ],
-                content=(
-                    f"专项技术维保/佣金服务费公式（待自动化）：按合同结算总金额的 {rate_str}% 自动计提综合服务费；"
-                    "大宗集采满 20 件享 9.0 折阶梯优惠。"
+                GenesisBallSpec(
+                    ball_id=f"BALL_DATA_{prefix}_SERVICE_FEE_RULE",
+                    ball_type="DATA",
+                    title=f"{enterprise_name}专项费率与阶梯计价规范（待自动化）",
+                    domain_tags=["报价", "财税", "合规"],
+                    sensitivity_level=2,
+                    owner_slot_ids=[
+                        f"SLOT_{prefix}_REP_01",
+                        f"SLOT_{prefix}_OPS_02",
+                        f"SLOT_{prefix}_LEADER_01",
+                        f"SLOT_{prefix}_MGR",
+                    ],
+                    content=(
+                        f"专项服务费公式（待自动化）：按合同结算总金额的 {rate_str}% 自动计提综合服务费；"
+                        "大宗集采满 20 件享 9.0 折阶梯优惠。"
+                    ),
                 ),
-            ),
-            GenesisBallSpec(
-                ball_id=f"BALL_DATA_{prefix}_WMS_SAFETY_RULE",
-                ball_type="DATA",
-                title=f"{enterprise_name}中心仓安全库存水位与自动补货公式",
-                domain_tags=["仓储", "库存", "供应链"],
-                sensitivity_level=2,
-                owner_slot_ids=[
-                    f"SLOT_{prefix}_WMS_01",
-                    f"SLOT_{prefix}_QA_01",
-                    f"SLOT_{prefix}_MGR",
-                    f"SLOT_{prefix}_BOSS",
-                ],
-                content="安全库存水位公式：安全水位 = 日均出货量 * 备货周期天数 * 1.5；低于安全水位自动触发补货。",
-            ),
-            GenesisBallSpec(
-                ball_id=f"BALL_SKILL_{prefix}_SHIPPING_CALC",
-                ball_type="SKILL",
-                title=f"{enterprise_name}阶梯履约运费自动核算器",
-                domain_tags=["物流", "运费", "报价"],
-                sensitivity_level=2,
-                owner_slot_ids=[
-                    f"SLOT_{prefix}_REP_01",
-                    f"SLOT_{prefix}_OPS_02",
-                    f"SLOT_{prefix}_LEADER_01",
-                    f"SLOT_{prefix}_WMS_01",
-                ],
-                content="内置可执行 Python 运费算子：首重 3 公斤内 10 元，超过 3 公斤每公斤加 4 元，订单满 500 元免运费。",
-                skill_instruction="阶梯运费规则：首重3公斤内10元，超过3公斤每公斤加4元，满500元免运费",
-            ),
-            GenesisBallSpec(
-                ball_id=f"BALL_SKILL_{prefix}_BULK_DISCOUNT",
-                ball_type="SKILL",
-                title=f"{enterprise_name}批量集采阶梯折后总价核算器",
-                domain_tags=["报价", "折扣", "大客户"],
-                sensitivity_level=2,
-                owner_slot_ids=[
-                    f"SLOT_{prefix}_REP_01",
-                    f"SLOT_{prefix}_OPS_02",
-                    f"SLOT_{prefix}_LEADER_01",
-                ],
-                content="内置可执行 Python 批量折扣算子：单笔满 20 件自动按 9.0 折计算折后总价。",
-                skill_instruction="批量折扣折后价规则：满 20 件享 9.0 折",
-            ),
-            GenesisBallSpec(
-                ball_id=f"BALL_AUTH_{prefix}_FRONT_QUOTE",
-                ball_type="AUTHORITY",
-                title="一线专员常规报价与9折内自助锁库权",
-                domain_tags=["报价", "折扣"],
-                sensitivity_level=2,
-                owner_slot_ids=[
-                    f"SLOT_{prefix}_REP_01",
-                    f"SLOT_{prefix}_OPS_02",
-                ],
-                content="允许一线业务员在 >= 9.0 折且无额外现金赔偿承诺的前提下直接锁库建单。",
-            ),
-            GenesisBallSpec(
-                ball_id=f"BALL_AUTH_{prefix}_LEADER_HV_GATE",
+                GenesisBallSpec(
+                    ball_id=f"BALL_DATA_{prefix}_WMS_SAFETY_RULE",
+                    ball_type="DATA",
+                    title=f"{enterprise_name}交付安全水位与排期预警公式",
+                    domain_tags=["履约", "库存", "供应链"],
+                    sensitivity_level=2,
+                    owner_slot_ids=[
+                        f"SLOT_{prefix}_WMS_01",
+                        f"SLOT_{prefix}_QA_01",
+                        f"SLOT_{prefix}_MGR",
+                        f"SLOT_{prefix}_BOSS",
+                    ],
+                    content="安全水位公式：安全水位 = 日均需求量 * 备货周期天数 * 1.5；低于安全水位自动触发补货预警。",
+                ),
+                GenesisBallSpec(
+                    ball_id=f"BALL_SKILL_{prefix}_RATE_CALC",
+                    ball_type="SKILL",
+                    title=f"{enterprise_name}费率与专项服务费自动核算器",
+                    domain_tags=["报价", "费率", "核算"],
+                    sensitivity_level=2,
+                    owner_slot_ids=[
+                        f"SLOT_{prefix}_REP_01",
+                        f"SLOT_{prefix}_OPS_02",
+                        f"SLOT_{prefix}_LEADER_01",
+                    ],
+                    content=f"内置可执行 Python 费率算子：按合同金额 {rate_str}% 计提服务费。",
+                    skill_instruction=f"服务费规则：按金额的 {rate_str}% 计提专项服务费",
+                ),
+                GenesisBallSpec(
+                    ball_id=f"BALL_SKILL_{prefix}_BULK_DISCOUNT",
+                    ball_type="SKILL",
+                    title=f"{enterprise_name}批量集采阶梯折后总价核算器",
+                    domain_tags=["报价", "折扣", "大客户"],
+                    sensitivity_level=2,
+                    owner_slot_ids=[
+                        f"SLOT_{prefix}_REP_01",
+                        f"SLOT_{prefix}_OPS_02",
+                        f"SLOT_{prefix}_LEADER_01",
+                    ],
+                    content="内置可执行 Python 批量折扣算子：单笔满 20 件自动按 9.0 折计算折后总价。",
+                    skill_instruction="批量折扣折后价规则：满 20 件享 9.0 折",
+                ),
+                GenesisBallSpec(
+                    ball_id=f"BALL_AUTH_{prefix}_FRONT_QUOTE",
+                    ball_type="AUTHORITY",
+                    title="一线专员常规报价与9折内自助锁库权",
+                    domain_tags=["报价", "折扣"],
+                    sensitivity_level=2,
+                    owner_slot_ids=[
+                        f"SLOT_{prefix}_REP_01",
+                        f"SLOT_{prefix}_OPS_02",
+                    ],
+                    content="允许一线业务员在 >= 9.0 折且无额外现金赔偿承诺的前提下直接锁库建单。",
+                ),
+                GenesisBallSpec(
+                    ball_id=f"BALL_AUTH_{prefix}_LEADER_HV_GATE",
                 ball_type="AUTHORITY",
                 title="基层组长高压线特批权（超低折扣与异常赔付拍板）",
                 domain_tags=["折扣", "风控审批", "订单"],
@@ -1009,6 +1013,7 @@ class EnterpriseGenesisAndFissionEngine:
         reset_existing: bool = False,
         *,
         actor_user_id: str | None = None,
+        preserve_session_token: str | None = None,
     ) -> dict[str, Any]:
         before = (
             await self._rt.capture_state()
@@ -1017,8 +1022,11 @@ class EnterpriseGenesisAndFissionEngine:
         )
         try:
             return await self._deploy_enterprise_blueprint(
-                enterprise_name, business_description, reset_existing,
+                enterprise_name,
+                business_description,
+                reset_existing,
                 actor_user_id=actor_user_id,
+                preserve_session_token=preserve_session_token,
             )
         except BaseException:
             if before is not None:
@@ -1032,15 +1040,16 @@ class EnterpriseGenesisAndFissionEngine:
         reset_existing: bool = False,
         *,
         actor_user_id: str | None = None,
+        preserve_session_token: str | None = None,
     ) -> dict[str, Any]:
         clean_name = enterprise_name.strip() or "新创世企业集群"
         clean_desc = business_description.strip() or clean_name
 
         sys_prompt = (
             "你是 Arachne-OS 的企业创世解剖与自繁殖引擎。请对用户输入的企业名称与业务制度描述进行彻底解剖，"
-            "输出严格符合 EnterpriseBlueprint 的 JSON：包含 3~4 个核心业务域部门子树 (aspects)、"
-            "6~8 个标准岗位单元容器与账号 (accounts_and_slots，涵盖 employee/leader/finance_tool/manager/boss 及上下级汇报链)、"
-            "以及 6~10 颗初始权能球 (initial_balls，必须同时涵盖 DATA/SKILL/AUTHORITY/REDLINE 四类)。"
+            "输出严格符合 EnterpriseBlueprint 的 JSON：包含核心业务域部门子树 (aspects)、"
+            "标准岗位单元容器与账号 (accounts_and_slots，须至少包含 boss 与 employee 及上下级汇报链)、"
+            "以及初始权能球 (initial_balls，涵盖 DATA/SKILL/AUTHORITY/REDLINE)。"
         )
         usr_prompt = f"企业名称：{clean_name}\n业务描述与制度：{clean_desc}"
 
@@ -1053,13 +1062,18 @@ class EnterpriseGenesisAndFissionEngine:
                 clean_name, clean_desc
             ),
         )
-        # 校验 LLM 输出是否满足 3~4 个业务域、6~8 个工位、6~10 颗球且覆盖四类球，否则用高拟真解析器补齐
-        ball_types_present = {b.ball_type for b in blueprint.initial_balls}
+        # 宽松结构校验：仅当 LLM 蓝图缺失核心结构/角色/有效分面引用时回退确定性解析器
+        valid_aspect_ids = {a.node_id for a in blueprint.aspects}
+        role_views_present = {a.role_view for a in blueprint.accounts_and_slots}
         if (
-            not (3 <= len(blueprint.aspects) <= 4)
-            or not (6 <= len(blueprint.accounts_and_slots) <= 8)
-            or not (6 <= len(blueprint.initial_balls) <= 10)
-            or len({"DATA", "SKILL", "AUTHORITY", "REDLINE"} - ball_types_present) > 0
+            len(blueprint.aspects) < 1
+            or len(blueprint.accounts_and_slots) < 2
+            or len(blueprint.initial_balls) < 1
+            or not {"boss", "employee"}.issubset(role_views_present)
+            or any(
+                a.parent_aspect_id not in valid_aspect_ids and a.parent_aspect_id != "node_board_root"
+                for a in blueprint.accounts_and_slots
+            )
         ):
             blueprint = self._build_deterministic_blueprint(clean_name, clean_desc)
 
@@ -1096,7 +1110,11 @@ class EnterpriseGenesisAndFissionEngine:
 
                 cave = CaveExplorationEngine(self._rt)
                 self._rt.cave_explorer = cave
-            await cave.reset_to_empty_shell(clean_name)
+            await cave.reset_to_empty_shell(
+                clean_name,
+                preserve_session_token=preserve_session_token,
+                preserve_user_id=actor_user_id,
+            )
             self._forged_source_ball_ids.clear()
             self._containers._slots.clear()
             self._containers._profiles.clear()
@@ -1106,6 +1124,26 @@ class EnterpriseGenesisAndFissionEngine:
             await self._hot_store.restore_global_state(
                 {"nodes": [], "tickets": [], "leases": []}
             )
+            if self._sandbox_dir.exists():
+                for script_file in self._sandbox_dir.glob("skill_*.py"):
+                    if script_file.is_file():
+                        script_file.unlink(missing_ok=True)
+            if self._vault is not None:
+                recent_epochs = self._vault.read_records(event_kind="WORKSPACE_EPOCH_STARTED")
+                cave_epoch = getattr(cave, "workspace_epoch", "")
+                if not recent_epochs or (
+                    cave_epoch and recent_epochs[-1].payload.get("workspace_epoch") != cave_epoch
+                ):
+                    self._vault.append_event(
+                        event_kind="WORKSPACE_EPOCH_STARTED",
+                        subtree_root_id="root",
+                        actor_slot_id="SLOT_BOSS",
+                        payload={
+                            "workspace_id": getattr(cave, "workspace_id", ""),
+                            "workspace_epoch": cave_epoch or uuid.uuid4().hex,
+                            "enterprise_name": clean_name,
+                        },
+                    )
 
         # 1. 注册顶层董事会根节点 + 3~4 个业务域分面子树 (ASPECT_NODE)
         board_root_slot = next(
@@ -1191,17 +1229,19 @@ class EnterpriseGenesisAndFissionEngine:
 
         # 2. 注册并编译 6~10 颗初始权能小球（SKILL 球真正落盘 sandbox_workspace/）
         registered_balls: list[CapabilityBall] = []
+        pending_arena_candidates: list[dict[str, Any]] = []
         for b_spec in blueprint.initial_balls:
             exec_path: Optional[str] = None
             status = "ACTIVE"
             source_content = b_spec.content
             source_title = b_spec.title
             source_tags = b_spec.domain_tags
+            compiled_code_text: Optional[str] = None
             if b_spec.ball_type == "DATA" and not trusted_template:
                 source_tags = ["业务资料"]
                 if public_data_source:
                     source_content = public_data_source
-                    source_title = "已提供的公开业务资料"
+                    source_title = b_spec.title.strip() or "已提供的公开业务资料"
                 else:
                     status = "CANDIDATE"
                     source_content = (
@@ -1225,7 +1265,7 @@ class EnterpriseGenesisAndFissionEngine:
                     status = "CANDIDATE"
             if b_spec.ball_type == "SKILL" and explicit_skill_rule:
                 instr = b_spec.skill_instruction or b_spec.content
-                exec_path, _ = await self._compile_and_persist_skill_script(
+                exec_path, compiled_code_text = await self._compile_and_persist_skill_script(
                     ball_id=b_spec.ball_id,
                     skill_instruction=instr,
                 )
@@ -1245,6 +1285,27 @@ class EnterpriseGenesisAndFissionEngine:
                 status=status,
             )
             self._particles.register_ball(ball, record_to_vault=True)
+            if (
+                ball.status == "CANDIDATE"
+                and ball.ball_type == "SKILL"
+                and exec_path
+                and compiled_code_text
+                and hasattr(self._arena, "register_candidate")
+            ):
+                pending_arena_candidates.append(
+                    {
+                        "proposal_id": f"PROP_{uuid.uuid4().hex[:8].upper()}",
+                        "ball_id": ball.ball_id,
+                        "source_hash": hashlib.sha256(compiled_code_text.encode()).hexdigest(),
+                        "source_code": compiled_code_text,
+                        "proposer_id": (actor_user_id or "").strip() or blueprint.accounts_and_slots[0].user_id,
+                        "target_slot_id": (
+                            ball.owner_slot_ids[0]
+                            if ball.owner_slot_ids
+                            else blueprint.accounts_and_slots[0].slot_id
+                        ),
+                    }
+                )
             registered_balls.append(ball)
 
         # 3. 注册 6~8 个标准岗位容器 (UnitSlot)、员工档案 (DualEmployeeProfile)、拓扑节点与欢迎消息
@@ -1373,6 +1434,8 @@ class EnterpriseGenesisAndFissionEngine:
             }
             for acc in blueprint.accounts_and_slots
         }
+        registered_uid_set = {p.user_id for p in registered_profiles}
+        clean_actor_uid = (actor_user_id or "").strip()
         if reset_existing:
             fallback_boss_pw = (
                 continuation_password
@@ -1388,13 +1451,53 @@ class EnterpriseGenesisAndFissionEngine:
                 if pw:
                     auth_svc.set_password(uid, pw)
                     kept_boss_ids.add(uid)
-            auth_svc.reset_workspace_identity(
-                new_directory, preserve_password_user_ids=kept_boss_ids
-            )
+            preserve_uid: str | None = None
+            if actor_user_id and actor_user_id in kept_boss_ids:
+                preserve_uid = actor_user_id
+            elif actor_user_id and actor_user_id in prior_boss_credentials and kept_boss_ids:
+                preserve_uid = next(iter(sorted(kept_boss_ids)))
+            if clean_actor_uid:
+                if clean_actor_uid in registered_uid_set:
+                    effective_proposer_id = clean_actor_uid
+                else:
+                    effective_proposer_id = preserve_uid or next(
+                        (p.user_id for p in registered_profiles if p.role_view == "boss"),
+                        blueprint.accounts_and_slots[0].user_id,
+                    )
+            else:
+                effective_proposer_id = blueprint.accounts_and_slots[0].user_id
+            for cand_args in pending_arena_candidates:
+                cand_args["proposer_id"] = effective_proposer_id
+                self._arena.register_candidate(**cand_args)
+            sig = inspect.signature(auth_svc.reset_workspace_identity)
+            if (
+                "preserve_session_token" in sig.parameters
+                and "preserve_user_id" in sig.parameters
+            ):
+                auth_svc.reset_workspace_identity(
+                    new_directory,
+                    preserve_password_user_ids=kept_boss_ids,
+                    preserve_session_token=preserve_session_token if preserve_uid else None,
+                    preserve_user_id=preserve_uid,
+                )
+            else:
+                auth_svc.reset_workspace_identity(
+                    new_directory, preserve_password_user_ids=kept_boss_ids
+                )
+                if preserve_session_token and preserve_uid:
+                    auth_svc._sessions[preserve_session_token] = preserve_uid
             self._rt.cave_explorer.enterprise_name = clean_name
             self._rt.cave_explorer.raw_org_material = clean_desc
             self._rt.cave_explorer.mode = "GENESIS_DEPLOYED"
         else:
+            effective_proposer_id = (
+                clean_actor_uid
+                if (clean_actor_uid and clean_actor_uid in self._containers._profiles)
+                else blueprint.accounts_and_slots[0].user_id
+            )
+            for cand_args in pending_arena_candidates:
+                cand_args["proposer_id"] = effective_proposer_id
+                self._arena.register_candidate(**cand_args)
             auth_svc.sync_accounts_from_containers()
         self._rt.genesis_engine = self
 
@@ -1405,6 +1508,16 @@ class EnterpriseGenesisAndFissionEngine:
             # Keep authorization resolution bound to the live registry, not closures over a prior workspace.
             auth_svc.__dict__.pop("resolve_ball_custodian", None)
             auth_svc.__dict__.pop("can_user_manage_ball", None)
+
+            legal_slot = resolve_slot_by_role_keywords(
+                self._containers, ["法务", "合规", "律师"], ("finance_tool", "leader")
+            )
+            if hasattr(self._human_tools, "bind_role_slots"):
+                self._human_tools.bind_role_slots(
+                    leader_slot_id=leader_slot,
+                    finance_slot_id=fin_slot,
+                    legal_slot_id=legal_slot,
+                )
 
             self._human_tools.register_contract(
                 HumanBlackBoxContract(
@@ -1447,6 +1560,27 @@ class EnterpriseGenesisAndFissionEngine:
                     },
                 )
             )
+            self._human_tools.register_contract(
+                HumanBlackBoxContract(
+                    contract_id="CONTRACT_LEGAL_COMPLIANCE",
+                    slot_id=legal_slot or fin_slot,
+                    task_name="法务合规条款与底线承诺审查黑盒",
+                    allowed_input_fields=[
+                        "ticket_id",
+                        "initiator_name",
+                        "customer_name",
+                        "product_summary",
+                        "high_voltage_category",
+                        "high_voltage_reason",
+                        "clause_summary",
+                        "requested_amount",
+                    ],
+                    required_output_schema={
+                        "decision": "APPROVE | REJECT",
+                        "comment": "non_empty_string",
+                    },
+                )
+            )
 
         # 封存各业务域子树与全局快照，写入 WORM 创世区块 ENTERPRISE_GENESIS_DEPLOYED
         for asp in blueprint.aspects:
@@ -1471,6 +1605,8 @@ class EnterpriseGenesisAndFissionEngine:
             subtree_root_id="root",
             actor_slot_id=board_root_slot,
             payload={
+                "actor_user_id": effective_proposer_id,
+                "proposer_id": effective_proposer_id,
                 "enterprise_name": blueprint.enterprise_name,
                 "industry_category": blueprint.industry_category,
                 "reset_existing": reset_existing,
@@ -1766,6 +1902,18 @@ class EnterpriseGenesisAndFissionEngine:
             )
             self._particles.register_ball(child_a, record_to_vault=True)
             self._particles.register_ball(child_b, record_to_vault=True)
+            if (
+                child_report is not None
+                and not child_report.promoted
+                and child_report.proposal_id
+                and hasattr(self._arena, "register_mitosis_hook")
+            ):
+                self._arena.register_mitosis_hook(
+                    proposal_id=child_report.proposal_id,
+                    parent_ball_id=clean_ball_id,
+                    child_a_id=child_a.ball_id,
+                    child_b_id=child_b.ball_id,
+                )
 
             replacement_ready = (
                 child_a.status == "ACTIVE" and child_b.status == "ACTIVE"
@@ -1779,8 +1927,12 @@ class EnterpriseGenesisAndFissionEngine:
             mounted_slots: list[str] = []
             for s in all_slots:
                 if clean_ball_id in s.ball_ids or s.slot_id in target_owner_slots:
-                    if replacement_ready and clean_ball_id in s.ball_ids:
-                        s.ball_ids.remove(clean_ball_id)
+                    if replacement_ready:
+                        if clean_ball_id in s.ball_ids:
+                            s.ball_ids.remove(clean_ball_id)
+                        s.borrowed_balls = [
+                            l for l in s.borrowed_balls if l.ball_id != clean_ball_id
+                        ]
                     if child_a.status == "ACTIVE":
                         self._containers.attach_ball_to_slot(s.slot_id, child_a.ball_id)
                     if child_b.status == "ACTIVE":
@@ -1865,9 +2017,11 @@ class EnterpriseGenesisAndFissionEngine:
                 raw_policy_text
             ),
         )
-        # 确保 skill_instruction 能稳定通过 EvolutionArena 基准测试
+        # 优先使用 LLM / 业务分析产出的 skill_instruction，仅在缺失时回退确定性解析器
         det_plan = self._build_deterministic_decomposition_plan(raw_policy_text)
-        skill_instruction_to_run = det_plan.skill_instruction
+        skill_instruction_to_run = (
+            (plan_a.skill_instruction or "").strip() or det_plan.skill_instruction
+        )
 
         common_owner_slots = list(
             dict.fromkeys([actor_prof.slot_id, *leader_slots[:3]])
@@ -1879,7 +2033,7 @@ class EnterpriseGenesisAndFissionEngine:
         data_ball = self._particles.mint_from_candidate(
             candidate=ExtractedBallCandidate(
                 ball_type="DATA",
-                title="【制度解剖·DATA】公开业务参数"
+                title=(plan_a.data_title or "已提供的公开业务参数")
                 if public_data_source
                 else "待审核业务资料候选",
                 domain_tags=["业务资料"],
@@ -2070,7 +2224,7 @@ class EnterpriseGenesisAndFissionEngine:
         else:
             replica_slot_id = f"{base_replica_id}_{uuid.uuid4().hex[:4].upper()}"
 
-        # 将母工位的 DATA / SKILL 球分流挂载到平行协防子工位
+        # 将母工位的 DATA / SKILL 球分流挂载到平行协防子工位（严禁越权复制 AUTHORITY / REDLINE）
         offloaded_ball_ids: list[str] = []
         for bid in parent_slot.ball_ids:
             b_obj = self._particles.get_ball(bid)
@@ -2078,8 +2232,6 @@ class EnterpriseGenesisAndFissionEngine:
                 offloaded_ball_ids.append(bid)
                 if replica_slot_id not in b_obj.owner_slot_ids:
                     b_obj.owner_slot_ids.append(replica_slot_id)
-        if not offloaded_ball_ids and parent_slot.ball_ids:
-            offloaded_ball_ids = list(parent_slot.ball_ids[:2])
 
         replica_slot = UnitSlot(
             slot_id=replica_slot_id,

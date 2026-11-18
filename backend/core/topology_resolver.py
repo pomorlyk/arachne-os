@@ -48,11 +48,7 @@ def _list_balls(particles: Any) -> list[Any]:
 def _get_account_dir(account_dir: Optional[dict[str, dict[str, Any]]]) -> dict[str, dict[str, Any]]:
     if account_dir is not None:
         return account_dir
-    try:
-        from core.auth_custody import ACCOUNT_DIRECTORY
-        return ACCOUNT_DIRECTORY
-    except Exception:
-        return {}
+    return {}
 
 
 def _slot_text(slot: Any) -> str:
@@ -225,6 +221,28 @@ def resolve_blackbox_user_and_slot(
             return (_pick_account_for_slot(s, containers, directory), s.slot_id)
 
     return resolve_leader_user_and_slot(containers, directory)
+
+
+def resolve_legal_user_and_slot(
+    containers: Any,
+    account_dir: Optional[dict[str, dict[str, Any]]] = None,
+) -> tuple[str, str]:
+    slots = _list_slots(containers)
+    if not slots:
+        return ("", "")
+
+    directory = _get_account_dir(account_dir)
+    legal_keywords = ("legal", "compliance", "法务", "合规", "律师", "合同会签", "leg_")
+    for s in slots:
+        text = f"{_slot_text(s)} {getattr(s, 'occupant_id', '')}".lower()
+        if any(k in text for k in legal_keywords):
+            return (_pick_account_for_slot(s, containers, directory), s.slot_id)
+    for p in _list_profiles(containers):
+        ptext = f"{getattr(p, 'user_id', '')} {getattr(p, 'title', '')} {getattr(p, 'slot_id', '')}".lower()
+        if any(k in ptext for k in legal_keywords) and not directory.get(p.user_id, {}).get("_disabled"):
+            return (str(p.user_id), str(p.slot_id))
+
+    return resolve_blackbox_user_and_slot(containers, directory)
 
 
 def resolve_executive_slots(

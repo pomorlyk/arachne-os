@@ -12,7 +12,6 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import {
-  ChevronDown,
   Eye,
   EyeOff,
   Flame,
@@ -32,11 +31,13 @@ import {
   resetToEmptyShell,
   scoutOrganizationStructure,
   toggleSpiderNodeLifecycle,
+  withdrawTorchFromNode,
 } from "../api";
 import {
   CaveExplorationMapResponse,
   CaveNodeDetail,
   CustodyBallItem,
+  RoleViewType,
   SpiderNode,
   WeavePointItem,
 } from "../types";
@@ -44,8 +45,9 @@ import {
 interface Props {
   nodesData: SpiderNode[];
   canControlDrills: boolean;
+  roleView?: RoleViewType;
   busyAction: string | null;
-  onDrill: (
+  onDrill?: (
     mode: "BURST_PAD" | "HALLUCINATION_FAULT" | "DEHYDRATE_IDLE" | "BORROW_BALL"
   ) => void;
   onRefreshAll?: () => Promise<void>;
@@ -56,6 +58,12 @@ interface Props {
   onToast?: (text: string, kind?: "ok" | "err") => void;
 }
 
+const OCCUPANT_TYPE_LABELS: Record<string, string> = {
+  HUMAN: "人工值守",
+  HYBRID_TRANSITION: "人机协同",
+  AGENT: "自动值守",
+};
+
 const NODE_META_BY_TYPE: Record<
   SpiderNode["node_type"],
   { accent: string; tag: string }
@@ -64,7 +72,7 @@ const NODE_META_BY_TYPE: Record<
   ASPECT_NODE: { accent: "#34d399", tag: "业务部门" },
   RELAY_NODE: { accent: "#fbbf24", tag: "审批复核" },
   WORKER_SLOT: { accent: "#60a5fa", tag: "执行岗位" },
-  BLACKBOX_HUMAN: { accent: "#f87171", tag: "专岗黑盒" },
+  BLACKBOX_HUMAN: { accent: "#f87171", tag: "专岗复核" },
 };
 
 const WEAVE_TYPE_STYLE: Record<
@@ -108,8 +116,7 @@ function cleanDisplayLabel(rawLabel: string): string {
 const SpiderTopologyFlowInner: React.FC<Props> = ({
   nodesData,
   canControlDrills,
-  busyAction,
-  onDrill,
+  roleView,
   onRefreshAll,
   onQuickUse,
   onToast,
@@ -127,14 +134,11 @@ const SpiderTopologyFlowInner: React.FC<Props> = ({
 
   // Scout modal state
   const [scoutModalOpen, setScoutModalOpen] = useState<boolean>(false);
-  const [scoutName, setScoutName] = useState<string>("杭州丝语女装柔性快反工厂");
+  const [scoutName, setScoutName] = useState<string>("待探索企业");
   const [scoutMaterial, setScoutMaterial] = useState<string>("");
 
   // Plant torch SOP input
   const [sopDraft, setSopDraft] = useState<string>("");
-
-  // Drills dropdown
-  const [drillsOpen, setDrillsOpen] = useState<boolean>(false);
 
   // Auto patrol demo state
   const [demoRunning, setDemoRunning] = useState<boolean>(false);
@@ -145,6 +149,11 @@ const SpiderTopologyFlowInner: React.FC<Props> = ({
     try {
       const data = await fetchCaveExplorationMap();
       setCaveMap(data);
+      setScoutName((prev) =>
+        prev && prev !== "待探索企业"
+          ? prev
+          : data.enterprise_name || data.starter_dossiers?.[0]?.enterprise_name || "待探索企业"
+      );
       setScoutMaterial((prev) =>
         prev ? prev : data.starter_dossiers?.[0]?.raw_org_material ?? ""
       );
@@ -158,9 +167,20 @@ const SpiderTopologyFlowInner: React.FC<Props> = ({
     }
   }, [onToast]);
 
+  const nodesSignature = useMemo(
+    () =>
+      nodesData
+        .map(
+          (n) =>
+            `${n.node_id}:${n.status ?? ""}:${n.exploration_state ?? ""}:${n.torch_planted ?? ""}`
+        )
+        .join("|"),
+    [nodesData]
+  );
+
   useEffect(() => {
-    loadCaveMap();
-  }, [loadCaveMap, nodesData]);
+    void loadCaveMap();
+  }, [loadCaveMap, nodesSignature]);
 
   // Refit view cleanly when node count changes drastically (e.g., reset to empty shell or scout)
   const prevNodeCountRef = useRef<number>(0);
@@ -268,6 +288,31 @@ const SpiderTopologyFlowInner: React.FC<Props> = ({
     [onRefreshAll, onToast, sopDraft]
   );
 
+  const handleWithdrawTorch = useCallback(
+    async (nodeId: string) => {
+      setActionBusy(`withdraw:${nodeId}`);
+      try {
+        const next = await withdrawTorchFromNode({
+          target_node_id: nodeId,
+          reason: "撤回常驻火把，回退为灰色空壳探路状态",
+        });
+        if (next && Array.isArray((next as CaveExplorationMapResponse).nodes)) {
+          setCaveMap(next as CaveExplorationMapResponse);
+        } else {
+          await loadCaveMap();
+        }
+        setSelectedId(nodeId);
+        onToast?.("已撤回火把：该节点已回退为灰色待驻火空壳状态");
+        await onRefreshAll?.();
+      } catch (err) {
+        onToast?.(err instanceof Error ? err.message : "撤回火把失败", "err");
+      } finally {
+        setActionBusy(null);
+      }
+    },
+    [loadCaveMap, onRefreshAll, onToast]
+  );
+
   const handleRunAutoPatrol = useCallback(async () => {
     if (demoRunning) {
       demoAbortRef.current = true;
@@ -283,30 +328,30 @@ const SpiderTopologyFlowInner: React.FC<Props> = ({
     const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
     try {
-      setDemoHint("① 回到空瓶壳子：一片黑暗，只留 1 个初始火种...");
+      setDemoHint("步骤 1：回到空瓶壳子，一片未知黑暗中仅保留 1 个初始火种...");
       const emptyState = await resetToEmptyShell({
-        enterprise_name: scoutName.trim() || "杭州丝语女装柔性快反工厂",
+        enterprise_name: scoutName.trim() || "待探索企业",
       });
       setCaveMap(emptyState);
-      await sleep(950);
+      await sleep(900);
       if (demoAbortRef.current) return;
 
       const dossier =
         emptyState.starter_dossiers?.[0] ??
         ({
-          enterprise_name: scoutName.trim() || "杭州丝语女装柔性快反工厂",
+          enterprise_name: scoutName.trim() || "待探索企业",
           raw_org_material:
             scoutMaterial.trim() ||
-            "杭州丝语女装柔性快反工厂，设市场跟单部、面辅料采购部、版房品控部与财务结算部。",
+            "待探索企业，设业务跟单部、采购供应部、品控履约部与财务结算部。",
         } as const);
 
-      setDemoHint("② 拿火把探路：散开局域黑雾，摸清灰色部门与岗位轮廓...");
+      setDemoHint("步骤 2：拿火把探路，散开局域迷雾，摸清灰色部门与岗位轮廓...");
       const scoutedState = await scoutOrganizationStructure({
         enterprise_name: dossier.enterprise_name,
         raw_org_material: dossier.raw_org_material,
       });
       setCaveMap(scoutedState);
-      await sleep(1100);
+      await sleep(1000);
       if (demoAbortRef.current) return;
 
       const targetPositions = scoutedState.nodes.filter(
@@ -319,22 +364,26 @@ const SpiderTopologyFlowInner: React.FC<Props> = ({
         const pos = targetPositions[i];
         const labelShort = cleanDisplayLabel(pos.label);
         setDemoHint(
-          `③ 插下第 ${i + 1}/${targetPositions.length} 支火把：正在照亮「${labelShort}」并织网...`
+          `步骤 3：插下第 ${i + 1}/${targetPositions.length} 支火把，正在点亮「${labelShort}」并织网...`
         );
-        latestState = await plantTorchAndWeave({
-          target_node_id: pos.node_id,
-          raw_sop_text: "",
-        });
-        setCaveMap(latestState);
+        try {
+          latestState = await plantTorchAndWeave({
+            target_node_id: pos.node_id,
+            raw_sop_text: "",
+          });
+          setCaveMap(latestState);
+        } catch {
+          await loadCaveMap();
+        }
         if (i === targetPositions.length - 1) {
           setShowAllWeavePoints(true);
         }
-        await sleep(800);
+        await sleep(750);
       }
 
       if (!demoAbortRef.current) {
-        setDemoHint("④ 全网火把已点亮，双击或放大画布可细看每个织网点！");
-        onToast?.("矿洞巡探与自主织网演示完成");
+        setDemoHint("步骤 4：全网火把已点亮，放大画布或点击节点可查看每个织网点！");
+        onToast?.("矿洞探路与点亮织网演示完成");
         await onRefreshAll?.();
         setTimeout(() => {
           zoomTo(1.18, { duration: 550 });
@@ -346,7 +395,7 @@ const SpiderTopologyFlowInner: React.FC<Props> = ({
       setDemoRunning(false);
       setTimeout(() => setDemoHint(""), 4500);
     }
-  }, [demoRunning, onRefreshAll, onToast, scoutMaterial, scoutName, zoomTo]);
+  }, [demoRunning, loadCaveMap, onRefreshAll, onToast, scoutMaterial, scoutName, zoomTo]);
 
   // Compute 2D coordinates + semantic zoom weave point satellites
   const { flowNodes, flowEdges, nodePositions } = useMemo(() => {
@@ -430,25 +479,25 @@ const SpiderTopologyFlowInner: React.FC<Props> = ({
                   </span>
                   {isDehydrated ? (
                     <span className="text-[10px] px-1.5 py-0.2 rounded bg-cyan-950/60 text-cyan-300 border border-cyan-400/50">
-                      ❄️ 已脱水休眠
+                      已脱水休眠
                     </span>
                   ) : isScouted ? (
                     <span className="text-[10px] px-1.5 py-0.2 rounded bg-[#23262d] text-[#9ca3af] border border-[#374151]">
-                      🪨 已探路 · 空壳
+                      已探路 · 空壳
                     </span>
                   ) : isHybrid ? (
                     <span className="text-[10px] px-1.5 py-0.2 rounded bg-amber-950/60 text-amber-300 border border-amber-400/50">
-                      ⚡ 人机协同
+                      人机协同
                       {sn.weave_points.length > 0 ? ` · ${sn.weave_points.length}点` : ""}
                     </span>
                   ) : isAgentOccupant ? (
                     <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-950/60 text-emerald-300 border border-emerald-400/50">
-                      🤖 AI值守
+                      自动值守
                       {sn.weave_points.length > 0 ? ` · ${sn.weave_points.length}点` : ""}
                     </span>
                   ) : (
                     <span className="text-[10px] px-1.5 py-0.2 rounded bg-[#fbbf24]/15 text-[#fcd34d] border border-[#f59e0b]/40">
-                      🔥 已照亮
+                      已照亮
                       {sn.weave_points.length > 0
                         ? ` · ${sn.weave_points.length}点`
                         : ""}
@@ -473,7 +522,7 @@ const SpiderTopologyFlowInner: React.FC<Props> = ({
                           ? `已织网 ${sn.weave_points.length} 项能力`
                           : sn.discovered_from || "火种已驻留"}
                   </span>
-                  {isScouted && (
+                  {canControlDrills && isScouted && (
                     <button
                       type="button"
                       disabled={actionBusy !== null}
@@ -483,7 +532,7 @@ const SpiderTopologyFlowInner: React.FC<Props> = ({
                       }}
                       className="shrink-0 px-1.5 py-0.5 rounded bg-[#f59e0b]/20 hover:bg-[#f59e0b]/35 border border-[#f59e0b]/50 text-[#fcd34d] text-[10px] font-medium transition disabled:opacity-40"
                     >
-                      🔥 插火把
+                      插火把
                     </button>
                   )}
                 </div>
@@ -595,7 +644,7 @@ const SpiderTopologyFlowInner: React.FC<Props> = ({
                       </span>
                       {wp.has_executable_tool && (
                         <span className="text-[9px] text-[#34d399]">
-                          ⚙ 自动算子
+                          自动计算
                         </span>
                       )}
                     </div>
@@ -671,6 +720,7 @@ const SpiderTopologyFlowInner: React.FC<Props> = ({
     return { flowNodes: positionedNodes, flowEdges: edges, nodePositions: posMap };
   }, [
     actionBusy,
+    canControlDrills,
     caveMap?.cross_links,
     effectiveNodes,
     handlePlantTorch,
@@ -744,16 +794,16 @@ const SpiderTopologyFlowInner: React.FC<Props> = ({
           </span>
 
           <span className="px-2 py-0.5 rounded bg-[#0d0e12] border border-[#26282e] text-[10px] text-[#9ca3af] flex items-center gap-2">
-            <span className="text-[#fcd34d]">🔥 已照亮 {stats.lit_nodes}</span>
+            <span className="text-[#fcd34d]">已照亮 {stats.lit_nodes}</span>
             <span>·</span>
-            <span className="text-[#9ca3af]">🪨 待驻火 {stats.scouted_nodes}</span>
+            <span className="text-[#9ca3af]">待驻火 {stats.scouted_nodes}</span>
             <span>·</span>
-            <span className="text-[#6ee7b7]">🕸 织网点 {stats.weave_points_count}</span>
+            <span className="text-[#6ee7b7]">织网点 {stats.weave_points_count}</span>
             {stats.cross_links_count > 0 && (
               <>
                 <span>·</span>
                 <span className="text-[#fbbf24]">
-                  ⚡ 协作线 {stats.cross_links_count}
+                  协作线 {stats.cross_links_count}
                 </span>
               </>
             )}
@@ -761,104 +811,55 @@ const SpiderTopologyFlowInner: React.FC<Props> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            disabled={actionBusy !== null || demoRunning}
-            onClick={handleResetEmptyShell}
-            className="px-2.5 py-1 rounded bg-[#1f2128] hover:bg-[#2a2d36] border border-[#374151] text-[#d1d5db] text-[11px] flex items-center gap-1 transition disabled:opacity-40"
-            title="清空所有预设部门、岗位与规则，回到只剩1个火种的空壳状态"
-          >
-            <RotateCcw className="w-3 h-3" />
-            <span>重置为空壳</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={actionBusy !== null || demoRunning}
-            onClick={() => setScoutModalOpen(true)}
-            className="px-2.5 py-1 rounded bg-[#f59e0b]/15 hover:bg-[#f59e0b]/25 border border-[#f59e0b]/50 text-[#fcd34d] text-[11px] font-medium flex items-center gap-1 transition disabled:opacity-40"
-          >
-            <Flashlight className="w-3 h-3" />
-            <span>拿火把探路</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={actionBusy !== null && !demoRunning}
-            onClick={handleRunAutoPatrol}
-            className={`px-2.5 py-1 rounded border text-[11px] font-medium flex items-center gap-1 transition ${demoRunning
-                ? "bg-[#7f1d1d]/40 border-[#ef4444]/60 text-[#fca5a5]"
-                : "bg-[#064e3b]/60 hover:bg-[#065f46]/70 border-[#10b981]/50 text-[#6ee7b7]"
-              } disabled:opacity-40`}
-          >
-            {demoRunning ? (
-              <>
-                <Square className="w-3 h-3 fill-current" />
-                <span>停止演示</span>
-              </>
-            ) : (
-              <>
-                <Sparkles className="w-3 h-3" />
-                <span>自动巡洞演示</span>
-              </>
-            )}
-          </button>
-
-          {canControlDrills && (
-            <div className="relative">
+          {canControlDrills ? (
+            <>
               <button
                 type="button"
-                onClick={() => setDrillsOpen((v) => !v)}
-                className="px-2 py-1 rounded bg-[#1f2128] hover:bg-[#2a2d36] border border-[#374151] text-[#9ca3af] text-[11px] flex items-center gap-1"
+                disabled={actionBusy !== null || demoRunning}
+                onClick={handleResetEmptyShell}
+                className="px-2.5 py-1 rounded bg-[#1f2128] hover:bg-[#2a2d36] border border-[#374151] text-[#d1d5db] text-[11px] flex items-center gap-1 transition disabled:opacity-40"
+                title="清空所有预设部门、岗位与规则，回到只剩1个火种的空壳状态"
               >
-                <span>演练</span>
-                <ChevronDown className="w-3 h-3" />
+                <RotateCcw className="w-3 h-3" />
+                <span>重置为空壳</span>
               </button>
-              {drillsOpen && (
-                <div className="absolute right-0 mt-1 w-36 py-1 rounded-md bg-[#181a20] border border-[#374151] shadow-xl z-30 text-[11px]">
-                  <button
-                    disabled={busyAction !== null}
-                    onClick={() => {
-                      setDrillsOpen(false);
-                      onDrill("BURST_PAD");
-                    }}
-                    className="w-full text-left px-3 py-1.5 hover:bg-[#262933] text-[#e5e7eb]"
-                  >
-                    模拟高峰扩容
-                  </button>
-                  <button
-                    disabled={busyAction !== null}
-                    onClick={() => {
-                      setDrillsOpen(false);
-                      onDrill("BORROW_BALL");
-                    }}
-                    className="w-full text-left px-3 py-1.5 hover:bg-[#262933] text-[#93c5fd]"
-                  >
-                    模拟跨组协作
-                  </button>
-                  <button
-                    disabled={busyAction !== null}
-                    onClick={() => {
-                      setDrillsOpen(false);
-                      onDrill("HALLUCINATION_FAULT");
-                    }}
-                    className="w-full text-left px-3 py-1.5 hover:bg-[#262933] text-[#fca5a5]"
-                  >
-                    模拟异常恢复
-                  </button>
-                  <button
-                    disabled={busyAction !== null}
-                    onClick={() => {
-                      setDrillsOpen(false);
-                      onDrill("DEHYDRATE_IDLE");
-                    }}
-                    className="w-full text-left px-3 py-1.5 hover:bg-[#262933] text-[#9ca3af]"
-                  >
-                    休眠闲置节点
-                  </button>
-                </div>
-              )}
-            </div>
+
+              <button
+                type="button"
+                disabled={actionBusy !== null || demoRunning}
+                onClick={() => setScoutModalOpen(true)}
+                className="px-2.5 py-1 rounded bg-[#f59e0b]/15 hover:bg-[#f59e0b]/25 border border-[#f59e0b]/50 text-[#fcd34d] text-[11px] font-medium flex items-center gap-1 transition disabled:opacity-40"
+              >
+                <Flashlight className="w-3 h-3" />
+                <span>拿火把探路</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={actionBusy !== null && !demoRunning}
+                onClick={handleRunAutoPatrol}
+                className={`px-2.5 py-1 rounded border text-[11px] font-medium flex items-center gap-1 transition ${demoRunning
+                    ? "bg-[#7f1d1d]/40 border-[#ef4444]/60 text-[#fca5a5]"
+                    : "bg-[#064e3b]/60 hover:bg-[#065f46]/70 border-[#10b981]/50 text-[#6ee7b7]"
+                  } disabled:opacity-40`}
+              >
+                {demoRunning ? (
+                  <>
+                    <Square className="w-3 h-3 fill-current" />
+                    <span>停止演示</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-3 h-3" />
+                    <span>自动巡洞演示</span>
+                  </>
+                )}
+              </button>
+            </>
+          ) : (
+            <span className="px-2.5 py-1 rounded bg-[#1f2128] border border-[#374151] text-[#9ca3af] text-[11px]">
+              只读浏览模式 · 点击节点或织网点可查看详情
+            </span>
           )}
         </div>
       </div>
@@ -912,26 +913,28 @@ const SpiderTopologyFlowInner: React.FC<Props> = ({
               当前是「空瓶壳子」：四周一片未知黑暗，仅中央有 1 颗初始火种
             </div>
             <div className="text-[11px] text-[#9ca3af] leading-relaxed">
-              先喂入真实的企业介绍或部门分工，让 Agent 拿火把去探出灰色组织轮廓；再选择想要落地的岗位插下常驻火把，照亮业务规则并织网。
+              先喂入真实的企业介绍或部门分工，让助手拿火把去探出灰色组织轮廓；再选择想要落地的岗位插下常驻火把，照亮业务规则并织网。
             </div>
-            <div className="pt-1 flex items-center justify-center gap-2">
-              <button
-                type="button"
-                onClick={() => setScoutModalOpen(true)}
-                className="px-3 py-1.5 rounded-md bg-[#f59e0b] hover:bg-[#d97706] text-[#111827] text-xs font-medium flex items-center gap-1.5 transition"
-              >
-                <Flashlight className="w-3.5 h-3.5" />
-                <span>喂入企业资料 · 拿火把探路</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleRunAutoPatrol}
-                className="px-3 py-1.5 rounded-md bg-[#1f2937] hover:bg-[#374151] border border-[#4b5563] text-[#e5e7eb] text-xs flex items-center gap-1.5 transition"
-              >
-                <Sparkles className="w-3.5 h-3.5 text-[#6ee7b7]" />
-                <span>看一遍自动探路织网</span>
-              </button>
-            </div>
+            {canControlDrills && (
+              <div className="pt-1 flex items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setScoutModalOpen(true)}
+                  className="px-3 py-1.5 rounded-md bg-[#f59e0b] hover:bg-[#d97706] text-[#111827] text-xs font-medium flex items-center gap-1.5 transition"
+                >
+                  <Flashlight className="w-3.5 h-3.5" />
+                  <span>喂入企业资料 · 拿火把探路</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRunAutoPatrol}
+                  className="px-3 py-1.5 rounded-md bg-[#1f2937] hover:bg-[#374151] border border-[#4b5563] text-[#e5e7eb] text-xs flex items-center gap-1.5 transition"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-[#6ee7b7]" />
+                  <span>看一遍自动探路织网</span>
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -989,8 +992,8 @@ const SpiderTopologyFlowInner: React.FC<Props> = ({
                     }`}
                 >
                   {selectedCaveNode.exploration_state === "SCOUTED"
-                    ? "🪨 已探路(灰)"
-                    : "🔥 已插火把"}
+                    ? "已探路（灰态）"
+                    : "已点亮火把"}
                 </span>
                 <span className="text-[11px] text-[#9ca3af] truncate">
                   {NODE_META_BY_TYPE[selectedCaveNode.node_type].tag}
@@ -1012,13 +1015,20 @@ const SpiderTopologyFlowInner: React.FC<Props> = ({
                   </div>
                   {selectedCaveNode.status === "DEHYDRATED" && (
                     <span className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-950/70 text-cyan-300 border border-cyan-400/50 shrink-0">
-                      ❄️ DEHYDRATED
+                      已脱水休眠
                     </span>
                   )}
                 </div>
                 {(selectedCaveNode.department || selectedCaveNode.occupant_title) && (
                   <div className="text-[11px] text-[#9ca3af] mt-0.5">
-                    {[selectedCaveNode.department, selectedCaveNode.occupant_title, selectedCaveNode.occupant_type]
+                    {[
+                      selectedCaveNode.department,
+                      selectedCaveNode.occupant_title,
+                      selectedCaveNode.occupant_type
+                        ? OCCUPANT_TYPE_LABELS[selectedCaveNode.occupant_type] ??
+                          selectedCaveNode.occupant_type
+                        : null,
+                    ]
                       .filter(Boolean)
                       .join(" · ")}
                   </div>
@@ -1036,7 +1046,7 @@ const SpiderTopologyFlowInner: React.FC<Props> = ({
                           await toggleSpiderNodeLifecycle({
                             nodeId: selectedCaveNode.node_id,
                             action: targetAction,
-                            role_view: "boss",
+                            role_view: roleView,
                             reason:
                               targetAction === "DEHYDRATE"
                                 ? "管理员手动脱水休眠"
@@ -1044,14 +1054,14 @@ const SpiderTopologyFlowInner: React.FC<Props> = ({
                           });
                           onToast?.(
                             targetAction === "DEHYDRATE"
-                              ? `❄️ 已脱水休眠节点：${cleanDisplayLabel(selectedCaveNode.label)}`
-                              : `⚡ 已级联热唤醒节点：${cleanDisplayLabel(selectedCaveNode.label)}`
+                              ? `已休眠节点：${cleanDisplayLabel(selectedCaveNode.label)}`
+                              : `已唤醒节点：${cleanDisplayLabel(selectedCaveNode.label)}`
                           );
                           await loadCaveMap();
                           await onRefreshAll?.();
                         } catch (err) {
                           onToast?.(
-                            err instanceof Error ? err.message : "生命周期切换失败",
+                            err instanceof Error ? err.message : "节点状态切换失败",
                             "err"
                           );
                         } finally {
@@ -1065,8 +1075,8 @@ const SpiderTopologyFlowInner: React.FC<Props> = ({
                       }`}
                     >
                       {selectedCaveNode.status === "DEHYDRATED"
-                        ? "⚡ 立即级联热唤醒 (REHYDRATE)"
-                        : "❄️ 强制脱水休眠 (DEHYDRATE)"}
+                        ? "立即热唤醒节点"
+                        : "转为休眠待命"}
                     </button>
                   </div>
                 )}
@@ -1078,32 +1088,40 @@ const SpiderTopologyFlowInner: React.FC<Props> = ({
                     这处区域刚被火把探出轮廓——我们知道了公司里有这个岗位，但火把拿走后这里还是灰色的空壳，尚未沉淀具体规则或工具。
                   </div>
 
-                  <div className="space-y-1.5">
-                    <label className="text-[11px] text-[#9ca3af] block">
-                      补充该岗位的真实制度 / 报价规则（可留空，由 Agent 自主推演）
-                    </label>
-                    <textarea
-                      value={sopDraft}
-                      onChange={(e) => setSopDraft(e.target.value)}
-                      rows={4}
-                      placeholder="例如：首重3公斤内10元，超重每公斤加4元，满500元免运费；低于8.5折必须组长审批；严禁透出真实成本底价。"
-                      className="w-full rounded-lg bg-[#0d0e12] border border-[#374151] px-2.5 py-2 text-[11px] text-[#f3f4f6] placeholder:text-[#4b5563] focus:outline-none focus:border-[#f59e0b]"
-                    />
-                  </div>
+                  {canControlDrills ? (
+                    <>
+                      <div className="space-y-1.5">
+                        <label className="text-[11px] text-[#9ca3af] block">
+                          补充该岗位的真实制度 / 报价规则（可留空，由助手自主推演）
+                        </label>
+                        <textarea
+                          value={sopDraft}
+                          onChange={(e) => setSopDraft(e.target.value)}
+                          rows={4}
+                          placeholder="例如：首重3公斤内10元，超重每公斤加4元，满500元免运费；低于8.5折必须组长审批；严禁透出真实成本底价。"
+                          className="w-full rounded-lg bg-[#0d0e12] border border-[#374151] px-2.5 py-2 text-[11px] text-[#f3f4f6] placeholder:text-[#4b5563] focus:outline-none focus:border-[#f59e0b]"
+                        />
+                      </div>
 
-                  <button
-                    type="button"
-                    disabled={actionBusy !== null}
-                    onClick={() => handlePlantTorch(selectedCaveNode.node_id)}
-                    className="w-full py-2 rounded-lg bg-[#f59e0b] hover:bg-[#d97706] text-[#111827] font-medium text-xs flex items-center justify-center gap-1.5 transition disabled:opacity-40"
-                  >
-                    {actionBusy === `torch:${selectedCaveNode.node_id}` ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Flame className="w-3.5 h-3.5" />
-                    )}
-                    <span>在此插下火把（照亮并织网）</span>
-                  </button>
+                      <button
+                        type="button"
+                        disabled={actionBusy !== null}
+                        onClick={() => handlePlantTorch(selectedCaveNode.node_id)}
+                        className="w-full py-2 rounded-lg bg-[#f59e0b] hover:bg-[#d97706] text-[#111827] font-medium text-xs flex items-center justify-center gap-1.5 transition disabled:opacity-40"
+                      >
+                        {actionBusy === `torch:${selectedCaveNode.node_id}` ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Flame className="w-3.5 h-3.5" />
+                        )}
+                        <span>在此插下火把（点亮织网）</span>
+                      </button>
+                    </>
+                  ) : (
+                    <div className="p-2.5 rounded-lg bg-[#101217] border border-[#26282e] text-[11px] text-[#9ca3af]">
+                      待管理员插下火把点亮该岗位后，即可查看与试用该岗位的织网能力。
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="space-y-3">
@@ -1116,6 +1134,18 @@ const SpiderTopologyFlowInner: React.FC<Props> = ({
                       <ZoomIn className="w-3.5 h-3.5" />
                       <span>推近放大查看织网点</span>
                     </button>
+                    {canControlDrills && selectedCaveNode.node_type !== "BOARD_ROOT" && (
+                      <button
+                        type="button"
+                        disabled={actionBusy !== null}
+                        onClick={() => void handleWithdrawTorch(selectedCaveNode.node_id)}
+                        className="py-1.5 px-2.5 rounded-md bg-[#23262d] hover:bg-[#2f333d] border border-[#4b5563] text-[#d1d5db] text-[11px] flex items-center justify-center gap-1 disabled:opacity-40"
+                        title="撤回该节点的常驻火把，回退为灰色空壳探路状态"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>撤回火把（回灰态）</span>
+                      </button>
+                    )}
                   </div>
 
                   {/* Woven Points List */}
@@ -1151,7 +1181,7 @@ const SpiderTopologyFlowInner: React.FC<Props> = ({
                                 </span>
                                 {wp.has_executable_tool && (
                                   <span className="text-[10px] text-[#34d399]">
-                                    ⚙ 可自动运算
+                                    可自动运算
                                   </span>
                                 )}
                               </div>
@@ -1169,31 +1199,33 @@ const SpiderTopologyFlowInner: React.FC<Props> = ({
                   </div>
 
                   {/* Additional weave input */}
-                  <div className="pt-2 border-t border-[#26282e] space-y-1.5">
-                    <label className="text-[11px] text-[#9ca3af] block">
-                      继续喂入新规则，在此节点新增织网点
-                    </label>
-                    <textarea
-                      value={sopDraft}
-                      onChange={(e) => setSopDraft(e.target.value)}
-                      rows={3}
-                      placeholder="粘贴一段新制度、折扣表或风控条款..."
-                      className="w-full rounded-lg bg-[#0d0e12] border border-[#374151] px-2.5 py-2 text-[11px] text-[#f3f4f6] placeholder:text-[#4b5563] focus:outline-none focus:border-[#f59e0b]"
-                    />
-                    <button
-                      type="button"
-                      disabled={actionBusy !== null}
-                      onClick={() => handlePlantTorch(selectedCaveNode.node_id)}
-                      className="w-full py-1.5 rounded-md bg-[#f59e0b]/20 hover:bg-[#f59e0b]/30 border border-[#f59e0b]/50 text-[#fcd34d] text-[11px] font-medium flex items-center justify-center gap-1.5 disabled:opacity-40"
-                    >
-                      {actionBusy === `torch:${selectedCaveNode.node_id}` ? (
-                        <Loader2 className="w-3 h-3 animate-spin" />
-                      ) : (
-                        <Flame className="w-3 h-3" />
-                      )}
-                      <span>追加照亮并织网</span>
-                    </button>
-                  </div>
+                  {canControlDrills && (
+                    <div className="pt-2 border-t border-[#26282e] space-y-1.5">
+                      <label className="text-[11px] text-[#9ca3af] block">
+                        继续喂入新规则，在此节点新增织网点
+                      </label>
+                      <textarea
+                        value={sopDraft}
+                        onChange={(e) => setSopDraft(e.target.value)}
+                        rows={3}
+                        placeholder="粘贴一段新制度、折扣表或风控条款..."
+                        className="w-full rounded-lg bg-[#0d0e12] border border-[#374151] px-2.5 py-2 text-[11px] text-[#f3f4f6] placeholder:text-[#4b5563] focus:outline-none focus:border-[#f59e0b]"
+                      />
+                      <button
+                        type="button"
+                        disabled={actionBusy !== null}
+                        onClick={() => handlePlantTorch(selectedCaveNode.node_id)}
+                        className="w-full py-1.5 rounded-md bg-[#f59e0b]/20 hover:bg-[#f59e0b]/30 border border-[#f59e0b]/50 text-[#fcd34d] text-[11px] font-medium flex items-center justify-center gap-1.5 disabled:opacity-40"
+                      >
+                        {actionBusy === `torch:${selectedCaveNode.node_id}` ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Flame className="w-3 h-3" />
+                        )}
+                        <span>追加点亮并织网</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

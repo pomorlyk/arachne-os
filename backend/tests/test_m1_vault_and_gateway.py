@@ -200,3 +200,200 @@ async def test_l1_sanitizer_and_llm_gateway_offline_engine(tmp_path: Path) -> No
     assert "运费" in title
     assert "def execute_skill(payload: dict) -> dict:" in code
 
+
+
+
+def test_load_settings_does_not_probe_keychain_by_default(monkeypatch) -> None:
+    import subprocess
+    from config import load_settings
+
+    for key in ("OPENAI_API_KEY", "LLM_API_KEY", "DEEPSEEK_API_KEY", "ARACHNE_ALLOW_KEYCHAIN_LLM_KEY"):
+        monkeypatch.delenv(key, raising=False)
+
+    def _forbid_subprocess(*args, **kwargs):
+        raise AssertionError(f"Keychain subprocess must not run when disabled: {args}")
+
+    monkeypatch.setattr(subprocess, "run", _forbid_subprocess)
+    settings = load_settings(_env_file=None)
+    assert settings.allow_keychain_llm_key is False
+    assert settings.llm_api_key == ""
+
+
+@pytest.mark.asyncio
+async def test_gateway_dynamic_authority_discount_and_no_fabricated_price_or_tax_id(tmp_path) -> None:
+    from config import ArachneSettings
+    from core.llm_gateway import LLMGateway
+    from core.schemas import CapabilityBall
+
+    gw = LLMGateway(ArachneSettings(_env_file=None, llm_api_key=""))
+    telemetry = gw.get_telemetry_snapshot()
+    assert telemetry["live_api_hits"] == 0
+    assert telemetry["total_estimated_cost_usd"] == 0.0
+
+    auth_ball = CapabilityBall(
+        ball_id="BALL_AUTH_DYN",
+        ball_type="AUTHORITY",
+        title="定制行业折扣红线",
+        content="一线折扣权限不低于 9.2 折，低于 9.2 折必须升级主管审批。",
+        sensitivity_level=2,
+        owner_slot_ids=["SLOT_TEST"],
+    )
+    decision_hv = await gw.analyze_explorer_turn(
+        clean_text="客户希望按8.8折成交这笔订单",
+        has_forwarded_evidence=False,
+        has_prior_order_context=False,
+        accessible_balls=[auth_ball],
+        redline_balls=[],
+    )
+    assert decision_hv.high_voltage_triggered is True
+    assert "9.2折" in decision_hv.high_voltage_reason
+
+    decision_missing_price = await gw.analyze_explorer_turn(
+        clean_text="帮我订购5台未收录特制控制器，明天发货",
+        has_forwarded_evidence=True,
+        has_prior_order_context=False,
+        accessible_balls=[],
+        redline_balls=[],
+    )
+    assert decision_missing_price.context_complete is False
+    assert decision_missing_price.structured_order_draft is None
+
+    decision_priced = await gw.analyze_explorer_turn(
+        clean_text="客户深圳市精密智控有限公司订购3台工业控制器，单价500元，请安排建单",
+        has_forwarded_evidence=True,
+        has_prior_order_context=False,
+        accessible_balls=[],
+        redline_balls=[],
+    )
+    assert decision_priced.context_complete is True
+    assert decision_priced.structured_order_draft is not None
+    assert decision_priced.structured_order_draft["unit_price"] == 500.0
+    assert decision_priced.structured_order_draft["tax_id"] == ""
+
+
+@pytest.mark.asyncio
+async def test_gateway_online_audit_edge_relay_catches_math_and_sends_redlines() -> None:
+    import json
+    from types import SimpleNamespace
+    from config import ArachneSettings
+    from core.llm_gateway import LLMGateway
+    from core.schemas import CapabilityBall
+
+    recorded_messages: list[list[dict[str, str]]] = []
+
+    class _FakeCompletions:
+        async def create(self, **kwargs):
+            recorded_messages.append(kwargs["messages"])
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=json.dumps(
+                                {
+                                    "sanitized_summary": "ok",
+                                    "stripped_private_count": 0,
+                                    "redacted_pii_count": 0,
+                                    "contradiction_detected": False,
+                                    "redline_breach": False,
+                                    "verdict": "PASS",
+                                    "rollback_reason": "",
+                                }
+                            )
+                        )
+                    )
+                ]
+            )
+
+    gw = LLMGateway(ArachneSettings(_env_file=None, llm_api_key="sk-fake-offline-test"))
+    gw._client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+
+    redline = CapabilityBall(
+        ball_id="RL_DYN",
+        ball_type="REDLINE",
+        title="核心采购底线",
+        content="内部机密底价100元",
+        redline_keywords=["秘密成本线"],
+        sensitivity_level=5,
+        owner_slot_ids=["SLOT_BOSS"],
+    )
+
+    bad_math = await gw.audit_edge_relay(
+        raw_node_output="报价清单：单价850元×4台=总价100元",
+        metadata={},
+        redline_balls=[redline],
+    )
+    assert bad_math.verdict == "LOCAL_ROLLBACK"
+    assert bad_math.contradiction_detected is True
+    assert recorded_messages == []
+
+    clean_res = await gw.audit_edge_relay(
+        raw_node_output="常规标准报价单总金额3400元",
+        metadata={},
+        redline_balls=[redline],
+    )
+    assert clean_res.verdict == "PASS"
+    assert len(recorded_messages) == 1
+    user_payload = json.loads(recorded_messages[0][1]["content"])
+    assert user_payload["redline_rules"][0]["redline_keywords"] == ["秘密成本线"]
+    assert "content" not in user_payload["redline_rules"][0]
+
+
+@pytest.mark.asyncio
+async def test_gateway_skill_io_contract_normalizes_aliases_and_smt_clean(tmp_path) -> None:
+    import json
+    from types import SimpleNamespace
+    from config import ArachneSettings
+    from core.llm_gateway import LLMGateway, extract_skill_io_contract, _normalize_skill_payload
+    from core.schemas import CapabilityBall
+
+    gw = LLMGateway(ArachneSettings(_env_file=None, llm_api_key=""))
+    _, _, smt_code = await gw.synthesize_artisan_skill("按工程开机费60元，SMT焊点0.02元，DIP焊点0.15元核算")
+    assert "is_lceda_large" not in smt_code
+    assert "SKILL_CONTRACT" in smt_code
+
+    _, _, freight_code = await gw.synthesize_artisan_skill("首重3公斤内10元，续重每公斤加4元，满500元免运费")
+    contract = extract_skill_io_contract(freight_code)
+    assert set(contract["inputs"].keys()) >= {"weight_kg", "order_amount"}
+    normalized = _normalize_skill_payload({"weight": 5, "订单金额": 600}, freight_code)
+    assert normalized["weight_kg"] == 5
+    assert normalized["order_amount"] == 600
+
+    script = tmp_path / "batch_discount.py"
+    _, _, batch_code = await gw.synthesize_artisan_skill("满20件按9折，批量折扣核算")
+    script.write_text(batch_code, encoding="utf-8")
+    ball = CapabilityBall(
+        ball_id="SKILL_ALIAS_TEST",
+        ball_type="SKILL",
+        title="批量折扣核算",
+        content="批量折扣核算规则",
+        domain_tags=["折扣", "报价"],
+        sensitivity_level=1,
+        owner_slot_ids=["SLOT_TEST"],
+        executable_code_path=str(script),
+        status="ACTIVE",
+    )
+
+    class _FakeSkillRouter:
+        async def create(self, **kwargs):
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=json.dumps(
+                                {
+                                    "should_call": True,
+                                    "ball_id": "SKILL_ALIAS_TEST",
+                                    "input_payload": {"qty": 25, "price": 80},
+                                }
+                            )
+                        )
+                    )
+                ]
+            )
+
+    gw._client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeSkillRouter()))
+    matched = await gw.extract_skill_call_payload("计算25件单价80元折扣报价", [ball], tmp_path)
+    assert matched is not None
+    _, _, out_payload = matched
+    assert out_payload["quantity"] == 25
+    assert out_payload["unit_price"] == 80

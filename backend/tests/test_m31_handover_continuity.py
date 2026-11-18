@@ -185,3 +185,91 @@ def test_leave_return_rejects_changed_standby_without_dropping_assets(tmp_path: 
         assert standby.slot_id in {s.slot_id for s in rt.containers.list_slots()}
         if invalid_state == "standby_has_assets":
             assert rt.containers.get_effective_ball_ids(standby.slot_id) == {"BALL_AUTH_FOLLOWUP_QUOTE"}
+
+
+
+def test_temp_relief_handover_blank_employee_view_and_retained_completed_requests(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    from config import ArachneSettings
+    from core.schemas import EmployeeViewA
+    from main import create_app
+
+    settings = ArachneSettings(
+        _env_file=None,
+        llm_api_key="",
+        enforce_bearer_auth=True,
+        bootstrap_password="HandoverExtra#2026",
+        sqlite_db_url=f"sqlite+aiosqlite:///{(tmp_path / 'm31_extra.db').as_posix()}",
+        vault_storage_dir=tmp_path / "vault",
+        sandbox_workspace_dir=tmp_path / "sandbox",
+    )
+    with TestClient(create_app(settings)) as client:
+        rt = client.app.state.runtime
+        boss_tok = client.post(
+            "/api/v1/auth/login", json={"username": "boss_lin", "password": "HandoverExtra#2026"}
+        ).json()["token"]
+        boss_headers = {"Authorization": f"Bearer {boss_tok}"}
+        emp_tok = client.post(
+            "/api/v1/auth/login", json={"username": "emp_chen", "password": "HandoverExtra#2026"}
+        ).json()["token"]
+        emp_headers = {"Authorization": f"Bearer {emp_tok}"}
+
+        # Give emp_chen custom personal A-view score to confirm resign newcomer gets fresh blank EmployeeViewA()
+        prof = rt.containers.get_profile("emp_chen")
+        prof.employee_view = EmployeeViewA(innovation_bonus=77.0, saved_hours=55.0)
+
+        # Create & decide a custody request for emp_chen so APPROVED record exists before resignation
+        ball_id = next(
+            b.ball_id for b in rt.particles.list_all_balls()
+            if "SLOT_FOLLOWUP_01" not in b.owner_slot_ids
+        )
+        req_res = client.post(
+            "/api/v1/custody/requests",
+            headers=emp_headers,
+            json={"requester_id": "emp_chen", "ball_id": ball_id, "ttl_minutes": 60, "reason": "临时需要查单"},
+        )
+        assert req_res.status_code == 200, req_res.text
+        req_id = req_res.json()["request"]["request_id"]
+        dec_res = client.post(
+            f"/api/v1/custody/requests/{req_id}/decide",
+            headers=boss_headers,
+            json={"actor_user_id": "boss_lin", "approve": True, "comment": "approved"},
+        )
+        assert dec_res.status_code == 200, dec_res.text
+
+        # First test TEMP_RELIEF passes through natively without disabling old occupant
+        temp_res = client.post(
+            "/api/v1/custody/handover",
+            headers=boss_headers,
+            json={
+                "actor_user_id": "boss_lin",
+                "target_slot_id": "SLOT_FOLLOWUP_02",
+                "new_user_id": "emp_zhou_relief",
+                "new_person_name": "周顶班",
+                "handover_mode": "TEMP_RELIEF",
+            },
+        )
+        assert temp_res.status_code == 200, temp_res.text
+        assert temp_res.json()["handover_mode"] == "TEMP_RELIEF"
+        assert "临时顶班中" in rt.containers.get_profile("emp_zhou").title
+        assert not rt.auth_custody.account_directory.get("emp_zhou", {}).get("_disabled")
+
+        # Now test RESIGN_HANDOVER on SLOT_FOLLOWUP_01 -> blank EmployeeViewA() & historical APPROVED preserved
+        resign_res = client.post(
+            "/api/v1/custody/handover",
+            headers=boss_headers,
+            json={
+                "actor_user_id": "boss_lin",
+                "target_slot_id": "SLOT_FOLLOWUP_01",
+                "new_user_id": "emp_chen_new",
+                "new_person_name": "陈接替",
+                "handover_mode": "RESIGN_HANDOVER",
+            },
+        )
+        assert resign_res.status_code == 200, resign_res.text
+        new_prof = rt.containers.get_profile("emp_chen_new")
+        assert new_prof.employee_view.innovation_bonus == 0.0
+        assert new_prof.employee_view.saved_hours == 0.0
+        # Trigger restore_identity_metadata & confirm APPROVED request for _disabled account survives
+        rt.auth_custody.restore_identity_metadata(rt.auth_custody.account_directory)
+        assert any(r.request_id == req_id and r.status == "APPROVED" for r in rt.auth_custody._requests.values())

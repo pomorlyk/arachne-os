@@ -336,3 +336,35 @@ def test_restore_keeps_leave_delegate_subordinates_and_pending_approval(
         )
         assert approved.status_code == 200, approved.text
         assert approved.json()["request"]["status"] == "APPROVED"
+
+
+
+def test_cross_enterprise_snapshot_restore_retains_verified_admin_session(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    from main import create_app
+
+    settings = settings_for(tmp_path)
+    with TestClient(create_app(settings)) as client:
+        rt = client.app.state.runtime
+        rt.auth_custody.set_password("boss_lin", "CrossSnap#2026")
+        headers_a = login(client, "boss_lin", "CrossSnap#2026")
+        rt.cave_explorer.workspace_id = "ws_enterprise_a"
+        snap_a = client.post(
+            "/api/v1/snapshots/save",
+            headers=headers_a,
+            json={"label": "Enterprise A Snapshot"},
+        )
+        assert snap_a.status_code == 200, snap_a.text
+        snap_a_id = snap_a.json()["snapshot_id"]
+
+        # Switch current workspace_id to simulate restoring into a different enterprise workspace
+        rt.cave_explorer.workspace_id = "ws_enterprise_b"
+        restore_res = client.post(
+            "/api/v1/snapshots/restore",
+            headers=headers_a,
+            json={"snapshot_id": snap_a_id},
+        )
+        assert restore_res.status_code == 200, restore_res.text
+        # Cross-enterprise restore retains the verified admin's active Bearer session
+        me_res = client.get("/api/v1/auth/me", headers=headers_a)
+        assert me_res.status_code == 200, me_res.text

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import hashlib
+import inspect
 import re
 import uuid
+from pathlib import Path
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
@@ -13,6 +16,7 @@ from core.auth_custody import (
 from core.topology_resolver import (
     resolve_blackbox_user_and_slot,
     resolve_leader_user_and_slot,
+    resolve_slot_by_role_keywords,
 )
 from core.schemas import (
     BallType,
@@ -228,10 +232,22 @@ class CaveExplorationEngine:
         if len(self.exploration_logs) > 40:
             self.exploration_logs = self.exploration_logs[-40:]
 
-    async def reset_to_empty_shell(self, enterprise_name: str = "待探索企业") -> dict[str, Any]:
+    async def reset_to_empty_shell(
+        self,
+        enterprise_name: str = "待探索企业",
+        *,
+        preserve_session_token: Optional[str] = None,
+        preserve_user_id: Optional[str] = None,
+        role_view: str = "employee",
+    ) -> dict[str, Any]:
         old = await self._rt.capture_state() if hasattr(self._rt, "capture_state") else None
         try:
-            result = await self._reset_to_empty_shell(enterprise_name)
+            result = await self._reset_to_empty_shell(
+                enterprise_name,
+                preserve_session_token=preserve_session_token,
+                preserve_user_id=preserve_user_id,
+                role_view=role_view,
+            )
             if hasattr(self._rt, "sync_persistence"):
                 await self._rt.sync_persistence()
             return result
@@ -243,7 +259,12 @@ class CaveExplorationEngine:
             raise
 
     async def _reset_to_empty_shell(
-        self, enterprise_name: str = "待探索企业"
+        self,
+        enterprise_name: str = "待探索企业",
+        *,
+        preserve_session_token: Optional[str] = None,
+        preserve_user_id: Optional[str] = None,
+        role_view: str = "employee",
     ) -> dict[str, Any]:
         clean_name = enterprise_name.strip() or "待探索企业"
         self.workspace_id = uuid.uuid4().hex
@@ -275,8 +296,10 @@ class CaveExplorationEngine:
             {"nodes": [], "tickets": [], "leases": []}
         )
 
-        # 仅保留初始总控身份及当前密码；旧会话全部撤销，需重新登录。
+        # 仅保留当前操作管理员会话与密码哈希；吊销旧工作区被替换人员会话。
         auth_svc = self._get_auth_custody()
+        if preserve_user_id and preserve_user_id in auth_svc._passwords:
+            auth_svc._passwords["boss_lin"] = auth_svc._passwords[preserve_user_id]
         boss_slot = UnitSlot(
             slot_id="SLOT_BOSS",
             slot_name="初始火种总控台",
@@ -310,9 +333,29 @@ class CaveExplorationEngine:
             ),
         )
         self._containers.register_profile(boss_profile)
-        auth_svc.reset_workspace_identity({
-            "boss_lin": {"department": "初始探路营地", "supervisor_id": None, "is_custodian_leader": True}
-        }, preserve_password_user_ids={"boss_lin"})
+        reset_kwargs: dict[str, Any] = {"preserve_password_user_ids": {"boss_lin"}}
+        sig_params = inspect.signature(auth_svc.reset_workspace_identity).parameters
+        effective_preserve_uid = "boss_lin" if preserve_user_id else None
+        if "preserve_session_token" in sig_params and preserve_session_token and effective_preserve_uid:
+            reset_kwargs["preserve_session_token"] = preserve_session_token
+        if "preserve_user_id" in sig_params and effective_preserve_uid:
+            reset_kwargs["preserve_user_id"] = effective_preserve_uid
+        auth_svc.reset_workspace_identity(
+            {
+                "boss_lin": {
+                    "department": "初始探路营地",
+                    "supervisor_id": None,
+                    "is_custodian_leader": True,
+                }
+            },
+            **reset_kwargs,
+        )
+        if (
+            preserve_session_token
+            and effective_preserve_uid
+            and preserve_session_token not in auth_svc._sessions
+        ):
+            auth_svc._sessions[preserve_session_token] = effective_preserve_uid
 
         root_node = SpiderNode(
             node_id="node_board_root",
@@ -346,6 +389,26 @@ class CaveExplorationEngine:
             )
         )
 
+        settings = getattr(self._rt, "settings", None)
+        sandbox_dir = Path(
+            getattr(settings, "sandbox_workspace_dir", "/tmp/arachne_sandbox_workspace")
+        )
+        if sandbox_dir.exists():
+            for script_file in sandbox_dir.glob("skill_*.py"):
+                if script_file.is_file():
+                    script_file.unlink(missing_ok=True)
+        if self._vault is not None:
+            self._vault.append_event(
+                event_kind="WORKSPACE_EPOCH_STARTED",
+                subtree_root_id="root",
+                actor_slot_id="SLOT_BOSS",
+                payload={
+                    "workspace_id": self.workspace_id,
+                    "workspace_epoch": self.workspace_epoch,
+                    "enterprise_name": clean_name,
+                },
+            )
+
         self._append_log("EMPTY_SHELL", f"已清零所有预设内容，仅保留「{clean_name}」初始火种集群", "node_board_root")
         await self._pulse.publish(
             event_type="ASPECT_CLUSTERED",
@@ -355,7 +418,7 @@ class CaveExplorationEngine:
             summary=f"矿洞已重置为空瓶壳子：{clean_name}（仅保留 1 个初始火种）",
             payload={"mode": "EMPTY_SHELL"},
         )
-        return await self.get_cave_map_state()
+        return await self.get_cave_map_state(role_view=role_view)
 
     def _fallback_scout_blueprint(
         self, enterprise_name: str, raw_org_material: str
@@ -506,12 +569,21 @@ class CaveExplorationEngine:
         self,
         enterprise_name: str,
         raw_org_material: str,
+        *,
+        preserve_session_token: Optional[str] = None,
+        preserve_user_id: Optional[str] = None,
+        role_view: str = "employee",
     ) -> dict[str, Any]:
         clean_name = enterprise_name.strip() or self.enterprise_name or "新探索企业"
         clean_material = raw_org_material.strip() or f"{clean_name}：包含业务接单、供应链保障、运营管控与财务结算部门。"
 
-        # 若此前非空壳状态，先自动清理重建为当前企业初始火种再探路
-        await self.reset_to_empty_shell(enterprise_name=clean_name)
+        # 若此前非空壳状态，先自动清理重建为当前企业初始火种再探路（透传管理员会话）
+        await self.reset_to_empty_shell(
+            enterprise_name=clean_name,
+            preserve_session_token=preserve_session_token,
+            preserve_user_id=preserve_user_id,
+            role_view=role_view,
+        )
         self.raw_org_material = clean_material
 
         sys_prompt = (
@@ -568,20 +640,45 @@ class CaveExplorationEngine:
         ):
             blueprint = self._fallback_scout_blueprint(clean_name, clean_material)
 
-        # IDs supplied by fallback/LLM belong to this epoch, never a previous tenant.
+        # 仅在实际主键碰撞时加后缀，无冲突保持干净 ID。
         suffix = self.workspace_epoch[:10]
-        aspect_map = {a.node_id: f"{a.node_id}_{suffix}" for a in blueprint.aspects}
-        subtree_map = {a.subtree_root_id: f"{a.subtree_root_id}_{suffix}" for a in blueprint.aspects}
-        user_map = {p.user_id: f"{p.user_id}_{suffix}" for p in blueprint.positions}
+        existing_nodes = await self._hot_store.list_nodes()
+        used_node_ids = {n.node_id for n in existing_nodes}
+        used_subtrees = {n.subtree_root_id for n in existing_nodes}
+        used_user_ids = {p.user_id for p in self._containers.list_profiles()}
+        used_slot_ids = {s.slot_id for s in self._containers.list_slots()}
+
+        def _alloc_id(raw_id: str, pool: set[str]) -> str:
+            cand = raw_id
+            if cand in pool:
+                cand = f"{raw_id}_{suffix}"
+                if cand in pool:
+                    cand = f"{raw_id}_{uuid.uuid4().hex[:6]}"
+            pool.add(cand)
+            return cand
+
+        aspect_map: dict[str, str] = {}
+        subtree_map: dict[str, str] = {}
         for aspect in blueprint.aspects:
-            aspect.node_id = aspect_map[aspect.node_id]
-            aspect.subtree_root_id = subtree_map[aspect.subtree_root_id]
+            old_nid = aspect.node_id
+            old_sub = aspect.subtree_root_id
+            aspect.node_id = _alloc_id(old_nid, used_node_ids)
+            if old_sub not in subtree_map:
+                subtree_map[old_sub] = _alloc_id(old_sub, used_subtrees)
+            aspect.subtree_root_id = subtree_map[old_sub]
+            aspect_map[old_nid] = aspect.node_id
+
+        user_map: dict[str, str] = {}
         for position in blueprint.positions:
-            position.node_id = f"{position.node_id}_{suffix}"
+            old_uid = position.user_id
+            if old_uid not in user_map:
+                user_map[old_uid] = _alloc_id(old_uid, used_user_ids)
+        for position in blueprint.positions:
+            position.node_id = _alloc_id(position.node_id, used_node_ids)
             position.parent_aspect_id = aspect_map[position.parent_aspect_id]
             position.subtree_root_id = subtree_map[position.subtree_root_id]
             position.user_id = user_map[position.user_id]
-            position.slot_id = f"{position.slot_id}_{suffix}"
+            position.slot_id = _alloc_id(position.slot_id, used_slot_ids)
             position.supervisor_id = user_map.get(position.supervisor_id, position.supervisor_id)
 
         # 更新根节点标题
@@ -656,9 +753,9 @@ class CaveExplorationEngine:
                 ball_ids=[],  # 刚探路完毕，保持 0 条内容（纯灰空壳）
                 occupant_type="HUMAN",
                 occupant_id=uid,
-                rule_repetition_ratio=30.0,
-                shadow_agreement_rate=20.0,
-                replaceability_score=24.0,
+                rule_repetition_ratio=0.0,
+                shadow_agreement_rate=0.0,
+                replaceability_score=0.0,
             )
             self._containers.register_slot(slot)
             self._containers.register_slot_alias(sid, pos.node_id)
@@ -690,7 +787,7 @@ class CaveExplorationEngine:
                 "is_custodian_leader": is_leader_flag,
             }
             bootstrap = str(getattr(self._rt.settings, "bootstrap_password", "") or "")
-            if not bootstrap and getattr(self._rt.settings, "demo_mode", False):
+            if not bootstrap and not getattr(self._rt.settings, "enforce_bearer_auth", True):
                 bootstrap = "123456"
             if bootstrap:
                 auth_svc._passwords[uid] = hash_password(bootstrap)
@@ -733,7 +830,7 @@ class CaveExplorationEngine:
             summary=f"火把探路完成：摸清 {len(blueprint.aspects)} 个部门、{len(blueprint.positions)} 个岗位骨架",
             payload={"mode": "EXPLORING"},
         )
-        return await self.get_cave_map_state()
+        return await self.get_cave_map_state(role_view=role_view)
 
     def _fallback_torch_plan(
         self, node: SpiderNode, raw_sop_text: str
@@ -743,10 +840,13 @@ class CaveExplorationEngine:
         label_clean = re.sub(r"（[^）]+）", "", node.label).strip()
 
         if sop:
-            # 从用户粘贴的真实 SOP/报价单提取数值公式与红线线索
+            # 从用户粘贴的真实 SOP/报价单提取数值公式与红线线索，绝不回退默认运费模板
             has_smt = any(k in sop for k in ("焊点", "贴片", "SMT", "开机费", "工程费", "DIP"))
             has_shipping_or_fee = any(k in sop for k in ("运费", "首重", "公斤", "kg", "克"))
             has_discount = any(k in sop for k in ("折", "优惠", "返佣", "抽成", "提成", "满"))
+            has_rate = bool(re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(?:元|块|USD|\$)\s*/\s*[A-Za-z\u4e00-\u9fa5]+", sop))
+            skill_instr = ""
+            skill_title = ""
             if has_smt:
                 skill_instr = sop[:220]
                 skill_title = f"{label_clean} · SMT贴片焊点工程计价器"
@@ -756,9 +856,9 @@ class CaveExplorationEngine:
             elif has_discount:
                 skill_instr = sop[:160]
                 skill_title = f"{label_clean} · 批量阶梯折后价计算器"
-            else:
-                skill_instr = "阶梯运费规则：首重3公斤内10元，超过3公斤每公斤加4元，满500元免运费"
-                skill_title = f"{label_clean} · 业务标准自动算子"
+            elif has_rate:
+                skill_instr = sop[:160]
+                skill_title = f"{label_clean} · 单价规则自动算子"
 
             redline_kws = re.findall(
                 r"(?:严禁|禁止|不得|绝密|红线)[^\n，。；]{2,18}", sop
@@ -778,15 +878,18 @@ class CaveExplorationEngine:
                     sensitivity_level=2,
                     content=sop[:360],
                 ),
-                TorchWeaveItemSpec(
-                    ball_type="SKILL",
-                    title=skill_title,
-                    domain_tags=tags[:3],
-                    sensitivity_level=2,
-                    content=f"根据驻火资料自动提炼并沙箱编译的可执行计算工具：{skill_instr}",
-                    skill_instruction=skill_instr,
-                ),
             ]
+            if skill_instr:
+                items.append(
+                    TorchWeaveItemSpec(
+                        ball_type="SKILL",
+                        title=skill_title,
+                        domain_tags=tags[:3],
+                        sensitivity_level=2,
+                        content=f"根据驻火资料自动提炼并沙箱编译的可执行计算工具：{skill_instr}",
+                        skill_instruction=skill_instr,
+                    )
+                )
             if node.node_type in ("RELAY_NODE", "BLACKBOX_HUMAN") or any(
                 k in sop for k in ("审批", "签字", "复核", "红线", "严禁", "底价", "权限")
             ):
@@ -818,7 +921,7 @@ class CaveExplorationEngine:
                 ),
                 TorchWeaveItemSpec(
                     ball_type="REDLINE",
-                    title=f"{label_clean} · 高压线拦截红线",
+                    title=f"{label_clean} · 合规拦截红线",
                     domain_tags=["风控", "合规", *tags[:2]],
                     sensitivity_level=5,
                     content="严禁绕过审批直接承诺口头返利、亏本接单或泄露真实采购成本底价。",
@@ -963,6 +1066,8 @@ class CaveExplorationEngine:
         self,
         target_node_id: str,
         raw_sop_text: str = "",
+        *,
+        role_view: str = "employee",
     ) -> dict[str, Any]:
         nodes = await self._hot_store.list_nodes()
         node_by_id = {n.node_id: n for n in nodes}
@@ -1050,6 +1155,8 @@ class CaveExplorationEngine:
             plan = self._fallback_torch_plan(target_node, clean_sop)
 
         genesis = self._get_genesis_engine()
+        arena = getattr(self._rt, "arena", None)
+        scoring = getattr(self._rt, "scoring", None)
         minted_ids: list[str] = []
         existing_titles = {
             b.title
@@ -1062,23 +1169,51 @@ class CaveExplorationEngine:
                 continue
             ball_id = f"BALL_{item.ball_type}_CAVE_{uuid.uuid4().hex[:6].upper()}"
             exec_path: Optional[str] = None
+            compiled_code: Optional[str] = None
+            ball_status: Literal["CANDIDATE", "ACTIVE", "DEPRECATED"] = "ACTIVE"
+
             if item.ball_type == "SKILL":
-                instr = (
-                    item.skill_instruction
-                    or item.content
-                    or "阶梯运费规则：首重3公斤内10元，超过3公斤每公斤加4元，满500元免运费"
-                )
-                try:
-                    exec_path, _ = await genesis._compile_and_persist_skill_script(
-                        ball_id=ball_id,
-                        skill_instruction=instr,
+                instr = (item.skill_instruction or item.content or "").strip()
+                ball_status = "CANDIDATE"
+                if instr:
+                    try:
+                        exec_path, compiled_code = await genesis._compile_and_persist_skill_script(
+                            ball_id=ball_id,
+                            skill_instruction=instr,
+                        )
+                    except Exception:
+                        exec_path = None
+                        compiled_code = None
+
+                # 按 EvolutionArena 统一门禁：显式规则且通过 AST + 基准 100% 校验则达标激活，否则入 CANDIDATE 待复核
+                if exec_path and compiled_code and arena is not None:
+                    from swarm.evolution_arena import (
+                        NormalizedResultComparator,
+                        run_skill_in_isolated_subprocess,
                     )
-                except Exception:
-                    # 兜底确保非标准自然语言也能编译出安全可执行的算子脚本
-                    exec_path, _ = await genesis._compile_and_persist_skill_script(
-                        ball_id=ball_id,
-                        skill_instruction="阶梯运费规则：首重3公斤内10元，超过3公斤每公斤加4元，满500元免运费",
+
+                    bench_source, benchmarks = arena._resolve_benchmarks(
+                        item.domain_tags or target_node.domain_tags[:3],
+                        compiled_code,
+                        instr,
                     )
+                    if clean_sop and benchmarks:
+                        script_file = arena._sandbox_dir / exec_path
+                        outputs = run_skill_in_isolated_subprocess(
+                            script_path=script_file,
+                            sandbox_dir=arena._sandbox_dir,
+                            input_payloads=[b["input_payload"] for b in benchmarks],
+                            timeout_seconds=self._rt.settings.sandbox_timeout_seconds,
+                        )
+                        all_matched = bool(outputs) and all(
+                            out.get("ok")
+                            and NormalizedResultComparator.is_equivalent(
+                                bench["expected_output"], out.get("output")
+                            )
+                            for bench, out in zip(benchmarks, outputs)
+                        )
+                        if all_matched:
+                            ball_status = "ACTIVE"
 
             ball = CapabilityBall(
                 ball_id=ball_id,
@@ -1090,12 +1225,29 @@ class CaveExplorationEngine:
                 content=item.content,
                 redline_keywords=item.redline_keywords,
                 executable_code_path=exec_path,
-                status="ACTIVE",
+                status=ball_status,
             )
             self._particles.register_ball(ball, record_to_vault=True)
-            self._containers.attach_ball_to_slot(target_slot_id, ball.ball_id)
+            if ball_status == "ACTIVE":
+                self._containers.attach_ball_to_slot(target_slot_id, ball.ball_id)
+            elif ball.ball_type == "SKILL" and exec_path and compiled_code and arena is not None:
+                prop_id = f"PROP_{uuid.uuid4().hex[:8].upper()}"
+                arena.register_candidate(
+                    proposal_id=prop_id,
+                    ball_id=ball.ball_id,
+                    source_hash=hashlib.sha256(compiled_code.encode()).hexdigest(),
+                    source_code=compiled_code,
+                    proposer_id=slot.occupant_id,
+                    target_slot_id=target_slot_id,
+                )
             minted_ids.append(ball.ball_id)
             existing_titles.add(item.title)
+
+        if scoring is not None and hasattr(scoring, "refresh_slot_skill_coverage"):
+            try:
+                scoring.refresh_slot_skill_coverage(target_slot_id, self._particles)
+            except Exception:
+                pass
 
         owned_list = self.node_owned_ball_ids.setdefault(target_node_id, [])
         for bid in minted_ids:
@@ -1130,9 +1282,13 @@ class CaveExplorationEngine:
         if hasattr(self._human_tools, "bind_role_slots"):
             _, leader_slot_id = resolve_leader_user_and_slot(self._containers)
             _, finance_slot_id = resolve_blackbox_user_and_slot(self._containers)
+            legal_slot_id = resolve_slot_by_role_keywords(
+                self._containers, ["法务", "合规", "律师"], ("finance_tool", "leader")
+            )
             self._human_tools.bind_role_slots(
                 leader_slot_id=leader_slot_id,
                 finance_slot_id=finance_slot_id,
+                legal_slot_id=legal_slot_id,
             )
 
         self._append_log(
@@ -1148,7 +1304,84 @@ class CaveExplorationEngine:
             summary=f"火把照亮「{target_node.label}」，织入 {len(minted_ids)} 个能力点",
             payload={"minted_count": len(minted_ids), "cross_links": len(self.cross_links)},
         )
-        return await self.get_cave_map_state()
+        return await self.get_cave_map_state(role_view=role_view)
+
+    async def withdraw_torch(
+        self,
+        target_node_id: str,
+        *,
+        scoring: Any = None,
+        role_view: str = "employee",
+    ) -> dict[str, Any]:
+        """撤回指定岗位的火把：回退为待驻火灰区轮廓，并下线该节点驻火织入的能力球。"""
+        nodes = await self._hot_store.list_nodes()
+        node_by_id = {n.node_id: n for n in nodes}
+        target_node = node_by_id.get(target_node_id)
+        if target_node is None:
+            raise ValueError(f"节点 {target_node_id} 不存在，无法撤回火把。")
+        if target_node.node_type == "ASPECT_NODE" or target_node.node_id == "node_board_root":
+            raise ValueError("只能撤回具体业务岗位的火把，不能直接撤回组织总控或方面容器。")
+        if target_node.exploration_state != "LIT" and not target_node.torch_planted:
+            raise ValueError(f"节点「{target_node.label}」尚未插下火把。")
+
+        withdrawn_ids = list(self.node_owned_ball_ids.get(target_node_id, []))
+        target_slot_id = target_node.slot_id
+        slot = self._containers.get_slot(target_slot_id) if target_slot_id else None
+        if not withdrawn_ids and slot is not None:
+            withdrawn_ids = list(slot.ball_ids)
+
+        for bid in withdrawn_ids:
+            ball = self._particles.get_ball(bid)
+            if ball is not None:
+                ball.status = "DEPRECATED"
+                self._particles.register_ball(ball, record_to_vault=True)
+            if slot is not None and bid in slot.ball_ids:
+                slot.ball_ids = [x for x in slot.ball_ids if x != bid]
+        if slot is not None:
+            self._containers.register_slot(slot)
+            if scoring is not None and hasattr(scoring, "refresh_slot_skill_coverage"):
+                try:
+                    scoring.refresh_slot_skill_coverage(slot.slot_id, self._particles)
+                except Exception:
+                    pass
+
+        self.node_owned_ball_ids[target_node_id] = []
+        target_node.torch_planted = False
+        target_node.exploration_state = "SCOUTED"
+        target_node.status = "DEHYDRATED"
+        target_node.active_load = 0
+        target_node.discovered_from = "火把已撤回 · 退回待驻火状态"
+        await self._hot_store.upsert_node(target_node)
+
+        all_nodes = await self._hot_store.list_nodes()
+        self.cross_links = await self._compute_weave_cross_links(all_nodes)
+        self.mode = (
+            "EMPTY_SHELL"
+            if len(all_nodes) <= 1
+            else (
+                "EXPLORING"
+                if any(
+                    n.exploration_state == "SCOUTED"
+                    for n in all_nodes
+                    if n.node_type != "ASPECT_NODE" and n.node_id != "node_board_root"
+                )
+                else "FULLY_LIT"
+            )
+        )
+        self._append_log(
+            "WITHDRAW_TORCH",
+            f"已撤回「{target_node.label}」火把，退回待驻火状态并下线 {len(withdrawn_ids)} 个能力点",
+            target_node_id,
+        )
+        await self._pulse.publish(
+            event_type="NODE_DEHYDRATED",
+            node_id=target_node_id,
+            subtree_root_id=target_node.subtree_root_id,
+            severity="INFO",
+            summary=f"撤回「{target_node.label}」火把，下线 {len(withdrawn_ids)} 个能力点",
+            payload={"withdrawn_count": len(withdrawn_ids), "cross_links": len(self.cross_links)},
+        )
+        return await self.get_cave_map_state(role_view=role_view)
 
     def _collect_node_balls(
         self,
@@ -1202,7 +1435,7 @@ class CaveExplorationEngine:
 
         return result
 
-    async def get_cave_map_state(self) -> dict[str, Any]:
+    async def get_cave_map_state(self, role_view: str = "employee") -> dict[str, Any]:
         nodes = await self._hot_store.list_nodes()
         if not self.cross_links and len(nodes) > 1:
             self.cross_links = await self._compute_weave_cross_links(nodes)
@@ -1227,20 +1460,40 @@ class CaveExplorationEngine:
             node_balls = balls_by_node.get(n.node_id, [])
             weave_points: list[dict[str, Any]] = []
             for b in node_balls:
-                weave_points.append(
-                    {
-                        "point_id": b.ball_id,
-                        "ball_type": b.ball_type,
-                        "type_label": TYPE_LABELS.get(b.ball_type, "业务模块"),
-                        "title": b.title,
-                        "summary": b.content[:80] + ("..." if len(b.content) > 80 else ""),
-                        "content": b.content,
-                        "domain_tags": b.domain_tags,
-                        "sensitivity_level": b.sensitivity_level,
-                        "has_executable_tool": bool(b.executable_code_path),
-                        "quick_use_prompt": build_quick_use_prompt(b),
-                    }
+                is_redline_masked = role_view != "boss" and (
+                    b.ball_type == "REDLINE" or b.sensitivity_level >= 5
                 )
+                if is_redline_masked:
+                    weave_points.append(
+                        {
+                            "point_id": b.ball_id,
+                            "ball_type": b.ball_type,
+                            "type_label": TYPE_LABELS.get(b.ball_type, "风控底线"),
+                            "title": b.title,
+                            "summary": "🔒 风控底线保护已启用（底价与敏感原文仅对总控可见）",
+                            "content": "",
+                            "domain_tags": b.domain_tags,
+                            "sensitivity_level": b.sensitivity_level,
+                            "has_executable_tool": False,
+                            "redacted": True,
+                            "quick_use_prompt": f"请核对《{b.title}》的合规边界要求",
+                        }
+                    )
+                else:
+                    weave_points.append(
+                        {
+                            "point_id": b.ball_id,
+                            "ball_type": b.ball_type,
+                            "type_label": TYPE_LABELS.get(b.ball_type, "业务模块"),
+                            "title": b.title,
+                            "summary": b.content[:80] + ("..." if len(b.content) > 80 else ""),
+                            "content": b.content,
+                            "domain_tags": b.domain_tags,
+                            "sensitivity_level": b.sensitivity_level,
+                            "has_executable_tool": bool(b.executable_code_path),
+                            "quick_use_prompt": build_quick_use_prompt(b),
+                        }
+                    )
             total_weave_points += len(weave_points)
             prof = profile_by_slot.get(n.slot_id or "")
             slot_obj = (

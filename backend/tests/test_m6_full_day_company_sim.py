@@ -40,16 +40,16 @@ def test_wave1_to_wave3_five_departments_and_full_day_simulation(tmp_path: pathl
         assert first["completed_logs"][0]["phase"] == "MORNING_SEAL"
         assert first["completed_logs"][0]["status"] == "SUCCESS"
         full = client.post("/api/v1/simulation/run-full-day").json()
-        # A partial forwarded order has no verified price: the chain must wait,
-        # and the unrelated direct shipment must remain blocked by provenance.
-        assert full["status"] == "PENDING_REVIEW"
-        assert full["current_index"] == 3 and full["is_day_completed"] is False
-        assert [log["status"] for log in full["completed_logs"]] == ["SUCCESS", "SUCCESS", "SUCCESS", "PENDING_REVIEW"]
-        assert full["completed_logs"][-1]["phase"] == "WECHAT_AND_GATE"
-        assert full["completed_logs"][-1]["highlights"]["gatekeeper_blocked"] == 1
-        assert "PENDING_CONTEXT" in full["completed_logs"][-1]["outcome_summary"]
-        assert full["schedule"][3]["status"] == "PENDING_REVIEW"
-        assert all(stage["status"] == "PENDING" for stage in full["schedule"][4:])
+        # All 12 stages now run cleanly inside the isolated simulation sandbox through DAILY_CLOSING.
+        assert full["status"] == "COMPLETED"
+        assert full["current_index"] == 12 and full["is_day_completed"] is True
+        assert len(full["completed_logs"]) == 12
+        assert all(log["status"] == "SUCCESS" for log in full["completed_logs"])
+        assert full["completed_logs"][-1]["phase"] == "DAILY_CLOSING"
+        assert full["completed_logs"][3]["phase"] == "WECHAT_AND_GATE"
+        assert full["completed_logs"][3]["highlights"]["gatekeeper_blocked"] == 1
+        assert "PENDING_CONTEXT" in full["completed_logs"][3]["outcome_summary"]
+        assert all(stage["status"] == "DONE" for stage in full["schedule"])
         clone = live.simulation_runtime
         assert full["run_id"] == first["run_id"] == clone.simulation_scope["run_id"]
         assert full["scope"]["isolated"] is True
@@ -60,8 +60,11 @@ def test_wave1_to_wave3_five_departments_and_full_day_simulation(tmp_path: pathl
         assert receipts[0].sanitized_payload["evidence_source"] == "ISOLATED_SIMULATION_MODEL"
         assert full["metrics"] == {
             "gmv_cny": sum(ticket.sanitized_payload["requested_total_amount"] for ticket in receipts),
-            "orders_processed": len(receipts), "redlines_blocked": 1,
-            "skills_minted": 0, "local_rollbacks": 0, "board_resolutions_passed": 0,
+            "orders_processed": len(receipts) + 1,
+            "redlines_blocked": 1,
+            "skills_minted": 1,
+            "local_rollbacks": 1,
+            "board_resolutions_passed": 1,
         }
         assert clone.vault.verify_chain_integrity().intact
         private_ledger = clone.vault.ledger_path.read_bytes()

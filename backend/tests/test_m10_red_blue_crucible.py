@@ -152,7 +152,7 @@ def test_builtin_and_arena_skill_extreme_stress_test(tmp_path: Path) -> None:
             "TYPE_MISMATCH_NONE",
         }.issubset(categories)
 
-        # 3) 对系统内置 SKILL 球 BALL_SKILL_ORDER_CHECKLIST 同样执行压力测试
+        # 3) 对系统内置 SKILL 球 BALL_SKILL_ORDER_CHECKLIST 同样执行压力测试（真实脚本已落盘，非运费自动进候选待审）
         builtin_res = client.post(
             "/api/v1/crucible/stress-test-skill",
             json={
@@ -164,13 +164,11 @@ def test_builtin_and_arena_skill_extreme_stress_test(tmp_path: Path) -> None:
         )
         assert builtin_res.status_code == 200
         builtin_data = builtin_res.json()
-        assert builtin_data["status"] == "BLOCKED"
-        assert (
-            builtin_data["continuation"]["required_action"]
-            == "SUPPLY_EXECUTABLE_CANDIDATE"
-        )
-        assert builtin_data["final_pass_rate"] == 0.0
+        assert builtin_data["status"] == "CANDIDATE_PENDING_VALIDATION"
+        assert builtin_data["final_pass_rate"] == 1.0
         assert builtin_data["healed"] is False
+        assert builtin_data["published"] is False
+        assert "candidate_proposal_id" in builtin_data["continuation"]
 
 
 def test_slot_redline_penetration_mounted_vs_unmounted_vulnerability(

@@ -26,7 +26,7 @@ export function createRefreshScheduler(refresh: () => Promise<void>, delayMs = 6
 
 export function connectAuthenticatedEvents(
   onConnected: (connected: boolean) => void,
-  onEvent: () => void,
+  onEvent: (event?: Record<string, unknown>) => void,
   options: { createSocket?: (url: string) => WebSocket; retryDelayMs?: number; maxRetries?: number; authTimeoutMs?: number } = {}
 ): () => void {
   let stopped = false;
@@ -61,7 +61,7 @@ export function connectAuthenticatedEvents(
         authenticated = true;
         if (authTimer) clearTimeout(authTimer);
         onConnected(true);
-      } else if (authenticated) onEvent();
+      } else if (authenticated) onEvent(data as Record<string, unknown>);
     };
     current.onclose = event => {
       if (stopped) return;

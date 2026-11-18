@@ -102,7 +102,7 @@ class ORMAccountDirectoryEntry(Base):
     department: Mapped[str] = mapped_column(String(128))
     supervisor_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     is_custodian_leader: Mapped[int] = mapped_column(Integer, default=0)
-    password_value: Mapped[str] = mapped_column(String(256), default="123456")
+    password_value: Mapped[str] = mapped_column(String(256), default="")
     payload_json: Mapped[str] = mapped_column(Text)
 
 
@@ -433,6 +433,34 @@ class HotStateStore:
 
                 await session.commit()
 
+    @staticmethod
+    async def _sync_orm_table(
+        session: AsyncSession,
+        model_cls: type[Any],
+        pk_col: Any,
+        desired: dict[str, dict[str, Any]],
+    ) -> None:
+        pk_name = pk_col.key
+        existing_rows = (await session.scalars(select(model_cls))).all()
+        existing_by_pk = {getattr(row, pk_name): row for row in existing_rows}
+        stale_pks = list(set(existing_by_pk) - set(desired))
+        if stale_pks:
+            if not desired:
+                await session.execute(delete(model_cls))
+            else:
+                for offset in range(0, len(stale_pks), 500):
+                    await session.execute(
+                        delete(model_cls).where(pk_col.in_(stale_pks[offset : offset + 500]))
+                    )
+        for pk, attrs in desired.items():
+            row = existing_by_pk.get(pk)
+            if row is None:
+                session.add(model_cls(**{pk_name: pk, **attrs}))
+            else:
+                for col_name, val in attrs.items():
+                    if getattr(row, col_name) != val:
+                        setattr(row, col_name, val)
+
     async def persist_workspace_state(
         self,
         *,
@@ -448,85 +476,73 @@ class HotStateStore:
     ) -> None:
         """
         将内存注册表（槽位容器、员工双面档案、权能球及动态沙箱源码、账号通讯录、审批单、探网元状态）
-        完整写穿持久化至 SQLite，避免后端进程重启后丢失已探网企业与岗位资产。
+        按主键差量更新/upsert 写穿持久化至 SQLite，绝不触碰 ORMImmutableAuditCounter。
         """
+        desired_slots = {
+            slot.slot_id: {
+                "department": slot.department,
+                "occupant_id": slot.occupant_id,
+                "occupant_type": slot.occupant_type,
+                "payload_json": slot.model_dump_json(),
+            }
+            for slot in unit_slots
+        }
+        desired_profiles = {
+            prof.user_id: {
+                "slot_id": prof.slot_id,
+                "role_view": prof.role_view,
+                "payload_json": prof.model_dump_json(),
+            }
+            for prof in profiles
+        }
+        desired_balls: dict[str, dict[str, Any]] = {}
+        for item in capability_balls_with_source:
+            if isinstance(item, dict):
+                ball = item["ball"]
+                source_code = item.get("executable_code_source", "")
+            else:
+                ball, source_code = item
+            desired_balls[ball.ball_id] = {
+                "ball_type": ball.ball_type,
+                "sensitivity_level": ball.sensitivity_level,
+                "payload_json": ball.model_dump_json(),
+                "source_code_text": source_code,
+            }
+        desired_accounts = {
+            uid: {
+                "department": str(entry.get("department", "通用业务部")),
+                "supervisor_id": entry.get("supervisor_id"),
+                "is_custodian_leader": 1 if entry.get("is_custodian_leader", False) else 0,
+                "password_value": str(passwords.get(uid, "")),
+                "payload_json": json.dumps(entry, ensure_ascii=False),
+            }
+            for uid, entry in account_directory.items()
+        }
+        desired_requests = {
+            str(req["request_id"]): {
+                "requester_id": str(req["requester_id"]),
+                "custodian_id": str(req["custodian_id"]),
+                "status": str(req.get("status", "PENDING")),
+                "payload_json": json.dumps(req, ensure_ascii=False),
+            }
+            for req in custody_requests
+        }
+        desired_meta = {
+            "active": {
+                "enterprise_name": enterprise_name,
+                "mode": mode,
+                "payload_json": json.dumps(meta_payload, ensure_ascii=False),
+            }
+        }
+
         async with self._write_lock:
             async with self._session_factory() as session:
-                await session.execute(delete(ORMUnitSlot))
-                await session.execute(delete(ORMEmployeeProfile))
-                await session.execute(delete(ORMCapabilityBall))
-                await session.execute(delete(ORMAccountDirectoryEntry))
-                await session.execute(delete(ORMCustodyRequest))
-                await session.execute(delete(ORMWorkspaceStateMeta))
-
-                for slot in unit_slots:
-                    session.add(
-                        ORMUnitSlot(
-                            slot_id=slot.slot_id,
-                            department=slot.department,
-                            occupant_id=slot.occupant_id,
-                            occupant_type=slot.occupant_type,
-                            payload_json=slot.model_dump_json(),
-                        )
-                    )
-
-                for prof in profiles:
-                    session.add(
-                        ORMEmployeeProfile(
-                            user_id=prof.user_id,
-                            slot_id=prof.slot_id,
-                            role_view=prof.role_view,
-                            payload_json=prof.model_dump_json(),
-                        )
-                    )
-
-                for item in capability_balls_with_source:
-                    if isinstance(item, dict):
-                        ball = item["ball"]
-                        source_code = item.get("executable_code_source", "")
-                    else:
-                        ball, source_code = item
-                    session.add(
-                        ORMCapabilityBall(
-                            ball_id=ball.ball_id,
-                            ball_type=ball.ball_type,
-                            sensitivity_level=ball.sensitivity_level,
-                            payload_json=ball.model_dump_json(),
-                            source_code_text=source_code,
-                        )
-                    )
-
-                for uid, entry in account_directory.items():
-                    session.add(
-                        ORMAccountDirectoryEntry(
-                            user_id=uid,
-                            department=str(entry.get("department", "通用业务部")),
-                            supervisor_id=entry.get("supervisor_id"),
-                            is_custodian_leader=1 if entry.get("is_custodian_leader", False) else 0,
-                            password_value=str(passwords.get(uid, "")),
-                            payload_json=json.dumps(entry, ensure_ascii=False),
-                        )
-                    )
-
-                for req in custody_requests:
-                    session.add(
-                        ORMCustodyRequest(
-                            request_id=str(req["request_id"]),
-                            requester_id=str(req["requester_id"]),
-                            custodian_id=str(req["custodian_id"]),
-                            status=str(req.get("status", "PENDING")),
-                            payload_json=json.dumps(req, ensure_ascii=False),
-                        )
-                    )
-
-                session.add(
-                    ORMWorkspaceStateMeta(
-                        meta_key="active",
-                        enterprise_name=enterprise_name,
-                        mode=mode,
-                        payload_json=json.dumps(meta_payload, ensure_ascii=False),
-                    )
-                )
+                await self._sync_orm_table(session, ORMUnitSlot, ORMUnitSlot.slot_id, desired_slots)
+                await self._sync_orm_table(session, ORMEmployeeProfile, ORMEmployeeProfile.user_id, desired_profiles)
+                await self._sync_orm_table(session, ORMCapabilityBall, ORMCapabilityBall.ball_id, desired_balls)
+                await self._sync_orm_table(session, ORMAccountDirectoryEntry, ORMAccountDirectoryEntry.user_id, desired_accounts)
+                await self._sync_orm_table(session, ORMCustodyRequest, ORMCustodyRequest.request_id, desired_requests)
+                await self._sync_orm_table(session, ORMWorkspaceStateMeta, ORMWorkspaceStateMeta.meta_key, desired_meta)
                 await session.commit()
 
     async def upsert_unit_slot(self, slot: UnitSlot) -> None:

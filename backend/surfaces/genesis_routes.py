@@ -57,12 +57,19 @@ async def deploy_enterprise_blueprint(
 ) -> dict[str, Any]:
     rt, engine = _get_engine(request)
     account = get_authenticated_account(request)
+    auth_header = request.headers.get("authorization", "")
+    token = (
+        auth_header[7:].strip()
+        if auth_header.lower().startswith("bearer ")
+        else None
+    )
     try:
         res = await engine.deploy_enterprise_blueprint(
             enterprise_name=payload.enterprise_name,
             business_description=payload.business_description,
             reset_existing=payload.reset_existing,
             actor_user_id=account.user_id if account is not None else None,
+            preserve_session_token=token,
         )
         if hasattr(rt, "sync_persistence"):
             await rt.sync_persistence()

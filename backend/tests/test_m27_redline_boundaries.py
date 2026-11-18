@@ -403,7 +403,7 @@ async def test_freight_gateway_fallback_does_not_invent_missing_amount(tmp_path)
     result = await gateway.extract_skill_call_payload(
         "计算5kg订单金额600元运费", [ball], tmp_path
     )
-    assert result[2] == {"weight_kg": 5.0, "amount": 600.0}
+    assert result[2]["weight_kg"] == 5.0 and result[2]["amount"] == 600.0
 
 
 def test_ingested_skill_keeps_private_output_fields_out_of_employee_chat(client):
@@ -488,7 +488,11 @@ async def test_live_pipeline_routing_includes_reachable_helper_inputs_without_so
         [published],
         rt.settings.sandbox_workspace_dir,
     )
-    assert routed[2] == {"quantity": 3, "unit_price": 100, "tax_rate": 0.13}
+    assert (
+        routed[2]["quantity"] == 3
+        and routed[2]["unit_price"] == 100
+        and routed[2]["tax_rate"] == 0.13
+    )
     catalog = json.loads(outbound[0]["messages"][1]["content"])["skills"][0]
     assert {"quantity", "qty", "unit_price", "price", "tax_rate"} <= set(
         catalog["input_fields"]

@@ -78,7 +78,7 @@ function getQuickPromptsForUser(
     return [
       {
         label: "核查合规与开票契约规范",
-        text: "请核查当前黑盒风控校验契约与高敏感数据脱敏隔离规范",
+        text: "请核查当前专岗风控校验契约与高敏感数据脱敏隔离规范",
         bot: "GOVERNANCE",
       },
       {
@@ -121,7 +121,7 @@ function getQuickPromptsForUser(
     if (dynamicPrompts.length >= 3) break;
     dynamicPrompts.push({
       label: `用《${ball.title}》核算参数`,
-      text: `请用《${ball.title}》帮我核算参数：数量 15、金额 320、重量 6 公斤，并给出计算结果`,
+      text: `请用《${ball.title}》帮我核算参数：数量 15 件、金额 320 元、重量 6 公斤，并给出计算结果`,
       bot: "COPILOT",
     });
   }
@@ -150,7 +150,7 @@ function getQuickPromptsForUser(
 
   dynamicPrompts.push({
     label: "粘贴客户微信记录建单",
-    text: `老哥今晚忙完去哪喝茶聊天呀？\n客户张总微信确认：紧急下达本批次业务订单（数量 15，结算金额 32000），现场联系人手机 13812345678，税号 91310115MA1K3B008X，请按《${primaryRef}》规范提取下单信息并建单！\n回头请你吃宵夜！`,
+    text: `客户张总微信确认：紧急下达本批次采购订单（数量 15 件，结算金额 32000 元），联系人手机 13812345678，开票税号 91310115MA1K3B008X，请按《${primaryRef}》规范提取下单信息并建单。`,
     bot: "COPILOT",
   });
 
@@ -232,8 +232,10 @@ export const WeComSimulatorPane: React.FC<Props> = ({
   const [submitting, setSubmitting] = useState(false);
   const [cardErrorMap, setCardErrorMap] = useState<Record<string, string[]>>({});
   const [invoiceInputs, setInvoiceInputs] = useState<
-    Record<string, { invoice_number: string; billed_amount: string; tax_disk_signature: string }>
+    Record<string, { invoice_number: string; billed_amount: string; attachment_ref: string }>
   >({});
+  const [approvalInputs, setApprovalInputs] = useState<Record<string, { approved_amount: string; comment: string }>>({});
+  const [legalInputs, setLegalInputs] = useState<Record<string, { decision: string; legal_seal_no: string; comment: string }>>({});
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
@@ -282,6 +284,76 @@ export const WeComSimulatorPane: React.FC<Props> = ({
   };
 
   const quickPrompts = getQuickPromptsForUser(overview, custody);
+  const filteredChatHistory = (overview.chat_history ?? []).filter(
+    (msg) => !msg.facade_bot || msg.facade_bot === activeBot
+  );
+
+  const PAYLOAD_KEY_LABELS: Record<string, string> = {
+    amount: "结算金额",
+    order_amount: "订单金额",
+    requested_amount: "申请金额",
+    approved_amount: "核准金额",
+    discount_rate: "申请折扣",
+    tax_id: "购方税号",
+    summary: "业务摘要",
+    reason: "触发事由",
+    ticket_id: "关联单号",
+    category: "审批类别",
+    clause: "合同条款",
+    contract_clause: "合同条款",
+    risk_level: "风险等级",
+    attachment_ref: "附件凭证",
+    customer_name: "客户名称",
+    high_voltage_category: "重点风控类别",
+    clause_summary: "条款摘要",
+    contract_ref: "合同编号",
+    counterparty: "对手方",
+    liability_clause: "责任条款",
+    violation_tags: "违规标签",
+    order_ref: "订单编号",
+    billed_amount: "开票金额",
+    invoice_number: "发票号码",
+    legal_seal_no: "法务签章号",
+  };
+
+  const PAYLOAD_ENUM_LABELS: Record<string, string> = {
+    HIGH: "高风险",
+    CRITICAL: "极高风险",
+    MEDIUM: "中风险",
+    LOW: "低风险",
+    PRICE_OVERRIDE: "价格特批与折让",
+    COMPENSATION: "客诉赔付承诺",
+    LEGAL_COMMITMENT: "法务与责任承诺",
+    HR_CHANGE: "人事与组织变更",
+    UNVERIFIED_CLAIM: "未核实外部承诺",
+    NONE: "常规业务",
+    PRICE_DISCOUNT: "特批折扣折让",
+    LARGE_DISCOUNT: "大额折让审批",
+    CONTRACT_LIABILITY: "非标责任条款",
+    UNLIMITED_LIABILITY: "无限连带责任",
+    LEGAL_REVIEW: "法务合规会签",
+    LEGAL_COMPLIANCE: "法务合规审查",
+    FINANCE_INVOICE: "财务专票开具",
+    TAX_INVOICE: "税务开票核验",
+    PAYMENT_RELEASE: "大额付款放行",
+    CREDIT_OVERRIDE: "超授信额度放行",
+    PENDING: "待处理",
+    APPROVED: "已批准",
+    REJECTED: "已驳回",
+  };
+
+  const formatPayloadValue = (key: string, val: unknown): string => {
+    if (key === "ticket_id" && typeof val === "string") {
+      return `单#${val.slice(-6)}`;
+    }
+    if (Array.isArray(val)) {
+      return val
+        .map((item) => PAYLOAD_ENUM_LABELS[String(item)] ?? String(item))
+        .join("、");
+    }
+    const raw = String(val ?? "");
+    return PAYLOAD_ENUM_LABELS[raw] ?? raw;
+  };
 
   return (
     <div className="flex flex-col h-full bg-[#131314]">
@@ -291,6 +363,9 @@ export const WeComSimulatorPane: React.FC<Props> = ({
         <div className="flex items-center gap-1.5">
           {BOT_TABS.map((b) => {
             const active = activeBot === b.id;
+            const botMsgCount = (overview.chat_history ?? []).filter(
+              (m) => m.facade_bot === b.id
+            ).length;
             return (
               <button
                 key={b.id}
@@ -301,6 +376,11 @@ export const WeComSimulatorPane: React.FC<Props> = ({
                   }`}
               >
                 <span>{b.label}</span>
+                {botMsgCount > 0 && (
+                  <span className="font-mono text-[10px] px-1.5 py-0.2 rounded bg-[#131314] text-[#9aa0a6]">
+                    {botMsgCount}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -312,10 +392,10 @@ export const WeComSimulatorPane: React.FC<Props> = ({
 
       {/* Unified Conversation & Inline Action Cards Stream */}
       <div className="flex-1 overflow-y-auto p-4 space-y-3 max-w-4xl w-full mx-auto">
-        {overview.chat_history.length === 0 && pendingCards.length === 0 && (
+        {filteredChatHistory.length === 0 && pendingCards.length === 0 && (
           <div className="py-12 text-center space-y-2">
             <div className="text-sm font-medium text-[#e3e3e3]">
-              {overview.current_user.name}（{overview.current_user.title}）工作台已就绪
+              {overview.current_user.name}（{overview.current_user.title}）· {BOT_LABEL_MAP[activeBot]}已就绪
             </div>
             <p className="text-xs text-[#9aa0a6] max-w-md mx-auto">
               直接在下方输入问题、粘贴客户微信记录，或描述重复计算规则生成自动小工具；待办审批也会直接显示在这里。
@@ -324,7 +404,7 @@ export const WeComSimulatorPane: React.FC<Props> = ({
         )}
 
         {/* 1. Conversation History Turns */}
-        {overview.chat_history.map((msg) => {
+        {filteredChatHistory.map((msg) => {
           const isUser = msg.direction === "INBOUND";
           const statusBadge = detectMessageStatusBadge(msg.content);
           return (
@@ -355,7 +435,7 @@ export const WeComSimulatorPane: React.FC<Props> = ({
                     </span>
                   )}
                   <span className="px-1.5 py-0.5 rounded bg-[#282a2c] border border-[#3c4043] font-mono text-[10px] text-[#9aa0a6]">
-                    {msg.ticket_id ?? "TURN"}
+                    {msg.ticket_id ? `单#${msg.ticket_id.slice(-6)}` : "对话"}
                   </span>
                 </div>
               </div>
@@ -378,11 +458,30 @@ export const WeComSimulatorPane: React.FC<Props> = ({
           const inv = invoiceInputs[card.card_id] ?? {
             invoice_number: "26310000000192837465",
             billed_amount: String(
+              card.minimized_payload.amount ??
               card.minimized_payload.order_amount ??
               card.minimized_payload.requested_amount ??
-              15360
+              ""
             ),
-            tax_disk_signature: "TAX-DISK-SIG-2026",
+            attachment_ref: String(
+              card.minimized_payload.attachment_ref ?? "ATT-INV-2026-001"
+            ),
+          };
+          const approval = approvalInputs[card.card_id] ?? {
+            approved_amount: String(
+              card.minimized_payload.requested_amount ??
+              card.minimized_payload.amount ??
+              card.minimized_payload.order_amount ??
+              ""
+            ),
+            comment: "组长特批放行，流转财务开票",
+          };
+          const legal = legalInputs[card.card_id] ?? {
+            decision: "APPROVE",
+            legal_seal_no: String(
+              card.minimized_payload.legal_seal_no ?? "LEG-2026-001"
+            ),
+            comment: "法务条款合规审查通过，加盖电子会签章",
           };
 
           return (
@@ -392,18 +491,23 @@ export const WeComSimulatorPane: React.FC<Props> = ({
             >
               <div className="flex items-center justify-between">
                 <span className="font-medium text-[#fdd663]">
-                  待处理人工契约卡片 · {card.card_kind === "LEADER_APPROVAL" ? "基层组长高压线审批" : "财务数电专票黑盒校验"}
+                  待处理审批 · {card.card_kind === "LEADER_APPROVAL" ? "组长审批" : card.card_kind === "LEGAL_REVIEW" ? "法务会签" : "财务开票"}
                 </span>
-                <span className="font-mono text-[11px] text-[#9aa0a6]">{card.card_id}</span>
+                <span className="font-mono text-[11px] text-[#9aa0a6]">单#{card.card_id.slice(-6)}</span>
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 p-2.5 rounded bg-[#131314] border border-[#2d2e30] font-mono text-[11px]">
-                {Object.entries(card.minimized_payload).map(([k, v]) => (
-                  <div key={k}>
-                    <div className="text-[10px] text-[#9aa0a6]">{k}</div>
-                    <div className="text-[#e3e3e3] truncate">{String(v)}</div>
-                  </div>
-                ))}
+                {Object.entries(card.minimized_payload).map(([k, v]) => {
+                  const displayVal = formatPayloadValue(k, v);
+                  return (
+                    <div key={k}>
+                      <div className="text-[10px] text-[#9aa0a6] font-sans">
+                        {PAYLOAD_KEY_LABELS[k] ?? k}
+                      </div>
+                      <div className="text-[#e3e3e3] truncate">{displayVal}</div>
+                    </div>
+                  );
+                })}
               </div>
 
               {errs.length > 0 && (
@@ -413,41 +517,174 @@ export const WeComSimulatorPane: React.FC<Props> = ({
               )}
 
               {card.card_kind === "LEADER_APPROVAL" ? (
-                <div className="flex gap-2 pt-1">
-                  <button
-                    onClick={async () => {
-                      await submitCard(card.card_id, {
-                        decision: "APPROVE",
-                        comment: "组长特批放行，流转财务开票",
-                      });
-                    }}
-                    className="px-4 py-1.5 rounded-md bg-[#a8c7fa] hover:bg-[#b8d2fc] text-[#062e6f] font-medium flex items-center gap-1"
-                  >
-                    <Check className="w-3.5 h-3.5" />
-                    批准放行（流转财务开票）
-                  </button>
-                  <button
-                    onClick={async () => {
-                      await submitCard(card.card_id, {
-                        decision: "REJECT",
-                        comment: "低于毛利红线，驳回重谈",
-                      });
-                    }}
-                    className="px-4 py-1.5 rounded-md bg-[#282a2c] hover:bg-[#35373a] text-[#e3e3e3] flex items-center gap-1"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                    驳回工单
-                  </button>
+                <div className="space-y-2 pt-1">
+                  <div className="flex flex-wrap gap-2 items-center">
+                    <label className="text-[11px] text-[#9aa0a6]">批准金额</label>
+                    <input
+                      value={approval.approved_amount}
+                      onChange={(e) =>
+                        setApprovalInputs({
+                          ...approvalInputs,
+                          [card.card_id]: { ...approval, approved_amount: e.target.value },
+                        })
+                      }
+                      placeholder="批准金额"
+                      className="w-32 bg-[#131314] border border-[#3c4043] rounded-md px-2 py-1 font-mono text-xs text-[#e3e3e3]"
+                    />
+                    <input
+                      value={approval.comment}
+                      onChange={(e) =>
+                        setApprovalInputs({
+                          ...approvalInputs,
+                          [card.card_id]: { ...approval, comment: e.target.value },
+                        })
+                      }
+                      placeholder="审批意见"
+                      className="flex-1 min-w-0 bg-[#131314] border border-[#3c4043] rounded-md px-2 py-1 text-xs text-[#e3e3e3]"
+                    />
+                  </div>
+                  <div className="flex gap-2">
+                    <button
+                      onClick={async () => {
+                        const res = await submitCard(card.card_id, {
+                          decision: "APPROVE",
+                          approved_amount: Number(approval.approved_amount || 0),
+                          comment: approval.comment,
+                        });
+                        if (res.status === 200) {
+                          setCardErrorMap({ ...cardErrorMap, [card.card_id]: [] });
+                        } else {
+                          setCardErrorMap({
+                            ...cardErrorMap,
+                            [card.card_id]:
+                              (res.data?.validation_errors as string[]) ?? [
+                                String(res.data?.detail || "审批提交校验未通过"),
+                              ],
+                          });
+                        }
+                      }}
+                      className="px-4 py-1.5 rounded-md bg-[#a8c7fa] hover:bg-[#b8d2fc] text-[#062e6f] font-medium flex items-center gap-1"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      批准放行（流转财务开票）
+                    </button>
+                    <button
+                      onClick={async () => {
+                        const res = await submitCard(card.card_id, {
+                          decision: "REJECT",
+                          approved_amount: Number(approval.approved_amount || 0),
+                          comment: approval.comment || "低于毛利红线，驳回重谈",
+                        });
+                        if (res.status === 200) {
+                          setCardErrorMap({ ...cardErrorMap, [card.card_id]: [] });
+                        } else {
+                          setCardErrorMap({
+                            ...cardErrorMap,
+                            [card.card_id]:
+                              (res.data?.validation_errors as string[]) ?? [
+                                String(res.data?.detail || "驳回提交校验未通过"),
+                              ],
+                          });
+                        }
+                      }}
+                      className="px-4 py-1.5 rounded-md bg-[#282a2c] hover:bg-[#35373a] text-[#e3e3e3] flex items-center gap-1"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      驳回工单
+                    </button>
+                  </div>
+                </div>
+              ) : card.card_kind === "LEGAL_REVIEW" ? (
+                <div className="space-y-2 pt-1">
+                  <div className="flex flex-wrap gap-2 items-center">
+                    <label className="text-[11px] text-[#9aa0a6]">法务电子签章号（LEG- 开头）</label>
+                    <input
+                      value={legal.legal_seal_no}
+                      onChange={(e) =>
+                        setLegalInputs({
+                          ...legalInputs,
+                          [card.card_id]: { ...legal, legal_seal_no: e.target.value },
+                        })
+                      }
+                      placeholder="LEG-2026-001"
+                      className="w-40 bg-[#131314] border border-[#3c4043] rounded-md px-2 py-1 font-mono text-xs text-[#e3e3e3]"
+                    />
+                    <input
+                      value={legal.comment}
+                      onChange={(e) =>
+                        setLegalInputs({
+                          ...legalInputs,
+                          [card.card_id]: { ...legal, comment: e.target.value },
+                        })
+                      }
+                      placeholder="法务会签意见"
+                      className="flex-1 min-w-0 bg-[#131314] border border-[#3c4043] rounded-md px-2 py-1 text-xs text-[#e3e3e3]"
+                    />
+                  </div>
+                  <div className="flex gap-2">
+                    <button
+                      onClick={async () => {
+                        if (!legal.legal_seal_no.trim().startsWith("LEG-")) {
+                          setCardErrorMap({ ...cardErrorMap, [card.card_id]: ["法务签章编号必须以 LEG- 开头"] });
+                          return;
+                        }
+                        const res = await submitCard(card.card_id, {
+                          decision: "APPROVE",
+                          legal_seal_no: legal.legal_seal_no.trim(),
+                          comment: legal.comment,
+                        });
+                        if (res.status === 200) {
+                          setCardErrorMap({ ...cardErrorMap, [card.card_id]: [] });
+                        } else {
+                          setCardErrorMap({
+                            ...cardErrorMap,
+                            [card.card_id]:
+                              (res.data?.validation_errors as string[]) ?? [
+                                String(res.data?.detail || "法务会签提交校验未通过"),
+                              ],
+                          });
+                        }
+                      }}
+                      className="px-4 py-1.5 rounded-md bg-[#a8c7fa] hover:bg-[#b8d2fc] text-[#062e6f] font-medium flex items-center gap-1"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      法务会签批准
+                    </button>
+                    <button
+                      onClick={async () => {
+                        const res = await submitCard(card.card_id, {
+                          decision: "REJECT",
+                          legal_seal_no: legal.legal_seal_no.trim() || "LEG-REJECT",
+                          comment: legal.comment || "法务条款审核不通过",
+                        });
+                        if (res.status === 200) {
+                          setCardErrorMap({ ...cardErrorMap, [card.card_id]: [] });
+                        } else {
+                          setCardErrorMap({
+                            ...cardErrorMap,
+                            [card.card_id]:
+                              (res.data?.validation_errors as string[]) ?? [
+                                String(res.data?.detail || "法务驳回提交校验未通过"),
+                              ],
+                          });
+                        }
+                      }}
+                      className="px-4 py-1.5 rounded-md bg-[#282a2c] hover:bg-[#35373a] text-[#e3e3e3] flex items-center gap-1"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      法务驳回
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <div className="space-y-2 pt-1">
-                  <label className="field-hint">
-                    输入 20 位全数字数电发票号（Schema 强校验网关）
+                  <label className="field-hint text-[11px] text-[#9aa0a6]">
+                    核对开票金额、附件凭证号并输入发票号（支持 8 位或 20 位发票号）
                   </label>
                   <div className="flex flex-wrap gap-2">
                     <input
                       required
-                      pattern="^\d{20}$"
+                      pattern="^(?:\d{8}|\d{20})$"
                       value={inv.invoice_number}
                       onChange={(e) =>
                         setInvoiceInputs({
@@ -455,41 +692,53 @@ export const WeComSimulatorPane: React.FC<Props> = ({
                           [card.card_id]: { ...inv, invoice_number: e.target.value },
                         })
                       }
-                      className="validated-input flex-1 min-w-0 bg-[#131314] border border-[#3c4043] rounded-md px-3 py-1.5 font-mono text-xs text-[#e3e3e3]"
+                      placeholder="8位或20位数字发票号"
+                      className="validated-input flex-1 min-w-[180px] bg-[#131314] border border-[#3c4043] rounded-md px-3 py-1.5 font-mono text-xs text-[#e3e3e3]"
                     />
-                    <button
-                      onClick={async () => {
-                        const res = await submitCard(card.card_id, {
-                          invoice_number: "ABC-INVALID",
-                          billed_amount: Number(inv.billed_amount),
-                          tax_disk_signature: inv.tax_disk_signature,
-                        });
-                        if (res.status !== 200) {
-                          setCardErrorMap({
-                            ...cardErrorMap,
-                            [card.card_id]:
-                              (res.data.validation_errors as string[]) ?? ["Schema error"],
-                          });
-                        }
-                      }}
-                      className="px-3 py-1.5 rounded-md bg-[#282a2c] border border-[#3c4043] text-[#f28b82] text-xs"
-                    >
-                      测试填错拦截 (ABC)
-                    </button>
+                    <input
+                      value={inv.billed_amount}
+                      onChange={(e) =>
+                        setInvoiceInputs({
+                          ...invoiceInputs,
+                          [card.card_id]: { ...inv, billed_amount: e.target.value },
+                        })
+                      }
+                      placeholder="开票金额"
+                      className="w-28 bg-[#131314] border border-[#3c4043] rounded-md px-2 py-1.5 font-mono text-xs text-[#e3e3e3]"
+                    />
+                    <input
+                      value={inv.attachment_ref}
+                      onChange={(e) =>
+                        setInvoiceInputs({
+                          ...invoiceInputs,
+                          [card.card_id]: { ...inv, attachment_ref: e.target.value },
+                        })
+                      }
+                      placeholder="附件凭证号"
+                      className="w-36 bg-[#131314] border border-[#3c4043] rounded-md px-2 py-1.5 font-mono text-xs text-[#e3e3e3]"
+                    />
                     <button
                       onClick={async () => {
                         const res = await submitCard(card.card_id, {
                           invoice_number: inv.invoice_number,
                           billed_amount: Number(inv.billed_amount),
-                          tax_disk_signature: inv.tax_disk_signature,
+                          attachment_ref: inv.attachment_ref,
                         });
                         if (res.status === 200) {
                           setCardErrorMap({ ...cardErrorMap, [card.card_id]: [] });
+                        } else {
+                          setCardErrorMap({
+                            ...cardErrorMap,
+                            [card.card_id]:
+                              (res.data?.validation_errors as string[]) ?? [
+                                String(res.data?.detail || "发票号格式校验未通过"),
+                              ],
+                          });
                         }
                       }}
                       className="px-4 py-1.5 rounded-md bg-[#a8c7fa] hover:bg-[#b8d2fc] text-[#062e6f] font-medium text-xs"
                     >
-                      提交合法 20 位发票结单
+                      提交发票结单
                     </button>
                   </div>
                 </div>
@@ -508,7 +757,7 @@ export const WeComSimulatorPane: React.FC<Props> = ({
             >
               <div className="flex items-center justify-between">
                 <span className="font-medium text-[#a8c7fa]">
-                  董事会待拍板决议 · {res.resolution_id}
+                  董事会待拍板决议 · 决议#{res.resolution_id.slice(-6)}
                 </span>
                 <span className="font-mono text-[11px] text-[#81c995]">
                   加权分 {res.weighted_score.toFixed(1)}

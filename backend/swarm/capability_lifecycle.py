@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
 import re
 from typing import Any, Literal, Optional
 
@@ -9,6 +12,12 @@ import numpy as np
 
 from core.auth_custody import AuthAndCustodyService
 from core.schemas import CapabilityBall
+from swarm.evolution_arena import (
+    NormalizedResultComparator,
+    _has_meaningful_expected_output,
+    run_skill_in_isolated_subprocess,
+    sandbox_ast_guard,
+)
 from swarm.genesis_fission import EnterpriseGenesisAndFissionEngine
 
 TYPE_LABELS: dict[str, str] = {
@@ -18,13 +27,7 @@ TYPE_LABELS: dict[str, str] = {
     "REDLINE": "风控底线",
 }
 
-BUSINESS_CATEGORIES: list[str] = [
-    "销售与报价",
-    "仓储与物流",
-    "采购与品控",
-    "财务与法务",
-    "风控与管理",
-]
+DEFAULT_FALLBACK_CATEGORY = "通用与风控管理"
 
 _FORMULA_HINT_KEYWORDS = (
     "公式",
@@ -42,24 +45,60 @@ _FORMULA_HINT_KEYWORDS = (
 )
 
 
-def classify_capability_category(ball: CapabilityBall) -> str:
-    """将任意能力模块精准归入 5 大中文业务领域。"""
+def _clean_aspect_category_name(label: str) -> str:
+    cleaned = re.sub(r"[【】]", "", label or "").replace("分面中枢", "").strip()
+    return cleaned or DEFAULT_FALLBACK_CATEGORY
+
+
+def _is_bloated_multi_responsibility(ball: CapabilityBall) -> bool:
+    """识别职责混杂或规则条线过多的复合模块，而非仅按字符长度 > 95 一刀切。"""
+    text = ball.content.strip()
+    if not text:
+        return False
+    has_formula = any(kw in text for kw in _FORMULA_HINT_KEYWORDS) or bool(re.search(r"\d+(?:\.\d+)?\s*%", text))
+    has_authority = any(kw in text for kw in ("审批", "特批", "授权", "权限", "拍板", "签字"))
+    has_prohibition = any(kw in text for kw in ("严禁", "禁止", "不得", "红线", "绝密"))
+    concern_count = int(has_formula) + int(has_authority) + int(has_prohibition)
+    if concern_count >= 2:
+        return True
+    numbered_items = re.findall(r"(?:^|[\s；;])(?:\d+[.)、]|[（(]\d+[）)])", text)
+    if len(numbered_items) >= 3:
+        return True
+    clauses = [c for c in re.split(r"[；;\r\n]+", text) if c.strip()]
+    return len(clauses) >= 4 and len(text) > 120
+
+
+def classify_capability_category(
+    ball: CapabilityBall,
+    dynamic_aspects: Optional[list[dict[str, Any]]] = None,
+) -> str:
+    """按当前企业动态 ASPECT_NODE 业务域自动归类能力模块。"""
     text = f"{' '.join(ball.domain_tags)} {ball.title} {ball.content}".lower()
+    ball_tags = {t.lower() for t in ball.domain_tags if t}
 
-    if ball.ball_type == "REDLINE" or ball.sensitivity_level >= 5:
-        if any(k in text for k in ("财务", "发票", "税", "账期", "法务", "合同", "外汇", "医保")):
-            return "财务与法务"
-        return "风控与管理"
+    if dynamic_aspects:
+        best_cat: Optional[str] = None
+        best_score = 0.0
+        for asp in dynamic_aspects:
+            cat_name = str(asp["category"])
+            asp_tags = {str(t).lower() for t in asp.get("domain_tags", []) if t}
+            score = float(len(ball_tags & asp_tags) * 3)
+            for tag in asp_tags:
+                if len(tag) >= 2 and tag in text:
+                    score += 1.5
+            for tok in re.findall(r"[\u4e00-\u9fff]{2,4}|[a-z0-9]{2,}", cat_name.lower()):
+                if tok in text:
+                    score += 1.0
+            if score > best_score:
+                best_score = score
+                best_cat = cat_name
+        if best_cat and best_score > 0:
+            return best_cat
+        if ball.ball_type == "REDLINE" or ball.sensitivity_level >= 5:
+            return DEFAULT_FALLBACK_CATEGORY
+        return str(dynamic_aspects[0]["category"])
 
-    if any(k in text for k in ("仓储", "库存", "物流", "运费", "冷链", "车队", "调拨", "磅房", "油料")):
-        return "仓储与物流"
-    if any(k in text for k in ("采购", "供应链", "bom", "质检", "aql", "车间", "排产", "电芯", "生产")):
-        return "采购与品控"
-    if any(k in text for k in ("财务", "发票", "税", "结算", "账期", "法务", "合同", "外汇", "医保")):
-        return "财务与法务"
-    if any(k in text for k in ("报价", "折扣", "订单", "客户", "集采", "返利", "bd", "大促", "销售", "跟单", "特钢")):
-        return "销售与报价"
-    return "风控与管理"
+    return DEFAULT_FALLBACK_CATEGORY
 
 
 def build_quick_use_prompt(ball: CapabilityBall) -> str:
@@ -104,6 +143,53 @@ class CapabilityLifecycleEngine:
         self._particles = runtime.particles
         self._containers = runtime.containers
         self._pulse = runtime.pulse_bus
+        self._dynamic_aspects: list[dict[str, Any]] = []
+
+    async def refresh_dynamic_aspects(self) -> list[dict[str, Any]]:
+        """从热态存储动态读取当前企业的 ASPECT_NODE 列表以生成真实业务域分类。"""
+        aspects: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        hot_store = getattr(self._rt, "hot_store", None)
+        if hot_store is not None:
+            try:
+                nodes = await hot_store.list_nodes()
+                for n in nodes:
+                    if n.node_type == "ASPECT_NODE":
+                        cat = _clean_aspect_category_name(n.label)
+                        if cat not in seen:
+                            seen.add(cat)
+                            aspects.append(
+                                {
+                                    "category": cat,
+                                    "node_id": n.node_id,
+                                    "domain_tags": list(n.domain_tags),
+                                }
+                            )
+            except Exception:
+                pass
+        if not aspects:
+            aspects = self._fallback_aspects_from_containers()
+        self._dynamic_aspects = aspects
+        return aspects
+
+    def _fallback_aspects_from_containers(self) -> list[dict[str, Any]]:
+        aspects: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for slot in self._containers.list_slots():
+            dept = (slot.department or "").strip()
+            if dept and dept not in seen and "董事会" not in dept:
+                seen.add(dept)
+                aspects.append({"category": dept, "domain_tags": [dept]})
+        return aspects
+
+    def _active_aspect_specs(self) -> list[dict[str, Any]]:
+        return self._dynamic_aspects or self._fallback_aspects_from_containers()
+
+    def _active_business_categories(self) -> list[str]:
+        cats = [a["category"] for a in self._active_aspect_specs()]
+        if DEFAULT_FALLBACK_CATEGORY not in cats:
+            cats.append(DEFAULT_FALLBACK_CATEGORY)
+        return cats
 
     def _get_auth_custody(self) -> AuthAndCustodyService:
         svc = getattr(self._rt, "auth_custody", None)
@@ -144,6 +230,109 @@ class CapabilityLifecycleEngine:
             pass
         return counts
 
+    def _build_proposer_map(self) -> dict[str, str]:
+        proposer_map: dict[str, str] = {}
+        try:
+            records = self._vault.read_records()
+            for rec in records:
+                kind = rec.event_kind
+                if kind not in (
+                    "MODULE_INCUBATED",
+                    "BALL_MITOSIS_CANDIDATES_CREATED",
+                    "BALL_MITOSIS_COMPLETED",
+                    "POLICY_DECOMPOSED_TO_BALLS",
+                    "SKILL_PIPELINE_COMPOSED",
+                    "ENTERPRISE_DOCUMENT_INGESTED",
+                    "ENTERPRISE_GENESIS_DEPLOYED",
+                    "SLOT_MEMORY_DISTILLED",
+                ):
+                    continue
+                payload = rec.payload or {}
+                if kind == "BALL_MITOSIS_COMPLETED" and payload.get("triggered_by_proposal_id"):
+                    continue
+                pid = payload.get("proposer_id") or payload.get("actor_user_id")
+                if not isinstance(pid, str) or not pid.strip():
+                    continue
+                clean_pid = pid.strip()
+                single_keys = ["ball_id", "minted_ball_id", "master_ball_id"]
+                if kind == "MODULE_INCUBATED":
+                    single_keys.append("target_ball_id")
+                for key in single_keys:
+                    val = payload.get(key)
+                    if isinstance(val, str) and val:
+                        proposer_map[val] = clean_pid
+                for list_key in (
+                    "child_ball_ids",
+                    "minted_ball_ids",
+                    "created_ball_ids",
+                    "candidate_ball_ids",
+                    "ball_ids",
+                ):
+                    vals = payload.get(list_key)
+                    if isinstance(vals, list):
+                        for item in vals:
+                            if isinstance(item, str) and item:
+                                proposer_map[item] = clean_pid
+        except Exception:
+            pass
+
+        arena = getattr(self._rt, "arena", None)
+        if arena is not None:
+            for rep in getattr(arena, "_reports", []) or []:
+                bid = getattr(rep, "minted_ball_id", None)
+                pid = getattr(rep, "proposer_id", None)
+                if isinstance(bid, str) and bid and isinstance(pid, str) and pid:
+                    proposer_map[bid] = pid
+            for cand in (getattr(arena, "_candidates", {}) or {}).values():
+                if not isinstance(cand, dict):
+                    continue
+                bid = cand.get("ball_id")
+                pid = cand.get("proposer_id")
+                if isinstance(bid, str) and bid and isinstance(pid, str) and pid:
+                    proposer_map[bid] = pid
+
+        memory_distiller = getattr(self._rt, "memory_distiller", None)
+        if memory_distiller is not None:
+            for bid, meta in (getattr(memory_distiller, "_candidate_balls", {}) or {}).items():
+                if isinstance(meta, dict):
+                    pid = meta.get("proposer_id")
+                    if isinstance(bid, str) and bid and isinstance(pid, str) and pid:
+                        proposer_map[bid] = pid
+
+        skill_composer = getattr(self._rt, "skill_pipeline_composer", None) or getattr(
+            self._rt, "skill_composer", None
+        )
+        if skill_composer is not None:
+            for rec in getattr(skill_composer, "_composed_pipelines", []) or []:
+                if isinstance(rec, dict):
+                    bid = rec.get("master_ball_id")
+                    pid = rec.get("proposer_id")
+                    if isinstance(bid, str) and bid and isinstance(pid, str) and pid:
+                        proposer_map[bid] = pid
+
+        return proposer_map
+
+    def _resolve_proposer_id(self, ball_id: str) -> Optional[str]:
+        return self._build_proposer_map().get(ball_id)
+
+    def _compute_skill_source_hash(self, ball: CapabilityBall) -> Optional[str]:
+        if ball.ball_type != "SKILL" or not ball.executable_code_path:
+            return None
+        settings = getattr(self._rt, "settings", None)
+        sandbox_dir = Path(
+            getattr(settings, "sandbox_workspace_dir", "/tmp/arachne_sandbox_workspace")
+        )
+        script_p = Path(ball.executable_code_path)
+        if not script_p.is_absolute():
+            script_p = sandbox_dir / script_p
+        try:
+            if script_p.exists() and script_p.is_file():
+                code_txt = script_p.read_text(encoding="utf-8")
+                return hashlib.sha256(code_txt.encode()).hexdigest()
+        except Exception:
+            pass
+        return None
+
     def _serialize_module(
         self,
         ball: CapabilityBall,
@@ -151,18 +340,27 @@ class CapabilityLifecycleEngine:
         borrowed_ids: set[str],
         usage_counts: Counter[str],
         auth_svc: AuthAndCustodyService,
+        proposer_map: Optional[dict[str, str]] = None,
     ) -> dict[str, Any]:
         custodian_id, custodian_name = auth_svc.resolve_ball_custodian(ball.ball_id)
-        category = classify_capability_category(ball)
+        category = classify_capability_category(ball, self._active_aspect_specs())
         type_label = TYPE_LABELS.get(ball.ball_type, "业务资料")
         usage_count = int(usage_counts.get(ball.ball_id, 0))
-        is_bloated = len(ball.content.strip()) > 95
+        is_bloated = _is_bloated_multi_responsibility(ball)
+        proposer_id = (
+            proposer_map.get(ball.ball_id)
+            if proposer_map is not None
+            else self._resolve_proposer_id(ball.ball_id)
+        )
+        source_hash = self._compute_skill_source_hash(ball)
         return {
             **ball.model_dump(),
             "business_category": category,
             "type_label": type_label,
             "custodian_id": custodian_id,
             "custodian_name": custodian_name,
+            "proposer_id": proposer_id,
+            "source_hash": source_hash,
             "is_mounted": ball.ball_id in mounted_ids,
             "is_borrowed": ball.ball_id in borrowed_ids,
             "usage_count": usage_count,
@@ -194,6 +392,7 @@ class CapabilityLifecycleEngine:
         is_executive = prof.role_view in ("manager", "boss")
         auth_svc = self._get_auth_custody()
         usage_counts = self._compute_usage_counts()
+        proposer_map = self._build_proposer_map()
 
         active_modules: list[dict[str, Any]] = []
         archived_modules: list[dict[str, Any]] = []
@@ -208,20 +407,25 @@ class CapabilityLifecycleEngine:
                 borrowed_ids=borrowed_ids,
                 usage_counts=usage_counts,
                 auth_svc=auth_svc,
+                proposer_map=proposer_map,
             )
             if ball.ball_id not in mounted_ids:
                 # Discovery metadata permits a permission request, never reading
                 # another slot's business data or filesystem source location.
+                hidden_keys = {
+                    "executable_code_path",
+                    "owner_slot_ids",
+                    "redline_keywords",
+                }
+                if not (
+                    ball.status == "CANDIDATE"
+                    and prof.role_view in ("leader", "manager", "boss")
+                ):
+                    hidden_keys.update({"content", "source_hash"})
                 item = {
                     key: value
                     for key, value in item.items()
-                    if key
-                    not in {
-                        "content",
-                        "executable_code_path",
-                        "owner_slot_ids",
-                        "redline_keywords",
-                    }
+                    if key not in hidden_keys
                 }
             if ball.status == "DEPRECATED":
                 archived_modules.append(item)
@@ -231,9 +435,10 @@ class CapabilityLifecycleEngine:
         cat_counter: Counter[str] = Counter(
             m["business_category"] for m in active_modules
         )
+        categories = self._active_business_categories()
         categories_summary = [
             {"category": cat, "count": int(cat_counter.get(cat, 0))}
-            for cat in BUSINESS_CATEGORIES
+            for cat in categories
         ]
 
         return {
@@ -241,7 +446,7 @@ class CapabilityLifecycleEngine:
             "slot_id": prof.slot_id,
             "is_executive": is_executive,
             "is_custodian_leader": bool(is_executive or prof.role_view == "leader"),
-            "business_categories": list(BUSINESS_CATEGORIES),
+            "business_categories": categories,
             "type_labels": dict(TYPE_LABELS),
             "categories_summary": categories_summary,
             "active_count": len(active_modules),
@@ -353,7 +558,7 @@ class CapabilityLifecycleEngine:
                         "target_title": drop_ball.title,
                         "merge_into_ball_id": keep_ball.ball_id,
                         "merge_into_title": keep_ball.title,
-                        "business_category": classify_capability_category(drop_ball),
+                        "business_category": classify_capability_category(drop_ball, self._active_aspect_specs()),
                         "type_label": TYPE_LABELS.get(drop_ball.ball_type, "业务资料"),
                         "summary": (
                             f"《{drop_ball.title}》与《{keep_ball.title}》相似度达 {sim * 100:.0f}%，"
@@ -413,7 +618,7 @@ class CapabilityLifecycleEngine:
                             "target_title": b.title,
                             "target_slot_id": slot.slot_id,
                             "target_slot_name": slot.slot_name,
-                            "business_category": classify_capability_category(b),
+                            "business_category": classify_capability_category(b, self._active_aspect_specs()),
                             "type_label": TYPE_LABELS.get(b.ball_type, "业务资料"),
                             "summary": (
                                 f"岗位「{slot.slot_name}」已挂载 {len(eff_ids)} 项能力，"
@@ -427,7 +632,7 @@ class CapabilityLifecycleEngine:
             tag for b in active_balls if b.ball_type == "SKILL" for tag in b.domain_tags
         }
         for b in visible_active:
-            if len(b.content.strip()) > 95:
+            if _is_bloated_multi_responsibility(b):
                 midwife_candidates.append(
                     {
                         "candidate_id": f"SPLIT_{b.ball_id}",
@@ -435,9 +640,9 @@ class CapabilityLifecycleEngine:
                         "kind_label": "职责过重建议拆分",
                         "target_ball_id": b.ball_id,
                         "target_title": b.title,
-                        "business_category": classify_capability_category(b),
+                        "business_category": classify_capability_category(b, self._active_aspect_specs()),
                         "type_label": TYPE_LABELS.get(b.ball_type, "业务资料"),
-                        "summary": f"《{b.title}》说明较长（{len(b.content)} 字），建议一分为二拆成单一职责子模块",
+                        "summary": f"《{b.title}》包含多类复合规则或条线（{len(b.content)} 字），建议一分为二拆成单一职责子模块",
                     }
                 )
             if (
@@ -452,7 +657,7 @@ class CapabilityLifecycleEngine:
                         "kind_label": "可升级为自动计算工具",
                         "target_ball_id": b.ball_id,
                         "target_title": b.title,
-                        "business_category": classify_capability_category(b),
+                        "business_category": classify_capability_category(b, self._active_aspect_specs()),
                         "type_label": "业务资料",
                         "raw_policy_text": f"{b.title}：{b.content}",
                         "summary": f"《{b.title}》包含计算规则但尚无配套计算工具，建议一键孵化自动算子",
@@ -503,6 +708,10 @@ class CapabilityLifecycleEngine:
                 update={"status": "DEPRECATED", "version": target_ball.version + 1}
             )
             self._particles.register_ball(updated_target, record_to_vault=False)
+            mem_dist = getattr(self._rt, "memory_distiller", None)
+            cand_map = getattr(mem_dist, "_candidate_balls", None) if mem_dist is not None else None
+            if isinstance(cand_map, dict) and target_ball_id in cand_map and isinstance(cand_map[target_ball_id], dict):
+                cand_map[target_ball_id]["status"] = "DEPRECATED"
             for slot in self._containers.list_slots():
                 changed = False
                 if target_ball_id in slot.ball_ids:
@@ -584,6 +793,10 @@ class CapabilityLifecycleEngine:
         )
         self._particles.register_ball(upgraded_keep, record_to_vault=False)
         self._particles.register_ball(deprecated_target, record_to_vault=False)
+        mem_dist = getattr(self._rt, "memory_distiller", None)
+        cand_map = getattr(mem_dist, "_candidate_balls", None) if mem_dist is not None else None
+        if isinstance(cand_map, dict) and target_ball_id in cand_map and isinstance(cand_map[target_ball_id], dict):
+            cand_map[target_ball_id]["status"] = "DEPRECATED"
 
         for slot in self._containers.list_slots():
             had_target = target_ball_id in slot.ball_ids
@@ -695,15 +908,20 @@ class CapabilityLifecycleEngine:
         actor_user_id: str,
         ball_id: str,
         target_slot_id: Optional[str] = None,
+        *,
+        independent_approval: bool = False,
+        approved_source_hash: Optional[str] = None,
+        independent_samples: Optional[list[dict[str, Any]]] = None,
     ) -> dict[str, Any]:
         ball = self._particles.get_ball(ball_id)
         if ball is None:
             raise KeyError(f"未找到待恢复的能力模块: {ball_id}")
         actor_prof = self._ensure_manage_permission(actor_user_id, ball_id)
 
+        requires_independent_review = False
         if ball.status == "CANDIDATE":
-            raise PermissionError("候选模块须通过独立审核，不能以恢复操作代替发布")
-        if ball.status == "DEPRECATED":
+            requires_independent_review = True
+        elif ball.status == "DEPRECATED":
             for record in reversed(self._vault.read_records()):
                 payload = record.payload
                 if (
@@ -711,24 +929,106 @@ class CapabilityLifecycleEngine:
                     in ("MODULE_REAPED_ARCHIVED", "MODULE_REAPED_MERGED")
                     and payload.get("target_ball_id") == ball_id
                 ):
-                    # Older versions appended events for repeated no-op archives.
-                    # Follow the immutable history to the actual state transition.
                     if payload.get("previous_status") == "DEPRECATED":
                         continue
                     if payload.get("previous_status") != "ACTIVE":
-                        raise PermissionError(
-                            "未验证候选的归档记录不能作为恢复启用的依据"
-                        )
+                        requires_independent_review = True
                     break
                 if (
                     record.event_kind == "BALL_MITOSIS_COMPLETED"
                     and payload.get("parent_ball_id") == ball_id
                 ):
                     if payload.get("previous_parent_status") != "ACTIVE":
-                        raise PermissionError("缺少原模块已经启用的可信证据")
+                        requires_independent_review = True
                     break
             else:
-                raise PermissionError("缺少原模块已经启用的可信归档证据，请重新审核")
+                requires_independent_review = True
+
+        if requires_independent_review:
+            proposer_id = self._resolve_proposer_id(ball_id)
+            if proposer_id and actor_user_id == proposer_id:
+                raise PermissionError("发起人不得自审启用自己提议的候选模块")
+            if not independent_approval:
+                raise PermissionError(
+                    "候选或未验证归档模块须通过独立审批（independent_approval=True），不能直接恢复上线"
+                )
+            if actor_prof.role_view not in ("leader", "manager", "boss"):
+                raise PermissionError("仅主管或管理层可执行独立审批恢复")
+            if ball.ball_type == "SKILL":
+                if not ball.executable_code_path:
+                    raise PermissionError("候选计算工具缺少可执行脚本实现，禁止恢复启用")
+                settings = getattr(self._rt, "settings", None)
+                sandbox_dir = Path(
+                    getattr(settings, "sandbox_workspace_dir", "/tmp/arachne_sandbox_workspace")
+                )
+                script_p = Path(ball.executable_code_path)
+                if not script_p.is_absolute():
+                    script_p = sandbox_dir / script_p
+                code_txt = script_p.read_text(encoding="utf-8")
+                actual_hash = hashlib.sha256(code_txt.encode()).hexdigest()
+                if not approved_source_hash or approved_source_hash != actual_hash:
+                    raise ValueError("候选技能恢复校验失败：源码哈希与审核哈希不匹配")
+                if not independent_samples or len(independent_samples) < 3:
+                    raise ValueError("候选技能独立审批恢复至少需要 3 组独立业务样本")
+                for s in independent_samples:
+                    if (
+                        not isinstance(s, dict)
+                        or not isinstance(s.get("input_payload"), dict)
+                        or "expected_output" not in s
+                        or s["expected_output"] is None
+                    ):
+                        raise ValueError("每组独立审批样本均须包含 input_payload 与明确的期望输出")
+                    if not _has_meaningful_expected_output(s.get("expected_output")):
+                        raise ValueError("每组独立审批样本均须包含明确的期望输出")
+                    json.dumps(s, allow_nan=False)
+                keys = [
+                    json.dumps(s["input_payload"], sort_keys=True, allow_nan=False)
+                    for s in independent_samples
+                ]
+                prior_keys: set[str] = set()
+                arena = getattr(self._rt, "arena", None)
+                if arena is not None:
+                    matched_prop_ids: set[str] = set()
+                    for cand_pid, cand in (getattr(arena, "_candidates", {}) or {}).items():
+                        if not isinstance(cand, dict) or cand.get("ball_id") != ball_id:
+                            continue
+                        matched_prop_ids.add(str(cand_pid))
+                        for sample_key in ("default_samples", "samples"):
+                            for ds in cand.get(sample_key) or []:
+                                if isinstance(ds, dict) and isinstance(ds.get("input_payload"), dict):
+                                    prior_keys.add(
+                                        json.dumps(ds["input_payload"], sort_keys=True, allow_nan=False)
+                                    )
+                    for rep in getattr(arena, "_reports", []) or []:
+                        if (
+                            getattr(rep, "minted_ball_id", None) == ball_id
+                            or getattr(rep, "proposal_id", None) in matched_prop_ids
+                        ):
+                            for sr in getattr(rep, "sample_results", []) or []:
+                                inp = (
+                                    sr.get("input_payload")
+                                    if isinstance(sr, dict)
+                                    else getattr(sr, "input_payload", None)
+                                )
+                                if isinstance(inp, dict):
+                                    prior_keys.add(
+                                        json.dumps(inp, sort_keys=True, allow_nan=False)
+                                    )
+                if len(set(keys)) < 3 or not (set(keys) - prior_keys):
+                    raise ValueError("独立审批样本须包含至少 3 组不同的输入载荷，且不得仅重放合成基准样本")
+                sandbox_ast_guard(code_txt)
+                outputs = run_skill_in_isolated_subprocess(
+                    script_path=script_p,
+                    sandbox_dir=sandbox_dir,
+                    input_payloads=[s["input_payload"] for s in independent_samples],
+                    timeout_seconds=float(getattr(settings, "sandbox_timeout_seconds", 3.0)),
+                )
+                for idx, sample in enumerate(independent_samples):
+                    out = outputs[idx] if idx < len(outputs) else {}
+                    if not out.get("ok") or not NormalizedResultComparator.is_equivalent(
+                        sample.get("expected_output"), out.get("output")
+                    ):
+                        raise ValueError(f"独立审批样本 #{idx + 1} 净室执行未通过校验")
 
         auth_svc = self._get_auth_custody()
         if target_slot_id:
@@ -750,19 +1050,34 @@ class CapabilityLifecycleEngine:
             update={"status": "ACTIVE", "version": ball.version + 1}
         )
         self._particles.register_ball(restored, record_to_vault=False)
+        mem_dist = getattr(self._rt, "memory_distiller", None)
+        cand_map = getattr(mem_dist, "_candidate_balls", None) if mem_dist is not None else None
+        if isinstance(cand_map, dict) and ball_id in cand_map and isinstance(cand_map[ball_id], dict):
+            cand_map[ball_id]["status"] = "ACTIVE"
+            cand_map[ball_id]["reviewed_by"] = actor_user_id
+            cand_map[ball_id]["decided_at"] = datetime.now(timezone.utc).isoformat()
         mounted_slots = []
         for slot_id in requested_slots:
             self._containers.attach_ball_to_slot(slot_id, ball_id)
             mounted_slots.append(slot_id)
 
+        scoring = getattr(self._rt, "scoring", None)
+        if restored.ball_type == "SKILL" and scoring is not None and hasattr(scoring, "refresh_slot_skill_coverage"):
+            for sid in mounted_slots:
+                try:
+                    scoring.refresh_slot_skill_coverage(sid, self._particles)
+                except Exception:
+                    pass
+
         worm_rec = self._vault.append_event(
-            event_kind="MODULE_RESTORED",
+            event_kind="CANDIDATE_INDEPENDENTLY_APPROVED_RESTORE" if requires_independent_review else "MODULE_RESTORED",
             subtree_root_id="root",
             actor_slot_id=actor_prof.slot_id,
             payload={
                 "actor_user_id": actor_user_id,
                 "ball_id": ball_id,
                 "mounted_slots": mounted_slots,
+                "independent_approval": independent_approval,
             },
         )
         return {

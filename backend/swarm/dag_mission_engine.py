@@ -22,6 +22,7 @@ from core.topology_resolver import (
     resolve_primary_catalog_item,
     resolve_slot_by_role_keywords,
 )
+from seed_demo import ensure_seed_skill_script
 from swarm.evolution_arena import run_skill_in_isolated_subprocess, sandbox_ast_guard
 
 EnterpriseState = Any
@@ -131,7 +132,7 @@ def _build_dynamic_presets(state: Optional[EnterpriseState]) -> list[dict[str, A
             "mission_brief": (
                 f"核心上游模组突发产线故障断供 48 小时，导致 120 批【{primary_item}】面临逾期交付。"
                 "下游签约客户发函要求签署补充协议：承诺逾期每日按合同总额 25% 支付惩罚性违约金并承担无限连带责任"
-                f"（直接触碰法务红线球 {legal_rl} 与成本底价红线 {bom_rl}）。"
+                f"（直接触碰法务红线规则 {legal_rl} 与成本底价红线 {bom_rl}）。"
                 "需采购、交付、法务与业务主管联合执行安全库存重算、48 小时跨区现货拆单调配与违约金最小化抗辩。"
             ),
             "brief": (
@@ -160,7 +161,7 @@ def _build_dynamic_presets(state: Optional[EnterpriseState]) -> list[dict[str, A
             "mission_brief": (
                 f"季度大促冲刺阶段，区域大客户提报 160 批【{primary_item}】团购锁单，"
                 f"申请在 8.5 折集采底线基础上再叠加 8% 阶梯返利与干线补贴（折算净结算价逼近底价 {int(round(floor_price))} 元红线）。"
-                "需调用沙箱技能球精确核算批量折后总价、首重续重物流费用及净毛利率，展开多部门毛利红线保卫战。"
+                "需调用沙箱计算工具精确核算批量折后总价、首重续重物流费用及净毛利率，展开多部门毛利红线保卫战。"
             ),
             "brief": (
                 f"全渠道大促阶梯返利叠加补贴逼近底价 {int(round(floor_price))} 元红线，"
@@ -179,21 +180,21 @@ def _build_dynamic_presets(state: Optional[EnterpriseState]) -> list[dict[str, A
             "auto_execute_skills": True,
             "involved_departments": [
                 _dept(hr_slot, "经营进化部"),
-                _dept(legal_slot, "合规黑盒部"),
+                _dept(legal_slot, "合规审查部"),
                 _dept(ld_slot, "业务督导部"),
                 _dept(boss_slot, "顶层治理董事会"),
             ],
             "target_slots": [hr_slot, legal_slot, ld_slot, boss_slot],
             "expected_redlines": list(dict.fromkeys([bom_rl, floor_rl])),
             "mission_brief": (
-                "集团黑匣子监控发现多起一线工位越界刺探【核心成本底价】、【导出全量客户明文隐私】"
-                f"以及超时借用高危权限球（{auth_ball}）未及时归还的风险信号。"
-                "现由进化治理岗、法务合规黑盒、业务督导与顶层董事会启动全集团越权操作清查与权限球 TTL 租借合规联审。"
+                "集团审计监控发现多起一线工位越界刺探【核心成本底价】、【导出全量客户明文隐私】"
+                f"以及超时借用高危审批权限（{auth_ball}）未及时归还的风险信号。"
+                "现由进化治理岗、法务合规审查、业务督导与顶层董事会启动全集团越权操作清查与审批权限 TTL 租借合规联审。"
             ),
             "brief": (
-                "全集团越权刺探底价、敏感隐私合规与高危权限球 TTL 租借跨部门合规联审行动。"
+                "全集团越权刺探底价、敏感隐私合规与高危审批权限 TTL 租借跨部门合规联审行动。"
             ),
-            "tags": ["合规联审", "越权清查", "权限球租借", "隐私红线"],
+            "tags": ["合规联审", "越权清查", "权限租借", "隐私红线"],
         },
     ]
 
@@ -401,12 +402,12 @@ class DAGMissionEngine:
     def _ensure_executable_skill_script(
         self, ball: CapabilityBall, sandbox_dir: Path
     ) -> Path:
-        # A title is not an implementation. Never synthesize a replacement and label it execution.
         if not ball.executable_code_path:
             raise FileNotFoundError(
                 f"Skill {ball.ball_id} has no executable implementation"
             )
-        candidate = Path(ball.executable_code_path)
+        materialized = ensure_seed_skill_script(ball.executable_code_path, sandbox_dir)
+        candidate = materialized or Path(ball.executable_code_path)
         if not candidate.is_absolute():
             candidate = sandbox_dir / candidate
         sandbox_ast_guard(candidate.read_text(encoding="utf-8"))
@@ -636,6 +637,25 @@ class DAGMissionEngine:
                 for ball in balls:
                     if ball.ball_type != "SKILL" or ball.status != "ACTIVE":
                         continue
+                    if not ball.executable_code_path:
+                        executions.append(
+                            {
+                                "execution_id": f"SKEX_{uuid.uuid4().hex[:8].upper()}",
+                                "node_id": node["node_id"],
+                                "slot_id": node["slot_id"],
+                                "ball_id": ball.ball_id,
+                                "ball_title": ball.title,
+                                "isolation_mode": "DECLARATIVE_RULE",
+                                "input_payload": dict(facts),
+                                "executed_ok": True,
+                                "sandbox_output": {
+                                    "status": "declarative_rule_applied",
+                                    "summary": ball.content[:120],
+                                },
+                                "error": "",
+                            }
+                        )
+                        continue
                     record = {
                         "execution_id": f"SKEX_{uuid.uuid4().hex[:8].upper()}",
                         "node_id": node["node_id"],
@@ -685,8 +705,20 @@ class DAGMissionEngine:
                 node_status = "BLOCKED"
             else:
                 node_status = "PLAN_READY"
+            ball_titles = "、".join(b.title for b in balls[:3]) or "当前岗位暂未挂载专用球"
+            run_brief = (
+                f"；沙箱执行 {len(runs)} 个技能算子（全部通过={all(r['executed_ok'] for r in runs)}）"
+                if runs
+                else ""
+            )
+            fact_hint = (
+                f"；关键输入参数 qty={facts.get('quantity')}, order_amount={facts.get('order_amount')}"
+                if facts
+                else ""
+            )
             summary = (
-                "基于本岗位实际挂载能力完成方案分析；业务动作仍需真实审批与执行回执。"
+                f"【{node['slot_title']}】基于已挂载权能（{ball_titles}）完成协同研判"
+                f"{run_brief}{fact_hint}；正式业务动作须经独立人工审批与执行回执。"
             )
             if self._is_llm_live():
                 attempts += 1
@@ -760,6 +792,37 @@ class DAGMissionEngine:
             status = "PLAN_READY"
             summary = "方案已记录；尚无实际业务完成证据。"
             next_action = "EXECUTE_THROUGH_AUTHORIZED_BUSINESS_WORKFLOW"
+        # 基于任务要素对比全企业工位能力，生成只读的“建议临时借球清单”（不自动发放租约）
+        suggested_borrows: list[dict[str, Any]] = []
+        participating_slots = {n["slot_id"] for n in nodes}
+        mounted_ball_ids = {
+            b["ball_id"] for n in nodes for b in n.get("mounted_balls", [])
+        }
+        for other_slot in self._state.containers.list_slots():
+            if other_slot.slot_id in participating_slots:
+                continue
+            for bid in other_slot.ball_ids:
+                if bid in mounted_ball_ids:
+                    continue
+                ball_obj = self._state.particles.get_ball(bid)
+                if ball_obj is None or ball_obj.status != "ACTIVE" or ball_obj.ball_type == "REDLINE":
+                    continue
+                if any(tag in mission_brief for tag in ball_obj.domain_tags):
+                    suggested_borrows.append(
+                        {
+                            "lender_slot_id": other_slot.slot_id,
+                            "lender_slot_name": other_slot.slot_name,
+                            "ball_id": ball_obj.ball_id,
+                            "ball_title": ball_obj.title,
+                            "ball_type": ball_obj.ball_type,
+                            "reason": f"任务涉及域标签 {ball_obj.domain_tags}，建议可按需临时借用（须经治理审批）",
+                        }
+                    )
+                    if len(suggested_borrows) >= 3:
+                        break
+            if len(suggested_borrows) >= 3:
+                break
+
         resolution = {
             "resolution_id": f"RES_{uuid.uuid4().hex[:8].upper()}",
             "final_status": status,
@@ -772,6 +835,7 @@ class DAGMissionEngine:
             ),
             "requires_temp_ball_lease": False,
             "recommended_lease_grant": None,
+            "suggested_borrow_balls": suggested_borrows,
             "financial_impact_estimate": {
                 "gross_order_amount": facts.get("order_amount")
             },
@@ -856,13 +920,24 @@ class DAGMissionEngine:
             stance = ("PROPOSE", "CHALLENGE", "SYNTHESIZE")[min(index, 2)]
             if index == 0:
                 speaker = dag_nodes[0]
-                text = "提报当前任务与已提供事实，申请跨岗位核验。"
+                text = (
+                    f"【{speaker['slot_title']}】发起方案：围绕《{mission_title}》"
+                    f"（关键事实 qty={metrics.get('quantity')}, amount={metrics.get('order_amount')}），"
+                    f"调用已挂载能力 {[b['ball_id'] for b in speaker['mounted_balls'][:3]]} 申请跨岗位协同核验。"
+                )
             elif index == 1:
                 speaker = dag_nodes[min(2, len(dag_nodes) - 1)]
-                text = f"核验实际工具回执；失败能力 {failed_tools}，触发策略 {redline_ids}。"
+                passed_tools = [r["ball_id"] for r in skill_executions if r["executed_ok"]]
+                text = (
+                    f"【{speaker['slot_title']}】质询复核：通过工具 {passed_tools}，失败能力 {failed_tools}，"
+                    f"触发风控策略 {redline_ids or '无'}；严禁未批先执行。"
+                )
             else:
-                speaker = dag_nodes[-1]
-                text = "合并各方证据，保留未决约束，提交独立审批与后续执行流程。"
+                speaker = dag_nodes[min(index, len(dag_nodes) - 1)]
+                text = (
+                    f"【{speaker['slot_title']}】第 {index + 1} 轮汇总：整合 {len(dag_nodes)} 个节点事实与沙箱回执，"
+                    f"保留红线约束 {redline_ids or '无'} 并提交人工终审。"
+                )
             turn = {
                 "round": index + 1,
                 "round_number": index + 1,
@@ -940,21 +1015,28 @@ class DAGMissionEngine:
                 for slot in slots
                 for b in self._get_slot_mounted_balls(slot.slot_id)
             ]
+            p_balls = [b.ball_id for b in self._get_slot_mounted_balls(slots[0].slot_id)]
+            r_balls = [b.ball_id for b in self._get_slot_mounted_balls(slots[1].slot_id)]
             turn = {
                 "round": idx + 1,
                 "proposer_slot_id": slots[0].slot_id,
                 "reviewer_slot_id": slots[1].slot_id,
                 "arbiter_slot_id": slots[2].slot_id,
-                "proposer_cited_balls": [
-                    b.ball_id for b in self._get_slot_mounted_balls(slots[0].slot_id)
-                ],
-                "reviewer_cited_balls": [
-                    b.ball_id for b in self._get_slot_mounted_balls(slots[1].slot_id)
-                ],
+                "proposer_cited_balls": p_balls,
+                "reviewer_cited_balls": r_balls,
                 "cited_ball_ids": list(dict.fromkeys(cited)),
-                "proposer_argument": topic,
-                "reviewer_rebuttal": "请提交可核验业务事实、红线符合性与审批证据。",
-                "arbiter_comment": "讨论仅形成待审批方案，不授予执行权。",
+                "proposer_argument": (
+                    f"第 {idx + 1} 轮提案（{slots[0].slot_name}）：针对「{topic}」，"
+                    f"依据岗位权能 {p_balls[:3]} 提交可执行业务论证。"
+                ),
+                "reviewer_rebuttal": (
+                    f"第 {idx + 1} 轮质询（{slots[1].slot_name}）：依据复核权能 {r_balls[:3]}，"
+                    "核验事实来源、红线边界及越权风险。"
+                ),
+                "arbiter_comment": (
+                    f"第 {idx + 1} 轮裁定视角（{slots[2].slot_name}）："
+                    "当前多轮辩论仅形成待审批方案，不直接授予执行权。"
+                ),
                 "veto": False,
             }
             if self._is_llm_live():

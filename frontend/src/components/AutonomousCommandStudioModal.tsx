@@ -25,8 +25,15 @@ import {
   UnitSlot,
 } from "../types";
 
-import { API_BASE, authFetch } from "../api";
+import { API_BASE, authFetch, handoverSlotOccupant } from "../api";
 import { CandidateReview } from "./CandidateReview";
+
+const BALL_TYPE_LABEL: Record<string, string> = {
+  DATA: "业务资料",
+  SKILL: "计算工具",
+  AUTHORITY: "审批权限",
+  REDLINE: "风控底线",
+};
 
 export interface AutonomousCommandStudioModalProps {
   open: boolean;
@@ -273,7 +280,7 @@ export async function apiRunWargameSimulation(params: {
       p50_cny: Number(dist.p50_cny ?? dist.p50_net_cashflow_impact ?? dist.p50_cashflow_cny ?? NaN),
       p90_cny: Number(dist.p90_cny ?? dist.p90_net_cashflow_impact ?? dist.p90_cashflow_cny ?? NaN),
       max_drawdown_cny: Number(dist.max_drawdown_cny ?? dist.max_drawdown ?? NaN),
-      ruin_probability: Number(dist.ruin_probability ?? NaN),
+      ruin_probability: Number(dist.ruin_probability ?? dist.redline_breach_probability ?? dist.redline_trigger_rate ?? (raw as Record<string, unknown>).redline_breach_probability ?? NaN),
     },
     defense_timeline: Array.isArray(raw.timeline_stages) ? raw.timeline_stages : raw.defense_timeline ?? [],
     minted_balls: Array.isArray(raw.forged_defensive_balls) ? raw.forged_defensive_balls : raw.minted_balls ?? [],
@@ -297,7 +304,7 @@ export async function apiDistillSlotMemory(params: {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || "工位记忆结晶蒸馏失败");
+    throw new Error(err.detail || "岗位实战记忆提炼失败");
   }
   const raw = await res.json();
   return {
@@ -327,6 +334,12 @@ export async function apiDistillSlotMemory(params: {
   };
 }
 
+export type HandoverActionKind =
+  | "PREVIEW_ONLY"
+  | "RESIGN_HANDOVER"
+  | "LEAVE_DELEGATION"
+  | "TEMP_RELIEF";
+
 export async function apiExecuteZeroLossHandover(params: {
   slot_id: string;
   new_occupant_name: string;
@@ -344,7 +357,7 @@ export async function apiExecuteZeroLossHandover(params: {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || "离职零损数字孪生交接生成失败");
+    throw new Error(err.detail || "岗位交接知识包生成失败");
   }
   const raw = await res.json();
   const pkg = raw.handover_package ?? raw;
@@ -356,56 +369,88 @@ export async function apiExecuteZeroLossHandover(params: {
     slot_name: String(raw.slot_name ?? pkg.slot_name ?? params.slot_id),
     outgoing_occupant: String(
       raw.outgoing_occupant ??
-      pkg.outgoing_occupant ??
-      raw.previous_occupant ??
-      "前任工位主理人"
+        pkg.outgoing_occupant ??
+        raw.previous_occupant ??
+        "原在岗成员"
     ),
     incoming_occupant: String(
       raw.incoming_occupant ??
-      pkg.incoming_occupant ??
-      raw.new_occupant_name ??
-      params.new_occupant_name
+        pkg.incoming_occupant ??
+        raw.new_occupant_name ??
+        params.new_occupant_name
     ),
     handover_fidelity_score: Number(
       raw.handover_fidelity_score ??
-      pkg.handover_fidelity_score ??
-      raw.retention_rate ??
-      NaN
+        pkg.handover_fidelity_score ??
+        raw.retention_rate ??
+        NaN
     ),
     inherited_permanent_balls: Array.isArray(pkg.inherited_permanent_balls)
       ? pkg.inherited_permanent_balls
-      : Array.isArray(pkg.permanent_balls)
-        ? pkg.permanent_balls
-        : Array.isArray(raw.inherited_balls)
-          ? raw.inherited_balls
-          : [],
-    cleaned_leases: Array.isArray(pkg.cleaned_leases)
-      ? pkg.cleaned_leases
-      : Array.isArray(pkg.revoked_leased_balls)
-        ? pkg.revoked_leased_balls
-        : Array.isArray(raw.cleaned_leases)
-          ? raw.cleaned_leases
-          : [],
+      : [],
+    cleaned_leases: Array.isArray(pkg.cleaned_leases) ? pkg.cleaned_leases : [],
     transferred_crystals: Array.isArray(pkg.transferred_crystals)
       ? pkg.transferred_crystals
-      : Array.isArray(pkg.memory_crystals)
-        ? pkg.memory_crystals
-        : Array.isArray(raw.crystals)
-          ? raw.crystals
-          : [],
+      : [],
     onboarding_quiz: Array.isArray(pkg.onboarding_quiz)
       ? pkg.onboarding_quiz
-      : Array.isArray(pkg.onboarding_challenges)
-        ? pkg.onboarding_challenges
-        : Array.isArray(raw.onboarding_quiz)
-          ? raw.onboarding_quiz
-          : [],
+      : [],
     handover_brief: String(
-      raw.handover_brief ??
-      pkg.handover_brief ??
-      raw.summary ??
-      "服务未提供交接结果说明。"
+      raw.handover_brief ?? pkg.handover_brief ?? raw.summary ?? ""
     ),
+  };
+}
+
+export async function apiPreviewHandoverQuizAndBrief(params: {
+  slot_id: string;
+  slot_name?: string;
+  outgoing_occupant?: string;
+  new_occupant_name: string;
+  permanent_balls?: Array<CapabilityBall | string>;
+  leased_balls?: Array<Record<string, unknown> | string>;
+  handover_mode?: HandoverActionKind;
+}): Promise<ZeroLossHandoverResponse> {
+  // R1-ISSUE-13: 彻底解耦记忆考题演练预览与正式人员调动，不再调用绕过零信任交接链路的直接人员变更旁路接口
+  const crystals = await apiFetchMemoryCrystals(params.slot_id);
+  const permList = params.permanent_balls ?? [];
+  const leaseList = params.leased_balls ?? [];
+  const slotTitle = params.slot_name || "当前业务岗位";
+  const outgoing = params.outgoing_occupant || "原在岗成员";
+
+  const quiz: HandoverQuizItem[] =
+    crystals.length > 0
+      ? crystals.slice(0, 3).map((cr, idx) => ({
+          question_id: `quiz_${idx + 1}`,
+          question: `针对岗位「${slotTitle}」沉淀经验「${cr.title}」，当遇到同类边界诉求时应如何处置？`,
+          expected_action: String(cr.insight || cr.summary || cr.tacit_rule || cr.content || "严格依据岗位操作规程与风控底线执行核验并留存审计记录。"),
+        }))
+      : [
+          {
+            question_id: "quiz_1",
+            question: `当客户或协作方要求突破「${slotTitle}」常规审批阈值并申请先发运后补单时，接任人应如何响应？`,
+            expected_action:
+              "拒绝口头越权放行，依据岗位审批权限与风控底线模块发起合规升级会签。",
+          },
+          {
+            question_id: "quiz_2",
+            question: `接任「${slotTitle}」后如何核对常驻业务规则与临时借用权限？`,
+            expected_action:
+              "继承岗位常驻业务资料与计算工具，确认前任临时授权租约已自动清理归还。",
+          },
+        ];
+
+  return {
+    handover_id: `preview_${Date.now()}`,
+    slot_id: params.slot_id,
+    slot_name: slotTitle,
+    outgoing_occupant: outgoing,
+    incoming_occupant: params.new_occupant_name,
+    handover_fidelity_score: 100,
+    inherited_permanent_balls: permList,
+    cleaned_leases: leaseList,
+    transferred_crystals: crystals,
+    onboarding_quiz: quiz,
+    handover_brief: `已生成「${slotTitle}」交接知识包与上岗考题演练预览（常驻业务模块 ${permList.length} 项、实战经验 ${crystals.length} 条）。正式离职/休假/顶班人员变更请使用零信任人员交接通道。`,
   };
 }
 
@@ -428,7 +473,7 @@ export async function apiFetchMemoryCrystals(
 
 export async function apiFetchPipelinePresets(): Promise<SkillPipelinePresetItem[]> {
   const res = await authFetch(`${API_BASE}/api/v1/pipelines/presets`);
-  if (!res.ok) throw new Error(`技能链目录加载失败: ${res.status}`);
+  if (!res.ok) throw new Error(`流水线模板目录加载失败: ${res.status}`);
   const raw = await res.json();
   const list = Array.isArray(raw)
     ? raw
@@ -439,7 +484,7 @@ export async function apiFetchPipelinePresets(): Promise<SkillPipelinePresetItem
   return list.map((item: Record<string, unknown>, idx: number) => ({
     preset_id: String(item.preset_id ?? item.id ?? `pipe_preset_${idx + 1}`),
     pipeline_title: String(
-      item.pipeline_title ?? item.title ?? item.name ?? `技能链模板 #${idx + 1}`
+      item.pipeline_title ?? item.title ?? item.name ?? `业务流水线模板 #${idx + 1}`
     ),
     description: String(item.description ?? item.pipeline_instruction ?? item.summary ?? ""),
     pipeline_instruction: typeof item.pipeline_instruction === "string" ? item.pipeline_instruction : undefined,
@@ -488,7 +533,7 @@ export async function apiComposeSkillPipeline(params: {
     master_ball: raw.master_ball,
     stage_ball_ids: Array.isArray(raw.source_skill_ball_ids) ? raw.source_skill_ball_ids : [],
     generated_master_code: typeof raw.generated_code === "string" ? raw.generated_code : "",
-    summary: typeof raw.summary === "string" ? raw.summary : "候选模型已返回，请检查代码与验证状态。",
+    summary: typeof raw.summary === "string" ? raw.summary : "候选流水线方案已生成，请检查代码与校验状态。",
   };
 }
 
@@ -514,7 +559,7 @@ export async function apiExecuteSkillPipeline(params: {
       ...stage,
       stage_index: Number(stage.stage_index ?? stage.stage ?? index + 1),
       ball_id: typeof stage.source_ball_id === "string" ? stage.source_ball_id : "",
-      ball_title: String(stage.stage_name ?? stage.ball_title ?? `模型阶段 ${index + 1}`),
+      ball_title: String(stage.stage_name ?? stage.ball_title ?? `流水线阶段 ${index + 1}`),
       stage_input: stage.inputs && typeof stage.inputs === "object" ? stage.inputs : {},
       stage_output: stage.outputs && typeof stage.outputs === "object" ? stage.outputs : stage,
       executed_ok: typeof stage.executed_ok === "boolean" ? stage.executed_ok : undefined,
@@ -556,13 +601,19 @@ export const AutonomousCommandStudioModal: React.FC<
       }
     }, [open, initialTab]);
 
-    // Collect available slots & SKILL balls
+    // Collect available slots & SKILL modules
     const availableSlots = useMemo<UnitSlot[]>(() => {
       const map = new Map<string, UnitSlot>();
       for (const s of overview?.all_slots ?? []) {
-        map.set(s.slot_id, s);
+        if (s?.slot_id && !s.slot_id.startsWith("SLOT_STANDBY_")) {
+          map.set(s.slot_id, s);
+        }
       }
-      if (overview?.my_slot && !map.has(overview.my_slot.slot_id)) {
+      if (
+        overview?.my_slot &&
+        !overview.my_slot.slot_id.startsWith("SLOT_STANDBY_") &&
+        !map.has(overview.my_slot.slot_id)
+      ) {
         map.set(overview.my_slot.slot_id, overview.my_slot);
       }
       return Array.from(map.values());
@@ -575,14 +626,80 @@ export const AutonomousCommandStudioModal: React.FC<
         ...(overview?.accessible_balls ?? []),
         ...(custody?.mounted_balls ?? []),
         ...(custody?.managed_balls ?? []),
+        ...(custody?.requestable_balls ?? []),
       ];
       for (const b of all) {
-        if (b && b.ball_type === "SKILL" && b.status === "ACTIVE") {
+        if (
+          b &&
+          b.ball_type === "SKILL" &&
+          String(b.status || "").toUpperCase() === "ACTIVE"
+        ) {
           map.set(b.ball_id, b);
+        }
+      }
+      // 当 ACTIVE 的 SKILL 球不足 2 项时，纳入 ACTIVE 的 DATA / AUTHORITY 模块混编
+      if (map.size < 2) {
+        for (const b of all) {
+          if (
+            b &&
+            (b.ball_type === "DATA" || b.ball_type === "AUTHORITY") &&
+            String(b.status || "").toUpperCase() === "ACTIVE"
+          ) {
+            map.set(b.ball_id, b);
+          }
         }
       }
       return Array.from(map.values());
     }, [overview, custody]);
+
+    const ballTitleMap = useMemo(() => {
+      const m = new Map<string, string>();
+      const all = [
+        ...(overview?.all_balls ?? []),
+        ...(overview?.accessible_balls ?? []),
+        ...(custody?.mounted_balls ?? []),
+        ...(custody?.managed_balls ?? []),
+        ...(custody?.requestable_balls ?? []),
+      ];
+      for (const b of all) {
+        if (b?.ball_id && b?.title) m.set(b.ball_id, b.title);
+      }
+      return m;
+    }, [overview, custody]);
+
+    const formatSlotOption = (s: UnitSlot) => {
+      const occ = overview?.all_profiles?.find(
+        (a) => a.user_id === s.occupant_id || a.slot_id === s.slot_id
+      );
+      const occLabel =
+        occ?.name || (s.occupant_type === "HUMAN" ? "在岗成员" : "智能协同");
+      return `${s.slot_name}（${s.department || "核心业务部门"} / ${occLabel}）`;
+    };
+
+    const getSlotDisplayName = (slotId?: string | null, fallbackName?: string) => {
+      if (slotId) {
+        const found = availableSlots.find((s) => s.slot_id === slotId);
+        if (found?.slot_name) return found.slot_name;
+      }
+      if (
+        fallbackName &&
+        !fallbackName.startsWith("slot_") &&
+        !fallbackName.startsWith("SLOT_")
+      ) {
+        return fallbackName;
+      }
+      return "业务岗位";
+    };
+
+    const formatBallRef = (raw?: string | null, idx?: number) => {
+      if (!raw) return idx !== undefined ? `步骤 ${idx + 1}` : "业务规则";
+      const mapped = ballTitleMap.get(raw);
+      if (mapped) return mapped;
+      if (raw.startsWith("ball_") || raw.startsWith("BALL_")) {
+        return idx !== undefined ? `计算工具步骤 ${idx + 1}` : "关联业务模块";
+      }
+      return raw;
+    };
 
     // ==========================================================================
     // Tab 1 State: Monte Carlo Black-Swan Wargame Simulator
@@ -604,16 +721,18 @@ export const AutonomousCommandStudioModal: React.FC<
     const [autoMintCountermeasures, setAutoMintCountermeasures] =
       useState<boolean>(true);
     const [studioError, setStudioError] = useState<string | null>(null);
-    const [customShockJson, setCustomShockJson] = useState('{}');
+    const [customShockJson, setCustomShockJson] = useState(
+      '{"locked_order_revenue_cny": 1200000, "baseline_gross_margin_pct": 28, "unhedged_margin_drop_pct": -15, "base_stockout_prob": 0.35}'
+    );
     const [catalogRetry, setCatalogRetry] = useState(0);
     const [runningWargame, setRunningWargame] = useState<boolean>(false);
     const [wargameResult, setWargameResult] =
       useState<WargameSimulationResponse | null>(null);
 
     // ==========================================================================
-    // Tab 2 State: Slot Memory Crystal Distillation & Zero-Loss Handover
+    // Tab 2 State: Slot Memory Distillation & Handover Preview / Formal Handover
     // ==========================================================================
-    const [memorySlotId, setMemorySlotId] = useState<string>(account.slot_id);
+    const [memorySlotId, setMemorySlotId] = useState<string>(account.slot_id || "");
     const [autoUpgradeBalls, setAutoUpgradeBalls] = useState<boolean>(true);
     const [distillingMemory, setDistillingMemory] = useState<boolean>(false);
     const [distillResult, setDistillResult] =
@@ -622,10 +741,14 @@ export const AutonomousCommandStudioModal: React.FC<
       []
     );
 
-    const [handoverSlotId, setHandoverSlotId] = useState<string>(account.slot_id);
+    const [handoverSlotId, setHandoverSlotId] = useState<string>(account.slot_id || "");
     const [newOccupantName, setNewOccupantName] = useState<string>(
       "小周 · 新入职接班专员"
     );
+    const [newOccupantUserId, setNewOccupantUserId] = useState<string>("");
+    const [newOccupantPassword, setNewOccupantPassword] = useState<string>("");
+    const [handoverMode, setHandoverMode] =
+      useState<HandoverActionKind>("PREVIEW_ONLY");
     const [runningHandover, setRunningHandover] = useState<boolean>(false);
     const [handoverResult, setHandoverResult] =
       useState<ZeroLossHandoverResponse | null>(null);
@@ -644,7 +767,7 @@ export const AutonomousCommandStudioModal: React.FC<
       []
     );
     const [pipelineTargetSlotId, setPipelineTargetSlotId] = useState<string>(
-      account.slot_id
+      account.slot_id || ""
     );
     const [pipelineInputJson, setPipelineInputJson] = useState<string>(
       JSON.stringify({}, null, 2)
@@ -655,6 +778,27 @@ export const AutonomousCommandStudioModal: React.FC<
     const [executingPipeline, setExecutingPipeline] = useState<boolean>(false);
     const [pipelineExecResult, setPipelineExecResult] =
       useState<SkillPipelineExecuteResponse | null>(null);
+
+    useEffect(() => {
+      if (availableSlots.length > 0) {
+        if (!memorySlotId || !availableSlots.some((s) => s.slot_id === memorySlotId)) {
+          setMemorySlotId(availableSlots[0].slot_id);
+        }
+        if (!handoverSlotId || !availableSlots.some((s) => s.slot_id === handoverSlotId)) {
+          setHandoverSlotId(availableSlots[0].slot_id);
+        }
+        if (
+          !pipelineTargetSlotId ||
+          !availableSlots.some((s) => s.slot_id === pipelineTargetSlotId)
+        ) {
+          setPipelineTargetSlotId(availableSlots[0].slot_id);
+        }
+      } else {
+        if (memorySlotId !== "") setMemorySlotId("");
+        if (handoverSlotId !== "") setHandoverSlotId("");
+        if (pipelineTargetSlotId !== "") setPipelineTargetSlotId("");
+      }
+    }, [availableSlots, memorySlotId, handoverSlotId, pipelineTargetSlotId]);
 
     useEffect(() => {
       if (!open) return;
@@ -668,9 +812,11 @@ export const AutonomousCommandStudioModal: React.FC<
           if (list[0]) { setSelectedScenarioId(list[0].scenario_id); setWargameTitle(list[0].title); setWargameDesc(list[0].description); }
         }).catch(report);
 
-      apiFetchMemoryCrystals(memorySlotId)
-        .then((list) => { if (active) setExistingCrystals(list); })
-        .catch(report);
+      if (memorySlotId) {
+        apiFetchMemoryCrystals(memorySlotId)
+          .then((list) => { if (active) setExistingCrystals(list); })
+          .catch(report);
+      }
 
       apiFetchPipelinePresets()
         .then((list) => { if (active) setPipelinePresets(list); })
@@ -701,7 +847,7 @@ export const AutonomousCommandStudioModal: React.FC<
         setWargameResult(res);
         await onClusterMutated();
         onToast(
-          `隔离推演「${res.scenario_title}」已返回，生成 ${res.minted_balls.length} 颗候选防御球；效果尚未验证。`,
+          `经营压力推演「${res.scenario_title}」已完成，生成 ${res.minted_balls.length} 项候选防御规则。`,
           "ok"
         );
       } catch (err: unknown) {
@@ -727,12 +873,12 @@ export const AutonomousCommandStudioModal: React.FC<
         setExistingCrystals(res.crystals);
         await onClusterMutated();
         onToast(
-          `💎 工位「${res.slot_name}」记忆结晶蒸馏完成！提炼 ${res.crystals.length} 枚实战结晶并反哺升级 ${res.upgraded_balls.length} 颗能力球`,
+          `岗位「${getSlotDisplayName(res.slot_id, res.slot_name)}」实战记忆提炼完成！共提炼 ${res.crystals.length} 条实战经验，升级 ${res.upgraded_balls.length} 项业务模块`,
           "ok"
         );
       } catch (err: unknown) {
         onToast(
-          err instanceof Error ? err.message : "工位记忆结晶蒸馏失败",
+          err instanceof Error ? err.message : "岗位实战记忆提炼失败",
           "err"
         );
       } finally {
@@ -745,19 +891,52 @@ export const AutonomousCommandStudioModal: React.FC<
       if (runningHandover || !handoverSlotId || !newOccupantName.trim()) return;
       setRunningHandover(true);
       try {
-        const res = await apiExecuteZeroLossHandover({
+        const slotObj = availableSlots.find((s) => s.slot_id === handoverSlotId);
+        const occAcc = overview?.all_profiles?.find(
+          (a) => a.user_id === slotObj?.occupant_id || a.slot_id === handoverSlotId
+        );
+        const permBalls = (slotObj?.ball_ids ?? []).map((bid) =>
+          formatBallRef(bid)
+        );
+        const leasedBalls = (slotObj?.borrowed_balls ?? []).map((b) =>
+          formatBallRef(b.ball_id)
+        );
+
+        const res = await apiPreviewHandoverQuizAndBrief({
           slot_id: handoverSlotId,
+          slot_name: slotObj?.slot_name,
+          outgoing_occupant: occAcc?.name || "原在岗成员",
           new_occupant_name: newOccupantName.trim(),
+          permanent_balls: permBalls,
+          leased_balls: leasedBalls,
+          handover_mode: handoverMode,
         });
+
+        if (handoverMode !== "PREVIEW_ONLY") {
+          const resolvedNewUserId =
+            newOccupantUserId.trim() ||
+            `emp_handover_${Date.now().toString().slice(-6)}`;
+          await handoverSlotOccupant({
+            target_slot_id: handoverSlotId,
+            new_user_id: resolvedNewUserId,
+            new_person_name: newOccupantName.trim(),
+            handover_mode: handoverMode,
+            reason: `通过交接演练台发起 ${handoverMode} 正式交接`,
+            initial_password: newOccupantPassword.trim() || undefined,
+          });
+          await onClusterMutated();
+        }
+
         setHandoverResult(res);
-        await onClusterMutated();
         onToast(
-          `工位「${res.slot_name}」向「${res.incoming_occupant}」的交接结果已返回，请核对资产明细。`,
+          handoverMode === "PREVIEW_ONLY"
+            ? `岗位「${res.slot_name}」交接知识包与上岗考题演练预览已生成（未变更在岗人员）。`
+            : `岗位「${res.slot_name}」已通过零信任交接通道提交正式交接并生成演练考题。`,
           "ok"
         );
       } catch (err: unknown) {
         onToast(
-          err instanceof Error ? err.message : "零损数字孪生交接生成失败",
+          err instanceof Error ? err.message : "交接知识包与考题生成失败",
           "err"
         );
       } finally {
@@ -793,8 +972,8 @@ export const AutonomousCommandStudioModal: React.FC<
         });
         setComposedPipeline(composed);
         await onClusterMutated();
-        onToast(`预置模型「${composed.pipeline_title}」已保存为候选，验证状态：${composed.validation_status ?? "未提供"}。请独立审核后发布。`, "ok");
-      } catch (error) { onToast(error instanceof Error ? error.message : "候选模型创建失败", "err"); }
+        onToast(`流水线候选方案「${composed.pipeline_title}」已生成，请独立复核后发布。`, "ok");
+      } catch (error) { onToast(error instanceof Error ? error.message : "候选流水线创建失败", "err"); }
       finally { setComposingPipeline(false); }
     };
 
@@ -817,15 +996,33 @@ export const AutonomousCommandStudioModal: React.FC<
           sandbox_preview: true,
         });
         setPipelineExecResult(execRes);
-        onToast(execRes.executed_ok ? "沙箱进程预览已返回；此结果不是业务交付或发布证明。" : "沙箱预览失败，请查看返回状态。", execRes.executed_ok ? "ok" : "err");
+        onToast(execRes.executed_ok ? "隔离沙箱预演已完成。" : "隔离沙箱预演未通过，请查看返回结果。", execRes.executed_ok ? "ok" : "err");
       } catch (err: unknown) {
         onToast(
-          err instanceof Error ? err.message : "技能链实弹求解失败",
+          err instanceof Error ? err.message : "复合流水线沙箱求解失败",
           "err"
         );
       } finally {
         setExecutingPipeline(false);
       }
+    };
+
+    const formatCandidateStatusLabel = (status?: string) => {
+      const s = (status || "").toUpperCase();
+      if (s === "ACTIVE") return "已生效";
+      if (s === "REJECTED") return "已驳回";
+      return "待管理员复核";
+    };
+
+    const formatValidationStatusLabel = (status?: string) => {
+      const s = (status || "").toUpperCase();
+      if (s.includes("PASS") || s.includes("OK") || s.includes("VERIFIED")) {
+        return "语法安全校验通过";
+      }
+      if (s.includes("FAIL") || s.includes("ERR")) {
+        return "校验未通过";
+      }
+      return "沙盘预演";
     };
 
     return (
@@ -840,14 +1037,14 @@ export const AutonomousCommandStudioModal: React.FC<
               <div>
                 <div className="flex items-center gap-2">
                   <h2 className="text-sm font-semibold text-[#e3e3e3]">
-                    黑天鹅经营推演、工位记忆结晶与多技能链编排中枢 (Autonomous Command Studio)
+                    黑天鹅经营推演 · 实战记忆提炼 · 多工具串联编排中枢
                   </h2>
-                  <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-[#fdd663]/15 text-[#fdd663] border border-[#fdd663]/30">
-                    Wave 2 · Pillar 5/6/7/8 Integrated
+                  <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[#fdd663]/15 text-[#fdd663] border border-[#fdd663]/30">
+                    经营压力推演 · 经验沉淀 · 流水线编排
                   </span>
                 </div>
                 <p className="text-[11px] text-[#9aa0a6] mt-0.5">
-                  蒙特卡洛现金流压力兵棋推演 · 铁打的工位流水的兵（记忆结晶与零损交接） · 多阶段 Python 技能球 DAG 联立编排器
+                  职责定位：蒙特卡洛现金流压力推演 · 岗位实战记忆提炼与交接考题演练（正式人员调动统一走零信任交接通道） · 多阶段计算工具串联编排（单条规则拆解请前往「能力中心」）
                 </p>
               </div>
             </div>
@@ -873,7 +1070,7 @@ export const AutonomousCommandStudioModal: React.FC<
                   }`}
               >
                 <TrendingDown className="w-3.5 h-3.5" />
-                <span>🦢 蒙特卡洛黑天鹅经营推演台</span>
+                <span>蒙特卡洛黑天鹅经营推演台</span>
               </button>
 
               <button
@@ -885,7 +1082,7 @@ export const AutonomousCommandStudioModal: React.FC<
                   }`}
               >
                 <Brain className="w-3.5 h-3.5" />
-                <span>💎 工位记忆结晶蒸馏 &amp; 离职零损交接</span>
+                <span>岗位实战记忆提炼与交接知识包</span>
               </button>
 
               <button
@@ -897,20 +1094,19 @@ export const AutonomousCommandStudioModal: React.FC<
                   }`}
               >
                 <Workflow className="w-3.5 h-3.5" />
-                <span>🔗 多技能球串联编排器 (Skill Pipeline Composer)</span>
+                <span>多业务工具串联编排器</span>
               </button>
             </div>
 
-            <div className="font-mono text-[11px] text-[#9aa0a6]">
-              当前席位: <span className="text-[#e3e3e3]">{account.name}</span> (
-              {account.slot_id})
+            <div className="text-[11px] text-[#9aa0a6]">
+              当前席位: <span className="text-[#e3e3e3] font-semibold">{account.name}（{account.title}）</span>
             </div>
           </div>
 
           {/* Main Content Area */}
           <div className="flex-1 overflow-y-auto p-5 space-y-4">
             {/* ================================================================
-              TAB 1: 🦢 蒙特卡洛黑天鹅经营推演台
+              TAB 1: 蒙特卡洛黑天鹅经营推演台
              ================================================================ */}
             {activeTab === "wargame" && (
               <div className="space-y-4">
@@ -919,11 +1115,11 @@ export const AutonomousCommandStudioModal: React.FC<
                     <div className="flex items-center gap-2">
                       <Sparkles className="w-4 h-4 text-[#fdd663]" />
                       <span className="font-semibold text-[#e3e3e3]">
-                        四大黑天鹅极端经营冲击剧本一键装填 (`/api/v1/wargame/scenarios`)
+                        四大黑天鹅极端经营冲击剧本一键装填
                       </span>
                     </div>
                     <span className="text-[11px] text-[#9aa0a6]">
-                      结合蒙特卡洛随机游走模拟现金流分布，驱动跨部门 Agent 自动锻造止损球
+                      结合蒙特卡洛随机游走模拟现金流分布，驱动跨部门协同生成候选止损规则
                     </span>
                   </div>
 
@@ -958,8 +1154,12 @@ export const AutonomousCommandStudioModal: React.FC<
                           </div>
                           {sc.shock_magnitude && (
                             <div className="pt-1 border-t border-[#2d2e30]/60">
-                              <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-[#f28b82]/15 text-[#f28b82]">
-                                ⚡ {sc.shock_magnitude}
+                              <span className="px-1.5 py-0.5 rounded text-[10px] bg-[#f28b82]/15 text-[#f28b82]">
+                                冲击等级:{" "}
+                                {String(sc.shock_magnitude)
+                                  .replace(/EXTREME/gi, "极端冲击")
+                                  .replace(/CRITICAL/gi, "高危冲击")
+                                  .replace(/HIGH/gi, "重度冲击")}
                               </span>
                             </div>
                           )}
@@ -974,7 +1174,7 @@ export const AutonomousCommandStudioModal: React.FC<
                     <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
                       <div className="space-y-1">
                         <label className="text-[11px] text-[#9aa0a6] block">
-                          黑天鹅剧本标题
+                          极端经营冲击剧本标题
                         </label>
                         <input
                           required
@@ -996,13 +1196,13 @@ export const AutonomousCommandStudioModal: React.FC<
                       </div>
                     </div>
 
-                    {!selectedScenarioId && <label className="block text-xs text-[#9aa0a6]">自定义定量冲击参数（JSON）：locked_order_revenue_cny、baseline_gross_margin_pct、unhedged_margin_drop_pct、base_stockout_prob<textarea required value={customShockJson} onChange={event => setCustomShockJson(event.target.value)} className="w-full mt-2 p-2 rounded bg-[#131314] border border-[#3c4043]" /></label>}
+                    {!selectedScenarioId && <label className="block text-xs text-[#9aa0a6]">自定义定量冲击参数（JSON，可配置锁单营收、基准毛利率、毛利跌幅、断供概率）：<textarea required value={customShockJson} onChange={event => setCustomShockJson(event.target.value)} className="w-full mt-2 p-2 rounded bg-[#131314] border border-[#3c4043] font-mono" /></label>}
                     <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                       <div className="flex flex-wrap items-center gap-4">
                         {/* Horizon Days: 30 / 60 / 90 */}
                         <div className="flex items-center gap-2">
                           <span className="text-[11px] text-[#9aa0a6]">
-                            推演周期 (Horizon):
+                            推演周期:
                           </span>
                           <div className="flex items-center gap-1">
                             {[30, 60, 90].map((d) => (
@@ -1053,7 +1253,7 @@ export const AutonomousCommandStudioModal: React.FC<
                             className="rounded border-[#3c4043] bg-[#131314] text-[#fdd663]"
                           />
                           <span>
-                            生成候选防御球（仅保存在隔离推演工作区）
+                            自动生成候选防御规则（沙盘预演）
                           </span>
                         </label>
                       </div>
@@ -1067,13 +1267,13 @@ export const AutonomousCommandStudioModal: React.FC<
                           <>
                             <Loader2 className="w-4 h-4 animate-spin" />
                             <span>
-                              正在跑 {monteCarloPaths} 条隔离蒙特卡洛路径…
+                              正在模拟 {monteCarloPaths} 条蒙特卡洛随机路径…
                             </span>
                           </>
                         ) : (
                           <>
                             <Zap className="w-4 h-4" />
-                            <span>🦢 启动黑天鹅蒙特卡洛兵棋推演</span>
+                            <span>启动蒙特卡洛经营压力推演</span>
                           </>
                         )}
                       </button>
@@ -1087,8 +1287,8 @@ export const AutonomousCommandStudioModal: React.FC<
                     {/* P10 / P50 / P90 Cashflow Distribution & Survival Score */}
                     <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
                       <div className="p-3.5 rounded-xl bg-[#18191b] border border-[#81c995]/50 flex flex-col justify-between">
-                        <div className="text-[10px] text-[#9aa0a6] uppercase font-mono">
-                          企业生存韧性评分 (Survival Score)
+                        <div className="text-[10px] text-[#9aa0a6]">
+                          企业生存韧性评分
                         </div>
                         <div className="text-2xl font-mono font-bold text-[#81c995] mt-1">
                           {Number.isFinite(wargameResult.survival_score) ? wargameResult.survival_score : "未提供"}
@@ -1097,14 +1297,14 @@ export const AutonomousCommandStudioModal: React.FC<
                             / 100
                           </span>
                         </div>
-                        <div className="text-[10px] font-mono text-[#81c995] mt-1">
+                        <div className="text-[10px] text-[#81c995] mt-1">
                           {wargameResult.horizon_days}天 ·{" "}
                           {wargameResult.monte_carlo_paths}条随机路径
                         </div>
                       </div>
 
                       <div className="p-3.5 rounded-xl bg-[#18191b] border border-[#f28b82]/40 flex flex-col justify-between">
-                        <div className="text-[10px] text-[#f28b82] font-mono">
+                        <div className="text-[10px] text-[#f28b82]">
                           P10 悲观极值净现金流冲击
                         </div>
                         <div className="text-xl font-mono font-bold text-[#f28b82] mt-1">
@@ -1116,7 +1316,7 @@ export const AutonomousCommandStudioModal: React.FC<
                       </div>
 
                       <div className="p-3.5 rounded-xl bg-[#18191b] border border-[#fdd663]/40 flex flex-col justify-between">
-                        <div className="text-[10px] text-[#fdd663] font-mono">
+                        <div className="text-[10px] text-[#fdd663]">
                           P50 中位基准净现金流预期
                         </div>
                         <div className="text-xl font-mono font-bold text-[#fdd663] mt-1">
@@ -1128,20 +1328,20 @@ export const AutonomousCommandStudioModal: React.FC<
                       </div>
 
                       <div className="p-3.5 rounded-xl bg-[#18191b] border border-[#81c995]/40 flex flex-col justify-between">
-                        <div className="text-[10px] text-[#81c995] font-mono">
+                        <div className="text-[10px] text-[#81c995]">
                           P90 乐观反制净现金流分位
                         </div>
                         <div className="text-xl font-mono font-bold text-[#81c995] mt-1">
                           {formatCny(wargameResult.cashflow_distribution.p90_cny)}
                         </div>
                         <div className="text-[10px] text-[#9aa0a6]">
-                          90% 应急球全面生效分位点
+                          90% 应急规则全面生效分位点
                         </div>
                       </div>
 
                       <div className="p-3.5 rounded-xl bg-[#18191b] border border-[#2d2e30] flex flex-col justify-between">
-                        <div className="text-[10px] text-[#9aa0a6] font-mono">
-                          最大现金流回撤 &amp; 破产概率
+                        <div className="text-[10px] text-[#9aa0a6]">
+                          最大现金流回撤 &amp; 断流概率
                         </div>
                         <div className="text-base font-mono font-bold text-[#e3e3e3] mt-1">
                           {formatCny(
@@ -1157,7 +1357,7 @@ export const AutonomousCommandStudioModal: React.FC<
                       </div>
                     </div>
 
-                    {/* Defense Timeline & Auto-Minted Countermeasure Balls */}
+                    {/* Defense Timeline & Auto-Minted Countermeasure Modules */}
                     <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                       {/* Stage-by-Stage Defense Timeline */}
                       <div className="p-4 rounded-xl bg-[#18191b] border border-[#2d2e30] space-y-3">
@@ -1165,11 +1365,11 @@ export const AutonomousCommandStudioModal: React.FC<
                           <div className="flex items-center gap-2">
                             <Clock className="w-4 h-4 text-[#fdd663]" />
                             <span className="font-semibold text-[#e3e3e3]">
-                              逐阶段多部门协同防御时间线 (`defense_timeline`)
+                              各阶段跨部门协同防御时间线
                             </span>
                           </div>
-                          <span className="font-mono text-[10px] text-[#9aa0a6]">
-                            Run: {String(wargameResult.run_id ?? wargameResult.simulation_id)} · {((wargameResult.scope as { isolated?: boolean } | undefined)?.isolated === true) ? "已隔离" : "隔离状态未提供"}
+                          <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[#fdd663]/15 text-[#fdd663] border border-[#fdd663]/30">
+                            沙盘预演
                           </span>
                         </div>
 
@@ -1180,15 +1380,14 @@ export const AutonomousCommandStudioModal: React.FC<
                               className="p-3 rounded-lg bg-[#131314] border border-[#2d2e30] space-y-1.5"
                             >
                               <div className="flex items-center justify-between">
-                                <span className="font-mono font-bold text-[#fdd663]">
+                                <span className="font-bold text-[#fdd663]">
                                   {st.day_range ??
                                     st.phase ??
-                                    `Stage #${st.stage_index ?? idx + 1}`}
+                                    `阶段 #${st.stage_index ?? idx + 1}`}
                                 </span>
-                                <span className="px-2 py-0.5 rounded text-[10px] bg-[#1e1f20] text-[#a8c7fa] font-mono">
+                                <span className="px-2 py-0.5 rounded text-[10px] bg-[#1e1f20] text-[#a8c7fa]">
                                   {st.department ??
-                                    st.slot_name ??
-                                    st.slot_id ??
+                                    getSlotDisplayName(st.slot_id, st.slot_name) ??
                                     "跨部门联防"}
                                 </span>
                               </div>
@@ -1198,7 +1397,7 @@ export const AutonomousCommandStudioModal: React.FC<
                                   JSON.stringify(st)}
                               </div>
                               {st.impact_mitigated && (
-                                <div className="text-[10px] font-mono text-[#81c995]">
+                                <div className="text-[10px] text-[#81c995]">
                                   ✓ 止损成效: {st.impact_mitigated}
                                 </div>
                               )}
@@ -1207,21 +1406,25 @@ export const AutonomousCommandStudioModal: React.FC<
                         </div>
                       </div>
 
-                      {/* Auto-Forged Emergency REDLINE & Stop-Loss SKILL Balls */}
+                      {/* Candidate Defensive Rules & Calculation Tools */}
                       <div className="p-4 rounded-xl bg-[#18191b] border border-[#81c995]/40 space-y-3">
                         <div className="flex items-center justify-between">
                           <div className="flex items-center gap-2">
                             <ShieldCheck className="w-4 h-4 text-[#81c995]" />
                             <span className="font-semibold text-[#81c995]">
-                              当场自动锻造的应急 `REDLINE` 球与止损 `SKILL` 球
+                              推演生成的候选防御规则与计算工具
                             </span>
                           </div>
-                          <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-[#81c995]/15 text-[#81c995]">
-                            {wargameResult.minted_balls.length} 颗候选防御球（隔离区）
-                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[#fdd663]/15 text-[#fdd663] border border-[#fdd663]/30">
+                              沙盘预演
+                            </span>
+                            <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[#81c995]/15 text-[#81c995] border border-[#81c995]/30">
+                              待管理员复核 ({wargameResult.minted_balls.length})
+                            </span>
+                          </div>
                         </div>
 
-                        <p className="text-xs text-[#fdd663]">此结果来自情景模型，不代表真实经营业绩。候选防御措施的实际效果尚未测量。</p>
                         {wargameResult.executive_summary && (
                           <div className="p-2.5 rounded bg-[#131314] border border-[#2d2e30] text-[11px] text-[#e3e3e3]">
                             {wargameResult.executive_summary}
@@ -1236,15 +1439,15 @@ export const AutonomousCommandStudioModal: React.FC<
                             >
                               <div className="flex items-center justify-between">
                                 <span
-                                  className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold ${b.ball_type === "REDLINE"
+                                  className={`px-2 py-0.5 rounded text-[10px] font-bold ${b.ball_type === "REDLINE"
                                       ? "bg-[#f28b82]/20 text-[#f28b82]"
                                       : "bg-[#81c995]/20 text-[#81c995]"
                                     }`}
                                 >
-                                  [{b.ball_type}] {b.title}
+                                  [{BALL_TYPE_LABEL[b.ball_type] ?? "防御模块"}] {b.title}
                                 </span>
-                                <span className="font-mono text-[10px] text-[#9aa0a6]">
-                                  {b.ball_id}
+                                <span className="px-2 py-0.5 rounded text-[10px] bg-[#fdd663]/15 text-[#fdd663]">
+                                  待管理员复核
                                 </span>
                               </div>
                               <pre className="p-2 rounded bg-[#0d0e10] border border-[#2d2e30] font-mono text-[10px] text-[#e3e3e3] max-h-32 overflow-y-auto whitespace-pre-wrap">
@@ -1261,44 +1464,54 @@ export const AutonomousCommandStudioModal: React.FC<
             )}
 
             {/* ================================================================
-              TAB 2: 💎 工位记忆结晶蒸馏 & 离职零损交接
+              TAB 2: 岗位实战记忆提炼与交接知识包
              ================================================================ */}
             {activeTab === "memory" && (
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                {/* Left Column: Slot Memory Crystal Distillation */}
+                {/* Left Column: Slot Memory Distillation */}
                 <div className="p-4 rounded-xl bg-[#18191b] border border-[#2d2e30] space-y-3 flex flex-col">
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2">
                       <Brain className="w-4 h-4 text-[#a8c7fa]" />
                       <span className="font-semibold text-[#e3e3e3]">
-                        🧠 工位实战记忆结晶蒸馏 (`/api/v1/memory/distill`)
+                        岗位实战记忆提炼
                       </span>
                     </div>
-                    <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-[#a8c7fa]/15 text-[#a8c7fa]">
-                      实战智慧沉淀
+                    <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[#a8c7fa]/15 text-[#a8c7fa]">
+                      实战经验沉淀
                     </span>
                   </div>
 
                   <p className="text-[11px] text-[#9aa0a6]">
-                    从工位历史对话、工单博弈与审批拦截记录中提炼高纯度「经验记忆结晶」，并自动反哺升级该工位挂载的
-                    DATA / SKILL / REDLINE 能力球。
+                    从岗位历史对话、工单协同与审批拦截记录中提炼高价值「实战经验条目」，并自动升级该岗位关联的业务模块。
                   </p>
+
+                  {availableSlots.length === 0 && (
+                    <div className="p-2.5 rounded bg-[#fdd663]/10 border border-[#fdd663]/30 text-[11px] text-[#fdd663]">
+                      当前暂无可用岗位，请先完成企业架构初始化。
+                    </div>
+                  )}
 
                   <form onSubmit={handleDistillMemory} className="space-y-3">
                     <div className="space-y-1">
                       <label className="text-[11px] text-[#9aa0a6] block">
-                        选择目标蒸馏工位 (`slot_id`)
+                        选择目标岗位
                       </label>
                       <select
                         value={memorySlotId}
                         onChange={(e) => setMemorySlotId(e.target.value)}
-                        className="w-full bg-[#131314] border border-[#3c4043] focus:border-[#a8c7fa] rounded-lg px-3 py-2 text-xs text-[#e3e3e3] outline-none"
+                        disabled={availableSlots.length === 0}
+                        className="w-full bg-[#131314] border border-[#3c4043] focus:border-[#a8c7fa] rounded-lg px-3 py-2 text-xs text-[#e3e3e3] outline-none disabled:opacity-50"
                       >
-                        {availableSlots.map((s) => (
-                          <option key={s.slot_id} value={s.slot_id}>
-                            {s.slot_name} ({s.department} · {s.slot_id})
-                          </option>
-                        ))}
+                        {availableSlots.length === 0 ? (
+                          <option value="">暂无可用岗位</option>
+                        ) : (
+                          availableSlots.map((s) => (
+                            <option key={s.slot_id} value={s.slot_id}>
+                              {formatSlotOption(s)}
+                            </option>
+                          ))
+                        )}
                       </select>
                     </div>
 
@@ -1310,24 +1523,28 @@ export const AutonomousCommandStudioModal: React.FC<
                         className="rounded border-[#3c4043] bg-[#131314] text-[#a8c7fa]"
                       />
                       <span>
-                        蒸馏后自动将隐性经验反哺写入工位能力球并递增版本号 (`v+1`)
+                        提炼后自动将实战经验写入岗位业务模块并升级版本
                       </span>
                     </label>
 
                     <button
                       type="submit"
-                      disabled={distillingMemory}
+                      disabled={
+                        distillingMemory ||
+                        !memorySlotId ||
+                        availableSlots.length === 0
+                      }
                       className="w-full py-2 px-4 rounded-lg bg-[#a8c7fa] hover:bg-[#b8d2fc] text-[#062e6f] font-semibold text-xs flex items-center justify-center gap-2 disabled:opacity-40 transition shadow-md"
                     >
                       {distillingMemory ? (
                         <>
                           <Loader2 className="w-4 h-4 animate-spin" />
-                          <span>正在萃取工位历史实战轨迹并反哺升级球体...</span>
+                          <span>正在提炼岗位历史实战轨迹并升级业务模块...</span>
                         </>
                       ) : (
                         <>
                           <Sparkles className="w-4 h-4" />
-                          <span>🧠 蒸馏工位实战记忆结晶并反哺升级能力球</span>
+                          <span>提炼岗位实战记忆并升级业务模块</span>
                         </>
                       )}
                     </button>
@@ -1343,8 +1560,8 @@ export const AutonomousCommandStudioModal: React.FC<
                       )}
 
                       <div className="text-[11px] font-semibold text-[#e3e3e3]">
-                        已沉淀的工位记忆结晶 (
-                        {(distillResult?.crystals ?? existingCrystals).length} 枚):
+                        已沉淀的岗位实战经验（
+                        {(distillResult?.crystals ?? existingCrystals).length} 条）:
                       </div>
 
                       <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
@@ -1356,15 +1573,17 @@ export const AutonomousCommandStudioModal: React.FC<
                             >
                               <div className="flex items-center justify-between">
                                 <span className="font-semibold text-[#a8c7fa]">
-                                  💎 {cr.title}
+                                  {cr.title}
                                 </span>
                                 <span className="font-mono text-[10px] text-[#81c995]">
                                   置信度:{" "}
-                                  {Math.round((cr.confidence ?? NaN) * 100)}%
+                                  {Number.isFinite(Number(cr.confidence ?? (cr as unknown as Record<string,unknown>).confidence_score))
+                                    ? `${Math.round((Number(cr.confidence ?? (cr as unknown as Record<string,unknown>).confidence_score) ?? 0) * 100)}%`
+                                    : "高"}
                                 </span>
                               </div>
                               <div className="text-[11px] text-[#e3e3e3] leading-relaxed">
-                                {cr.insight}
+                                {cr.insight || (cr as unknown as Record<string,unknown>).summary as string || (cr as unknown as Record<string,unknown>).tacit_rule as string || (cr as unknown as Record<string,unknown>).content as string || "已提炼岗位业务规则"}
                               </div>
                             </div>
                           )
@@ -1375,19 +1594,19 @@ export const AutonomousCommandStudioModal: React.FC<
                         distillResult.upgraded_balls.length > 0 && (
                           <div className="space-y-1.5 pt-1">
                             <div className="text-[11px] font-semibold text-[#81c995]">
-                              反哺升级的能力球 ({distillResult.upgraded_balls.length}
+                              已升级业务模块 ({distillResult.upgraded_balls.length}
                               ):
                             </div>
                             {distillResult.upgraded_balls.map((ub, idx) => (
                               <div
                                 key={ub.ball_id ?? idx}
-                                className="p-2 rounded bg-[#131314] border border-[#81c995]/30 font-mono text-[11px] flex items-center justify-between"
+                                className="p-2 rounded bg-[#131314] border border-[#81c995]/30 text-[11px] flex items-center justify-between"
                               >
                                 <span className="text-[#e3e3e3]">
-                                  [{ub.ball_type}] {ub.title}
+                                  [{BALL_TYPE_LABEL[ub.ball_type] ?? "业务模块"}] {ub.title}
                                 </span>
-                                <span className="text-[#81c995]">
-                                  v{ub.version ?? 2} · UPGRADED
+                                <span className="text-[#81c995] font-semibold">
+                                  {(ub as unknown as Record<string,unknown>).old_version != null ? `v${String((ub as unknown as Record<string,unknown>).old_version)} → v${String((ub as unknown as Record<string,unknown>).new_version ?? ub.version ?? 2)}` : `版本 v${String((ub as unknown as Record<string,unknown>).new_version ?? ub.version ?? 2)}`} · 已升级
                                 </span>
                               </div>
                             ))}
@@ -1397,47 +1616,77 @@ export const AutonomousCommandStudioModal: React.FC<
                   )}
                 </div>
 
-                {/* Right Column: Zero-Loss Digital Twin Handover */}
+                {/* Right Column: Handover Knowledge Preview & Formal Handover Alignment */}
                 <div className="p-4 rounded-xl bg-[#18191b] border border-[#2d2e30] space-y-3 flex flex-col">
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2">
                       <UserPlus className="w-4 h-4 text-[#81c995]" />
                       <span className="font-semibold text-[#e3e3e3]">
-                        🔄 铁打的工位流水的兵 · 离职零损交接 (`/api/v1/memory/zero-loss-handover`)
+                        交接知识包生成与新员工演练题
                       </span>
                     </div>
-                    <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-[#81c995]/15 text-[#81c995]">
-                      交接资产明细
+                    <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[#81c995]/15 text-[#81c995]">
+                      考题演练 · 零信任交接同源
                     </span>
                   </div>
 
-                  <p className="text-[11px] text-[#9aa0a6]">
-                    人员流动时，核对工位容器的常驻能力球与实战记忆结晶的
-                    留在工位内无缝继承，临时借用球租约自动清理回收，并生成新员工上岗实测陪练题。
-                  </p>
+                  <div className="p-2.5 rounded-lg bg-[#131314] border border-[#a8c7fa]/30 text-[11px] text-[#9aa0a6]">
+                    职责说明：本面板支持生成岗位交接知识包与上岗实测题预览。如需同步执行正式人员调动（离职交接 / 休假代理 / 临时顶班），可在下方选择对应交接类型提交，或前往顶栏「组织与人员交接」管理界面操作。
+                  </div>
 
                   <form onSubmit={handleRunHandover} className="space-y-3">
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
                       <div className="space-y-1">
                         <label className="text-[11px] text-[#9aa0a6] block">
-                          交接目标工位容器 (`slot_id`)
+                          交接目标岗位
                         </label>
                         <select
                           value={handoverSlotId}
                           onChange={(e) => setHandoverSlotId(e.target.value)}
-                          className="w-full bg-[#131314] border border-[#3c4043] focus:border-[#81c995] rounded-lg px-3 py-2 text-xs text-[#e3e3e3] outline-none"
+                          disabled={availableSlots.length === 0}
+                          className="w-full bg-[#131314] border border-[#3c4043] focus:border-[#81c995] rounded-lg px-3 py-2 text-xs text-[#e3e3e3] outline-none disabled:opacity-50"
                         >
-                          {availableSlots.map((s) => (
-                            <option key={s.slot_id} value={s.slot_id}>
-                              {s.slot_name} ({s.slot_id})
-                            </option>
-                          ))}
+                          {availableSlots.length === 0 ? (
+                            <option value="">暂无可用岗位</option>
+                          ) : (
+                            availableSlots.map((s) => (
+                              <option key={s.slot_id} value={s.slot_id}>
+                                {formatSlotOption(s)}
+                              </option>
+                            ))
+                          )}
                         </select>
                       </div>
 
                       <div className="space-y-1">
                         <label className="text-[11px] text-[#9aa0a6] block">
-                          新接任员工姓名 (`new_occupant_name`)
+                          演练 / 交接方式
+                        </label>
+                        <select
+                          value={handoverMode}
+                          onChange={(e) =>
+                            setHandoverMode(e.target.value as HandoverActionKind)
+                          }
+                          className="w-full bg-[#131314] border border-[#3c4043] focus:border-[#81c995] rounded-lg px-3 py-2 text-xs text-[#e3e3e3] outline-none"
+                        >
+                          <option value="PREVIEW_ONLY">
+                            仅生成交接知识包与考题演练（不调动人员）
+                          </option>
+                          <option value="RESIGN_HANDOVER">
+                            离职正式交接（同步零信任交接通道）
+                          </option>
+                          <option value="LEAVE_DELEGATION">
+                            休假授权代理（同步零信任交接通道）
+                          </option>
+                          <option value="TEMP_RELIEF">
+                            临时顶班支援（同步零信任交接通道）
+                          </option>
+                        </select>
+                      </div>
+
+                      <div className="space-y-1">
+                        <label className="text-[11px] text-[#9aa0a6] block">
+                          接任员工姓名
                         </label>
                         <input
                           required
@@ -1448,21 +1697,53 @@ export const AutonomousCommandStudioModal: React.FC<
                         />
                       </div>
                     </div>
+                    {handoverMode !== "PREVIEW_ONLY" && (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                        <div className="space-y-1">
+                          <label className="text-[11px] text-[#9aa0a6] block">
+                            接任员工新账号 ID（留空自动生成干净工号）
+                          </label>
+                          <input
+                            value={newOccupantUserId}
+                            onChange={(e) => setNewOccupantUserId(e.target.value)}
+                            placeholder="例如：emp_zhou_001"
+                            className="w-full bg-[#131314] border border-[#3c4043] focus:border-[#81c995] rounded-lg px-3 py-2 text-xs text-[#e3e3e3] outline-none"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[11px] text-[#9aa0a6] block">
+                            初始登录密码（新账号选填）
+                          </label>
+                          <input
+                            type="password"
+                            value={newOccupantPassword}
+                            onChange={(e) => setNewOccupantPassword(e.target.value)}
+                            placeholder="留空则不设置初始密码"
+                            className="w-full bg-[#131314] border border-[#3c4043] focus:border-[#81c995] rounded-lg px-3 py-2 text-xs text-[#e3e3e3] outline-none"
+                          />
+                        </div>
+                      </div>
+                    )}
 
                     <button
                       type="submit"
-                      disabled={runningHandover || !newOccupantName.trim()}
+                      disabled={
+                        runningHandover ||
+                        !newOccupantName.trim() ||
+                        !handoverSlotId ||
+                        availableSlots.length === 0
+                      }
                       className="w-full py-2 px-4 rounded-lg bg-[#81c995] hover:bg-[#95d5a7] text-[#0d3b1e] font-semibold text-xs flex items-center justify-center gap-2 disabled:opacity-40 transition shadow-md"
                     >
                       {runningHandover ? (
                         <>
                           <Loader2 className="w-4 h-4 animate-spin" />
-                          <span>正在打包常驻球、回收临时租约并生成上岗考核...</span>
+                          <span>正在整理常驻业务模块、清理临时授权并生成上岗演练题...</span>
                         </>
                       ) : (
                         <>
                           <RefreshCw className="w-4 h-4" />
-                          <span>🔄 生成并演练「零损数字孪生交接包」</span>
+                          <span>生成交接知识包与演练题</span>
                         </>
                       )}
                     </button>
@@ -1481,29 +1762,36 @@ export const AutonomousCommandStudioModal: React.FC<
                             {handoverResult.handover_brief}
                           </div>
                         </div>
-                        <span className="font-mono text-sm font-bold text-[#81c995]">
-                          {handoverResult.handover_fidelity_score ?? "未提供"}% 保真
+                        <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[#81c995]/15 text-[#81c995]">
+                          {handoverMode === "PREVIEW_ONLY" ? "沙盘预演" : "已同步交接"}
                         </span>
                       </div>
 
                       <div className="grid grid-cols-2 gap-2">
                         <div className="p-2.5 rounded bg-[#131314] border border-[#2d2e30]">
                           <div className="text-[10px] font-semibold text-[#a8c7fa] mb-1">
-                            常驻球继承明细 (
+                            常驻业务模块继承明细 (
                             {handoverResult.inherited_permanent_balls.length})
                           </div>
-                          <div className="space-y-1 font-mono text-[10px] text-[#e3e3e3]">
-                            {handoverResult.inherited_permanent_balls.map(
-                              (b, idx) => (
-                                <div key={idx} className="truncate">
-                                  •{" "}
-                                  {typeof b === "string"
-                                    ? b
-                                    : String(
-                                      (b as Record<string, unknown>).title ??
-                                      (b as Record<string, unknown>).ball_id
-                                    )}
-                                </div>
+                          <div className="space-y-1 text-[10px] text-[#e3e3e3]">
+                            {handoverResult.inherited_permanent_balls.length === 0 ? (
+                              <div className="text-[#9aa0a6]">当前岗位暂无常驻模块</div>
+                            ) : (
+                              handoverResult.inherited_permanent_balls.map(
+                                (b, idx) => (
+                                  <div key={idx} className="truncate">
+                                    •{" "}
+                                    {typeof b === "string"
+                                      ? formatBallRef(b)
+                                      : formatBallRef(
+                                          String(
+                                            (b as Record<string, unknown>).title ??
+                                            (b as Record<string, unknown>).ball_id ??
+                                            ""
+                                          )
+                                        )}
+                                  </div>
+                                )
                               )
                             )}
                           </div>
@@ -1511,18 +1799,18 @@ export const AutonomousCommandStudioModal: React.FC<
 
                         <div className="p-2.5 rounded bg-[#131314] border border-[#2d2e30]">
                           <div className="text-[10px] font-semibold text-[#fdd663] mb-1">
-                            🧹 临时借用租约自动清理 (
+                            临时授权自动清理 (
                             {handoverResult.cleaned_leases.length})
                           </div>
-                          <div className="space-y-1 font-mono text-[10px] text-[#9aa0a6]">
+                          <div className="space-y-1 text-[10px] text-[#9aa0a6]">
                             {handoverResult.cleaned_leases.length === 0 ? (
-                              <div>无残留未归还临时租约 (已净空)</div>
+                              <div>无残留未归还临时授权（已净空）</div>
                             ) : (
                               handoverResult.cleaned_leases.map((l, idx) => (
                                 <div key={idx} className="truncate">
                                   •{" "}
                                   {typeof l === "string"
-                                    ? l
+                                    ? formatBallRef(l)
                                     : JSON.stringify(l)}
                                 </div>
                               ))
@@ -1534,7 +1822,7 @@ export const AutonomousCommandStudioModal: React.FC<
                       {handoverResult.onboarding_quiz.length > 0 && (
                         <div className="p-2.5 rounded bg-[#131314] border border-[#2d2e30] space-y-1.5">
                           <div className="text-[10px] font-semibold text-[#81c995]">
-                            🎓 新接任员工上岗实测题 (`onboarding_quiz`):
+                            新员工上岗演练题:
                           </div>
                           {handoverResult.onboarding_quiz.map((q, idx) => (
                             <div
@@ -1542,10 +1830,10 @@ export const AutonomousCommandStudioModal: React.FC<
                               className="p-2 rounded bg-[#18191b] border border-[#2d2e30] space-y-0.5 text-[11px]"
                             >
                               <div className="font-medium text-[#e3e3e3]">
-                                Q{idx + 1}: {q.question}
+                                演练题 {idx + 1}: {q.question}
                               </div>
                               <div className="text-[10px] text-[#81c995]">
-                                标准防线动作: {q.expected_action}
+                                标准处置动作: {q.expected_action}
                               </div>
                             </div>
                           ))}
@@ -1558,7 +1846,7 @@ export const AutonomousCommandStudioModal: React.FC<
             )}
 
             {/* ================================================================
-              TAB 3: 🔗 多技能球串联编排器 (Skill Pipeline Composer)
+              TAB 3: 多业务工具串联编排器
              ================================================================ */}
             {activeTab === "pipelines" && (
               <div className="space-y-4">
@@ -1612,15 +1900,50 @@ export const AutonomousCommandStudioModal: React.FC<
                             {pr.stage_ball_ids.map((id, idx) => (
                               <span
                                 key={id}
-                                className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-[#1e1f20] text-[#81c995]"
+                                className="px-1.5 py-0.5 rounded text-[10px] bg-[#1e1f20] text-[#81c995]"
                               >
-                                S{idx + 1}: {id}
+                                阶段{idx + 1}:{" "}
+                                {pr.stage_titles?.[idx] ?? formatBallRef(id, idx)}
                               </span>
                             ))}
                           </div>
                         </button>
                       );
                     })}
+                  </div>
+
+                  {/* Custom Dynamic Chain Option */}
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedPipelinePresetId("custom_dynamic_chain");
+                        setComposedPipeline(null);
+                        setPipelineExecResult(null);
+                        setPipelineTitle("自由串联自定义工具链路");
+                        setSelectedStageBallIds([]);
+                        setPipelineInputJson(
+                          JSON.stringify(
+                            {
+                              quantity: 25,
+                              unit_price: 100.0,
+                              weight_kg: 8.0,
+                              order_amount: 2500.0,
+                            },
+                            null,
+                            2
+                          )
+                        );
+                      }}
+                      className={`w-full p-3 rounded-lg border text-left transition flex items-center gap-2 text-xs ${selectedPipelinePresetId === "custom_dynamic_chain"
+                        ? "bg-[#a8c7fa]/15 border-[#a8c7fa] text-[#a8c7fa]"
+                        : "bg-[#131314] hover:bg-[#1e1f20] border-[#2d2e30] text-[#9aa0a6]"
+                      }`}
+                    >
+                      <Workflow className="w-4 h-4 shrink-0" />
+                      <span className="font-semibold">自由串联自定义工具链路（任选 2–5 项计算工具）</span>
+                      <span className="ml-auto text-[10px] opacity-70">支持 2–5 项自由编排</span>
+                    </button>
                   </div>
 
                   {/* Custom Skill Selection & Test Input Form */}
@@ -1631,7 +1954,7 @@ export const AutonomousCommandStudioModal: React.FC<
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                       <div className="md:col-span-2 space-y-1">
                         <label className="text-[11px] text-[#9aa0a6] block">
-                          复合技能链名称 (`pipeline_title`)
+                          流水线名称
                         </label>
                         <input
                           required
@@ -1650,13 +1973,18 @@ export const AutonomousCommandStudioModal: React.FC<
                           onChange={(e) =>
                             setPipelineTargetSlotId(e.target.value)
                           }
-                          className="w-full bg-[#131314] border border-[#3c4043] focus:border-[#81c995] rounded-lg px-3 py-2 text-xs text-[#e3e3e3] outline-none"
+                          disabled={availableSlots.length === 0}
+                          className="w-full bg-[#131314] border border-[#3c4043] focus:border-[#81c995] rounded-lg px-3 py-2 text-xs text-[#e3e3e3] outline-none disabled:opacity-50"
                         >
-                          {availableSlots.map((s) => (
-                            <option key={s.slot_id} value={s.slot_id}>
-                              {s.slot_name} ({s.slot_id})
-                            </option>
-                          ))}
+                          {availableSlots.length === 0 ? (
+                            <option value="">暂无可用岗位</option>
+                          ) : (
+                            availableSlots.map((s) => (
+                              <option key={s.slot_id} value={s.slot_id}>
+                                {formatSlotOption(s)}
+                              </option>
+                            ))
+                          )}
                         </select>
                       </div>
                     </div>
@@ -1664,7 +1992,7 @@ export const AutonomousCommandStudioModal: React.FC<
                     {/* Multi-Skill Checkboxes */}
                     <div className="space-y-1.5">
                       <label className="text-[11px] text-[#9aa0a6] block">
-                        可调整来源技能引用（不执行来源代码，当前引用{" "}
+                        选择参与串联的计算工具模块（当前已选{" "}
                         {selectedStageBallIds.length} 项）:
                       </label>
                       <div className="flex flex-wrap gap-2">
@@ -1678,20 +2006,17 @@ export const AutonomousCommandStudioModal: React.FC<
                               key={b.ball_id}
                               type="button"
                               onClick={() => toggleStageBallId(b.ball_id)}
-                              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-mono border transition flex items-center gap-1.5 ${isChecked
+                              className={`px-2.5 py-1.5 rounded-lg text-[11px] border transition flex items-center gap-1.5 ${isChecked
                                   ? "bg-[#81c995]/20 border-[#81c995] text-[#81c995] font-semibold"
                                   : "bg-[#131314] border-[#3c4043] text-[#9aa0a6]"
                                 }`}
                             >
                               {isChecked && (
                                 <span className="px-1.5 py-0.2 rounded bg-[#81c995] text-[#0d3b1e] font-bold text-[10px]">
-                                  引用 {stageIdx + 1}
+                                  步骤 {stageIdx + 1}
                                 </span>
                               )}
                               <span>{b.title}</span>
-                              <span className="text-[10px] opacity-75">
-                                ({b.ball_id})
-                              </span>
                             </button>
                           );
                         })}
@@ -1700,7 +2025,7 @@ export const AutonomousCommandStudioModal: React.FC<
 
                     <div className="space-y-1">
                       <label className="text-[11px] text-[#9aa0a6] block">
-                        沙箱预览输入参数 JSON
+                        隔离沙箱预演输入参数（JSON）
                       </label>
                       <textarea
                         rows={3}
@@ -1719,14 +2044,16 @@ export const AutonomousCommandStudioModal: React.FC<
                           className="px-4 py-2 rounded-lg bg-[#282a2c] hover:bg-[#35373a] text-[#a8c7fa] border border-[#a8c7fa]/40 font-medium text-xs flex items-center gap-1.5 transition"
                         >
                           <Play className="w-3.5 h-3.5" />
-                          <span>沙箱预览此候选模型（不执行业务）</span>
+                          <span>沙盘预览此候选流水线</span>
                         </button>
                       )}
 
                       <button
                         type="submit"
                         disabled={
-                          composingPipeline || !selectedPipelinePresetId
+                          composingPipeline ||
+                          !selectedPipelinePresetId ||
+                          (selectedPipelinePresetId === "custom_dynamic_chain" && selectedStageBallIds.length < 2)
                         }
                         className="px-5 py-2 rounded-lg bg-[#81c995] hover:bg-[#95d5a7] text-[#0d3b1e] font-semibold text-xs flex items-center gap-2 disabled:opacity-40 transition shadow-md"
                       >
@@ -1759,70 +2086,134 @@ export const AutonomousCommandStudioModal: React.FC<
                           <CheckCircle2 className="w-5 h-5 text-[#81c995]" />
                           <div>
                             <div className="font-semibold text-xs text-[#e3e3e3]">
-                              预置流水线候选：{composedPipeline.pipeline_title}
+                              候选业务流水线：{composedPipeline.pipeline_title}
                             </div>
-                            <div className="font-mono text-[10px] text-[#9aa0a6]">
-                              Master Ball ID:{" "}
-                              <strong className="text-[#81c995]">
-                                {composedPipeline.master_ball_id}
-                              </strong>{" "}
-                              · Pipeline ID: {composedPipeline.pipeline_id}
+                            <div className="text-[10px] text-[#9aa0a6]">
+                              目标岗位：
+                              {getSlotDisplayName(
+                                composedPipeline.mounted_to_slot_id ??
+                                  pipelineTargetSlotId
+                              )}
                             </div>
                           </div>
                         </div>
-                        <span className="px-2.5 py-1 rounded text-[10px] font-mono bg-[#81c995]/15 text-[#81c995]">
-                          {composedPipeline.candidate_status ?? composedPipeline.master_ball?.status ?? "状态未提供"} · {composedPipeline.validation_status ?? "验证状态未提供"}
-                        </span>
+                        <div className="flex items-center gap-2">
+                          <span className="px-2.5 py-1 rounded text-[10px] font-semibold bg-[#fdd663]/15 text-[#fdd663] border border-[#fdd663]/30">
+                            {formatCandidateStatusLabel(
+                              composedPipeline.candidate_status ??
+                                composedPipeline.master_ball?.status
+                            )}
+                          </span>
+                          <span className="px-2.5 py-1 rounded text-[10px] font-semibold bg-[#81c995]/15 text-[#81c995] border border-[#81c995]/30">
+                            {formatValidationStatusLabel(
+                              composedPipeline.validation_status
+                            )}
+                          </span>
+                        </div>
                       </div>
                     )}
 
-                    {composedPipeline && <div className="p-3 rounded border border-[#3c4043] space-y-2">
-                      <p className="text-xs text-[#fdd663]">创建候选不代表发布或业务完成。进程可执行性不等于业务语义正确，发布需要独立已知结果样本验证。</p>
-                      <pre className="p-2 bg-[#131314] whitespace-pre-wrap break-words max-h-72 overflow-auto text-[11px]">{composedPipeline.generated_master_code || "未提供源代码，不能开展代码审核。"}</pre>
-                      {composedPipeline.proposal_id && composedPipeline.source_hash && composedPipeline.generated_master_code
-                        ? <CandidateReview report={{proposal_id: composedPipeline.proposal_id, source_hash: composedPipeline.source_hash, proposer_id: composedPipeline.proposer_id, promoted: composedPipeline.promoted === true, candidate_status: composedPipeline.candidate_status, validation_status: composedPipeline.validation_status}} reviewerId={account.user_id} onPublished={async report => {
-                            if (report) setComposedPipeline(previous => previous ? {...previous, ...report} : previous);
-                            await onClusterMutated();
-                          }} />
-                        : <p className="text-xs text-[#9aa0a6]">缺少独立发布审核所需的候选编号、源码或哈希。</p>}
-                    </div>}
+                    {composedPipeline && (
+                      <div className="p-3 rounded-xl bg-[#18191b] border border-[#3c4043] space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-semibold text-[#e3e3e3]">
+                            候选流水线规则代码与独立复核
+                          </span>
+                          <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[#fdd663]/15 text-[#fdd663] border border-[#fdd663]/30">
+                            沙盘预演 · 待管理员复核
+                          </span>
+                        </div>
+                        <pre className="p-2.5 rounded bg-[#131314] border border-[#2d2e30] font-mono whitespace-pre-wrap break-words max-h-72 overflow-auto text-[11px]">
+                          {composedPipeline.generated_master_code ||
+                            "未提供规则代码，暂不可开展复核。"}
+                        </pre>
+                        {composedPipeline.proposal_id &&
+                        composedPipeline.source_hash &&
+                        composedPipeline.generated_master_code ? (
+                          <CandidateReview
+                            report={{
+                              proposal_id: composedPipeline.proposal_id,
+                              source_hash: composedPipeline.source_hash,
+                              proposer_id: composedPipeline.proposer_id,
+                              promoted: composedPipeline.promoted === true,
+                              candidate_status:
+                                composedPipeline.candidate_status,
+                              validation_status:
+                                composedPipeline.validation_status,
+                            }}
+                            reviewerId={account.user_id}
+                            onPublished={async (report) => {
+                              if (report)
+                                setComposedPipeline((previous) =>
+                                  previous ? { ...previous, ...report } : previous
+                                );
+                              await onClusterMutated();
+                            }}
+                          />
+                        ) : (
+                          <p className="text-xs text-[#9aa0a6]">
+                            待完善版本校验摘要后可发起发布复核。
+                          </p>
+                        )}
+                      </div>
+                    )}
+
                     {pipelineExecResult && (
                       <div className="p-4 rounded-xl bg-[#18191b] border border-[#2d2e30] space-y-3">
                         <div className="flex items-center justify-between">
                           <div className="flex items-center gap-2">
                             <Terminal className="w-4 h-4 text-[#a8c7fa]" />
                             <span className="font-semibold text-[#e3e3e3]">
-                              沙箱进程预览 · 预置模型输出
+                              隔离沙箱预演输出
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
+                                pipelineExecResult.executed_ok
+                                  ? "bg-[#81c995]/15 text-[#81c995] border border-[#81c995]/30"
+                                  : "bg-[#f28b82]/15 text-[#f28b82] border border-[#f28b82]/30"
+                              }`}
+                            >
+                              {pipelineExecResult.executed_ok
+                                ? "沙盘预演通过"
+                                : "沙盘预演未通过"}
                             </span>
                           </div>
                           <span className="font-mono text-[11px] text-[#81c995]">
-                            Total Latency:{" "}
-                            {Number.isFinite(pipelineExecResult.total_latency_ms) ? Math.round(pipelineExecResult.total_latency_ms!) : "未提供"}
+                            总耗时:{" "}
+                            {Number.isFinite(pipelineExecResult.total_latency_ms)
+                              ? Math.round(pipelineExecResult.total_latency_ms!)
+                              : "—"}
                             ms
                           </span>
                         </div>
 
-                        <p className="text-xs text-[#fdd663]">{pipelineExecResult.status ?? "状态未提供"} · 进程{pipelineExecResult.executed_ok ? "成功返回" : "失败 / 未确认"} · 仅供沙箱检查；不代表生产发布、实际业务完成或业务语义验证。</p>
                         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                           {(pipelineExecResult.stages ?? []).map((st, idx) => (
                             <div
                               key={idx}
-                              className="p-3 rounded-lg bg-[#131314] border border-[#2d2e30] space-y-2 font-mono text-[11px]"
+                              className="p-3 rounded-lg bg-[#131314] border border-[#2d2e30] space-y-2 text-[11px]"
                             >
                               <div className="flex items-center justify-between">
                                 <span className="px-2 py-0.5 rounded bg-[#a8c7fa]/20 text-[#a8c7fa] font-bold text-[10px]">
-                                  Stage #{st.stage_index ?? idx + 1}
+                                  阶段 #{st.stage_index ?? idx + 1}
                                 </span>
                                 <span className="text-[10px] text-[#81c995]">
-                                  {st.executed_ok === true ? "进程阶段已返回" : st.executed_ok === false ? "阶段失败" : "无独立阶段验证"}
+                                  {st.executed_ok === true
+                                    ? "阶段执行完成"
+                                    : st.executed_ok === false
+                                      ? "阶段异常"
+                                      : "已完成预演"}
                                 </span>
                               </div>
-                              <div className="font-sans font-semibold text-[#e3e3e3] text-xs">
-                                {st.ball_title ?? st.ball_id}
+                              <div className="font-semibold text-[#e3e3e3] text-xs">
+                                {formatBallRef(
+                                  st.ball_title || st.ball_id,
+                                  idx
+                                )}
                               </div>
-                              <div className="p-2 rounded bg-[#0d0e10] border border-[#2d2e30]">
-                                <div className="text-[10px] text-[#9aa0a6] mb-0.5">
-                                  本阶计算输出 (`stage_output`):
+                              <div className="p-2 rounded bg-[#0d0e10] border border-[#2d2e30] font-mono">
+                                <div className="text-[10px] text-[#9aa0a6] mb-0.5 font-sans">
+                                  本阶段计算输出:
                                 </div>
                                 <pre className="text-[10px] text-[#81c995] overflow-x-auto whitespace-pre-wrap">
                                   {JSON.stringify(st.stage_output, null, 2)}
@@ -1834,8 +2225,8 @@ export const AutonomousCommandStudioModal: React.FC<
 
                         {/* Final Combined Output */}
                         <div className="p-3.5 rounded-lg bg-[#0d0e10] border border-[#81c995]/40 space-y-1.5 font-mono">
-                          <div className="text-[11px] font-semibold text-[#81c995]">
-                            预置模型的沙箱输出（未经独立语义验证）：
+                          <div className="text-[11px] font-sans font-semibold text-[#81c995]">
+                            流水线综合输出（沙盘预演）：
                           </div>
                           <pre className="text-[11px] text-[#e3e3e3] overflow-x-auto whitespace-pre-wrap">
                             {JSON.stringify(

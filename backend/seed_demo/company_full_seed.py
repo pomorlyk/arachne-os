@@ -62,6 +62,7 @@ async def seed_full_company_expansion(
             sensitivity_level=2,
             owner_slot_ids=["SLOT_WMS_01", "SLOT_LOGISTICS_01", "SLOT_FOLLOWUP_01", "SLOT_FOLLOWUP_02"],
             content="大客户订单确认税号与收货仓后，自动锁定对应批次序列号并生成干线物流预约单。",
+            executable_code_path="skill_ball_wms_wave_lock.py",
         ),
         CapabilityBall(
             ball_id="BALL_SKILL_QA_AQL_INSPECT",
@@ -71,6 +72,7 @@ async def seed_full_company_expansion(
             sensitivity_level=2,
             owner_slot_ids=["SLOT_QA_01", "SLOT_PROCURE_01", "SLOT_WMS_01"],
             content="大宗出库前执行气密性与升降电机 5000 次疲劳抽检，合格率 100% 方可签发质检放行码。",
+            executable_code_path="skill_ball_qa_aql_inspect.py",
         ),
         CapabilityBall(
             ball_id="BALL_AUTH_WMS_DISPATCH",
@@ -119,6 +121,7 @@ async def seed_full_company_expansion(
         UnitSlot(
             slot_id="SLOT_FOLLOWUP_02",
             slot_name="华南大客户跟单二号位",
+            department="商务跟单部",
             ball_ids=[
                 "BALL_DATA_CATALOG_2026",
                 "BALL_DATA_BULK_DISCOUNT_MATRIX",
@@ -134,6 +137,7 @@ async def seed_full_company_expansion(
         UnitSlot(
             slot_id="SLOT_WMS_01",
             slot_name="张江智能仓调度中心岗",
+            department="智能仓储物流部",
             ball_ids=[
                 "BALL_DATA_CATALOG_2026",
                 "BALL_DATA_WMS_SAFETY_STOCK",
@@ -149,6 +153,7 @@ async def seed_full_company_expansion(
         UnitSlot(
             slot_id="SLOT_LOGISTICS_01",
             slot_name="干线物流与履约追踪岗",
+            department="智能仓储物流部",
             ball_ids=[
                 "BALL_DATA_SHIPPING_RULE_DOC",
                 "BALL_SKILL_WMS_WAVE_LOCK",
@@ -163,6 +168,7 @@ async def seed_full_company_expansion(
         UnitSlot(
             slot_id="SLOT_PROCURE_01",
             slot_name="产研供应链核心采购岗",
+            department="产研供应链采购部",
             ball_ids=[
                 "BALL_DATA_WMS_SAFETY_STOCK",
                 "BALL_SKILL_QA_AQL_INSPECT",
@@ -177,6 +183,7 @@ async def seed_full_company_expansion(
         UnitSlot(
             slot_id="SLOT_QA_01",
             slot_name="质量工程 AQL 放行岗",
+            department="产研供应链采购部",
             ball_ids=["BALL_SKILL_QA_AQL_INSPECT"],
             occupant_type="HUMAN",
             occupant_id="qa_chen",
@@ -187,6 +194,7 @@ async def seed_full_company_expansion(
         UnitSlot(
             slot_id="SLOT_LEGAL_BOX",
             slot_name="法务合规合同会签黑盒岗",
+            department="财税法务双黑盒部",
             ball_ids=["BALL_REDLINE_LEGAL_INDEMNITY"],
             occupant_type="HUMAN",
             occupant_id="leg_liu",
@@ -197,6 +205,7 @@ async def seed_full_company_expansion(
         UnitSlot(
             slot_id="SLOT_HR_EVO",
             slot_name="组织进化与算力HRBP岗",
+            department="经营管理与进化部",
             ball_ids=["BALL_DATA_CATALOG_2026", "BALL_REDLINE_PII_COMPLIANCE"],
             occupant_type="HUMAN",
             occupant_id="hr_su",
