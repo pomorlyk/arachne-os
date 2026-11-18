@@ -42,6 +42,20 @@ async def runtime(tmp_path):
     await hot.close()
 
 
+async def _publish_freight_candidate(arena, report):
+    publication = await arena.publish_candidate(
+        report.proposal_id,
+        "boss_lin",
+        approved_source_hash=report.source_hash,
+        independent_samples=[
+            {"input_payload": {"weight_kg": 2.5, "order_amount": 101}, "expected_output": 10},
+            {"input_payload": {"weight_kg": 5.5, "order_amount": 499.99}, "expected_output": 22},
+            {"input_payload": {"weight_kg": 8.5, "order_amount": 500.01}, "expected_output": 0},
+        ],
+    )
+    assert publication["status"] == "ACTIVE"
+
+
 @pytest.mark.asyncio
 async def test_dag_tool_failure(runtime, monkeypatch):
     engine = DAGMissionEngine(runtime)
@@ -127,7 +141,17 @@ async def test_synthetic_candidate_and_historical_freight(runtime):
         "emp_chen", "运费规则：首重3公斤10元，每公斤续重4元，满500元免运费"
     )
     assert freight.benchmark_source == "VAULT_HISTORICAL"
-    assert freight.promoted
+    assert freight.match_rate == 1.0
+    assert not freight.promoted
+    assert freight.candidate_status == "CANDIDATE"
+    assert not freight.evidence_provenance["independent_business_validation"]
+    assert freight.publication_decision["missing"] == ["review"]
+    assert freight.minted_ball_id not in runtime.containers.get_effective_ball_ids(
+        "SLOT_FOLLOWUP_01"
+    )
+    evaluation = runtime.vault.read_records()[-1]
+    assert evaluation.event_kind == "ARENA_EVALUATED"
+    assert evaluation.payload["publication_decision"] == freight.publication_decision
 
 
 @pytest.mark.asyncio
@@ -169,6 +193,7 @@ async def test_candidate_publication_needs_independent_review_and_correct_busine
         independent_samples=[{**b, "expected_output": -1} for b in samples],
     )
     assert rejected["status"] == "VALIDATION_FAILED"
+    assert rejected["publication_decision"]["missing"] == ["review"]
     assert runtime.particles.get_ball(report.minted_ball_id).status == "CANDIDATE"
     accepted = await arena.publish_candidate(
         report.proposal_id,
@@ -178,6 +203,20 @@ async def test_candidate_publication_needs_independent_review_and_correct_busine
     )
     assert accepted["status"] == "ACTIVE"
     assert accepted["validation"]["source"] == "INDEPENDENT_MANAGEMENT_REVIEW"
+    decision = accepted["publication_decision"]
+    assert decision["kind"] == "rule_publication"
+    assert decision["accepted"] is True
+    assert decision["subject_id"] == report.minted_ball_id
+    assert decision["version"] == str(accepted["mounted_ball"]["version"])
+    assert decision["evidence"]["artifact"] == f"sha256:{report.source_hash}"
+    assert set(decision["evidence"]) == {"source", "review", "artifact"}
+    assert decision == accepted["report"]["publication_decision"]
+    review = next(
+        row for row in reversed(runtime.vault.read_records())
+        if row.event_kind == "ARENA_CANDIDATE_REVIEWED"
+    )
+    assert review.payload["publication_decision"] == decision
+    assert arena.export_state()["reports"][-1]["publication_decision"] == decision
     assert report.minted_ball_id in runtime.containers.get_effective_ball_ids(
         "SLOT_FOLLOWUP_01"
     )
@@ -188,6 +227,7 @@ async def test_candidate_publication_needs_independent_review_and_correct_busine
         independent_samples=samples,
     )
     assert repeat["idempotent"]
+    assert repeat["publication_decision"] == decision
 
 
 @pytest.mark.asyncio
@@ -251,6 +291,7 @@ async def test_healing_cannot_replace_known_freight_with_wrong_finite_output(run
     freight = await arena.propose_and_evaluate(
         "emp_chen", "运费规则：首重3公斤10元，每公斤续重4元，满500元免运费"
     )
+    await _publish_freight_candidate(arena, freight)
     ball = runtime.particles.get_ball(freight.minted_ball_id)
     path = runtime.settings.sandbox_workspace_dir / ball.executable_code_path
     original = path.read_text()
@@ -345,6 +386,7 @@ async def test_arena_restore_does_not_overwrite_newer_active_skill_source(runtim
     report = await arena.propose_and_evaluate(
         "emp_chen", "运费规则：首重3公斤10元，每公斤续重4元，满500元免运费"
     )
+    await _publish_freight_candidate(arena, report)
     ball = runtime.particles.get_ball(report.minted_ball_id)
     path = runtime.settings.sandbox_workspace_dir / ball.executable_code_path
     newer = path.read_text() + "\n# later independently validated revision\n"
@@ -449,6 +491,10 @@ async def test_lifecycle_cannot_publish_candidates_via_restore_archive_or_merge(
     with pytest.raises(PermissionError):
         await lifecycle.reap_module(
             "boss_lin", "MERGE", active.ball_id, candidate.ball_id
+        )
+    with pytest.raises(PermissionError):
+        await lifecycle.reap_module(
+            "boss_lin", "MERGE", candidate.ball_id, active.ball_id
         )
     assert runtime.particles.get_ball(candidate.ball_id).status == "CANDIDATE"
     await lifecycle.reap_module("boss_lin", "ARCHIVE", candidate.ball_id)
@@ -662,6 +708,7 @@ async def test_double_archive_replays_preserve_real_origin_and_restore_known_act
     known = await arena.propose_and_evaluate(
         "emp_chen", "运费规则：首重3公斤10元，每公斤续重4元，满500元免运费"
     )
+    await _publish_freight_candidate(arena, known)
     assert known.promoted
     lifecycle = CapabilityLifecycleEngine(runtime)
     archived = await lifecycle.reap_module("boss_lin", "ARCHIVE", known.minted_ball_id)
@@ -675,8 +722,18 @@ async def test_double_archive_replays_preserve_real_origin_and_restore_known_act
             "boss_lin", "MERGE", known.minted_ball_id, "BALL_SKILL_ORDER_CHECKLIST"
         )
     assert len(runtime.vault.read_records()) == archive_count
+    archived_ball = runtime.particles.get_ball(known.minted_ball_id)
+    path = runtime.settings.sandbox_workspace_dir / archived_ball.executable_code_path
+    code = path.read_bytes()
+    path.write_bytes(code + b"\n# changed after publication\n")
+    with pytest.raises(ValueError, match="归档"):
+        await lifecycle.restore_module("boss_lin", known.minted_ball_id)
+    assert runtime.particles.get_ball(known.minted_ball_id).status == "DEPRECATED"
+    path.write_bytes(code)
     restored = await lifecycle.restore_module("boss_lin", known.minted_ball_id)
     assert restored["restored_ball"]["status"] == "ACTIVE"
+    assert restored["publication_decision"] == known.publication_decision
+    assert restored["worm_event"]["payload"]["original_publication"].startswith("sha256:")
     assert known.minted_ball_id in runtime.containers.get_effective_ball_ids(
         "SLOT_FOLLOWUP_01"
     )

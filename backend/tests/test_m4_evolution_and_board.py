@@ -106,7 +106,7 @@ async def test_gate_4_and_6_artisan_freight_arena_promotion_and_board_transition
 
     chen_before = containers.get_profile("emp_chen").management_view.performance_score
 
-    # 关卡 4：小陈口述阶梯运费规则 -> 工匠现场写 Python 代码 -> 跑过 12 条 Vault 历史黄金样本 -> 晋升 ACTIVE + 绩效暴涨
+    # 关卡 4：小陈口述阶梯运费规则 -> 工匠现场写 Python 代码 -> 通过 12 条 Vault 基准样本，再由独立管理审核发布
     report = await arena.propose_and_evaluate(
         proposer_id="emp_chen",
         natural_instruction="每次算阶梯运费太麻烦：首重10元，超过3公斤每公斤加4元，满500元免运费，帮我做成自动工具",
@@ -116,8 +116,25 @@ async def test_gate_4_and_6_artisan_freight_arena_promotion_and_board_transition
     assert report.total_samples == 12
     assert report.success_rate == 1.0
     assert report.match_rate == 1.0
-    assert report.promoted is True
+    assert report.candidate_status == "CANDIDATE"
+    assert not report.promoted
     assert report.minted_ball_id is not None
+    assert report.minted_ball_id not in containers.get_effective_ball_ids("SLOT_FOLLOWUP_01")
+    assert containers.get_profile("emp_chen").management_view.performance_score == chen_before
+
+    publication = await arena.publish_candidate(
+        report.proposal_id,
+        "boss_lin",
+        approved_source_hash=report.source_hash,
+        independent_samples=[
+            {"input_payload": {"weight_kg": 2.5, "order_amount": 101}, "expected_output": 10},
+            {"input_payload": {"weight_kg": 5.5, "order_amount": 499.99}, "expected_output": 22},
+            {"input_payload": {"weight_kg": 8.5, "order_amount": 500.01}, "expected_output": 0},
+        ],
+    )
+    assert publication["status"] == "ACTIVE"
+    assert publication["publication_decision"]["accepted"]
+    assert report.minted_ball_id in containers.get_effective_ball_ids("SLOT_FOLLOWUP_01")
 
     chen_after = containers.get_profile("emp_chen").management_view.performance_score
     assert chen_after > chen_before + 15.0

@@ -11,6 +11,7 @@ from core.blackbox_vault import BlackBoxVault
 from core.containers import ContainerRegistry
 from core.human_tool import WorkflowConflictError
 from core.particles import ParticleEngine
+from core.claim_gate import decide_claim
 from core.schemas import WorkTicket
 from core.topology_resolver import (
     resolve_frontline_user_and_slot,
@@ -202,6 +203,11 @@ class CrossDepartmentRouter:
                 "safety_stock": safety_stock,
             },
         )
+        if simulate:
+            wms_ticket.sanitized_payload["claim_decision"] = decide_claim(
+                "simulation_completed", subject_id=wms_ticket.ticket_id, version=1,
+                evidence={"scenario": fingerprint},
+            ).as_dict()
         await self.hot_store.upsert_ticket(wms_ticket)
 
         # 3. 若触发安全水位预警，自动向采购/供应工位派发紧急补货单
@@ -223,6 +229,11 @@ class CrossDepartmentRouter:
                     "requested_action": "REVIEW_REPLENISHMENT_PROPOSAL",
                 },
             )
+            if simulate:
+                procure_ticket.sanitized_payload["claim_decision"] = decide_claim(
+                    "simulation_completed", subject_id=procure_ticket.ticket_id, version=1,
+                    evidence={"scenario": fingerprint},
+                ).as_dict()
             await self.hot_store.upsert_ticket(procure_ticket)
             procure_ticket_id = procure_ticket.ticket_id
 
@@ -243,6 +254,11 @@ class CrossDepartmentRouter:
                 "carrier": None,
             },
         )
+        if simulate:
+            logistics_ticket.sanitized_payload["claim_decision"] = decide_claim(
+                "simulation_completed", subject_id=logistics_ticket.ticket_id, version=1,
+                evidence={"scenario": fingerprint},
+            ).as_dict()
         await self.hot_store.upsert_ticket(logistics_ticket)
 
         chain_result = {

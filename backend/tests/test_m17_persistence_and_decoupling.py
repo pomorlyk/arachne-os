@@ -4,6 +4,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from core.claim_gate import decide_claim, digest_ref
 from config import ArachneSettings
 from main import create_app
 
@@ -412,6 +413,13 @@ def test_board_seat_cap_and_differentiated_domain_votes(tmp_path: Path) -> None:
                             facade_bot="COPILOT",
                             status="COMPLETED",
                             summary=f"{label}协同测试工单 #{idx}",
+                            sanitized_payload={
+                                "completion_scope": "response_prepared",
+                                "claim_decision": decide_claim(
+                                    "response_prepared", subject_id=f"TKT_{aid}_{idx}", version=1,
+                                    evidence={"response": digest_ref(f"{label}协同测试工单 #{idx}")},
+                                ).as_dict(),
+                            },
                         )
                     )
 

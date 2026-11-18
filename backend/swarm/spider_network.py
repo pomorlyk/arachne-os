@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from config import ArachneSettings
 from core.blackbox_vault import BlackBoxVault
+from core.claim_gate import decide_claim, digest_ref, require_ticket_claim
 from core.containers import ContainerRegistry
 from core.human_tool import HumanBlackBoxManager, WorkflowConflictError
 from core.llm_gateway import LLMGateway, _skill_input_fields, sanitize_l1_text
@@ -33,6 +34,8 @@ from core.schemas import (
 )
 from database import HotStateStore
 from swarm.edge_audit_relay import EdgeAuditRelay
+from swarm.order_evidence import order_gaps, price_evidence
+from swarm.evidence_followup import schedule_evidence_followup
 from swarm.pulse_bus import PulseBus
 
 ShadowTrialHook = Callable[[str, str, bool], Coroutine[Any, Any, None]]
@@ -91,10 +94,14 @@ class SpiderNetwork:
         self._topology_lock = asyncio.Lock()
         self._submission_results: dict[str, dict[str, Any]] = {}
         self._supervisor_authorizer: Optional[Callable[[str, str], bool]] = None
+        self._account_directory_provider: Optional[Callable[[], dict[str, Any]]] = None
 
     def bind_human_supervisor_authorizer(self, authorizer: Callable[[str, str], bool]) -> None:
         """Bind a server-owned organization/policy check, never a request flag."""
         self._supervisor_authorizer = authorizer
+
+    def bind_account_directory_provider(self, provider: Callable[[], dict[str, Any]]) -> None:
+        self._account_directory_provider = provider
 
     def export_state(self) -> dict[str, Any]:
         return copy.deepcopy({
@@ -112,12 +119,30 @@ class SpiderNetwork:
             self._verified_orders_by_user = copy.deepcopy(state.get("verified_orders_by_user", {}))
             self._submission_results = copy.deepcopy(state.get("submission_results", {}))
 
-    def _matching_verified_order(self, user_id: str, text: str) -> dict[str, Any] | None:
-        # An old order for this employee is not authority for an unrelated customer.
+    def has_registered_order(self, user_id: str, draft: dict[str, Any]) -> bool:
+        return any(order == draft for order in self._verified_orders_by_user.get(user_id, []))
+
+    def registered_order_source_refs(self, user_id: str) -> tuple[str, ...]:
+        return tuple(ref for order in self._verified_orders_by_user.get(user_id, [])
+                     if isinstance((ref := order.get("source_ticket_id")), str) and ref)
+
+    async def _matching_verified_order(self, user_id: str, slot_id: str, text: str) -> dict[str, Any] | None:
         for order in self._verified_orders_by_user.get(user_id, []):
-            oid = str(order.get("order_id", ""))
-            customer = str(order.get("customer_name", ""))
-            if oid and customer and re.search(r"(?<![A-Za-z0-9_-])" + re.escape(oid) + r"(?![A-Za-z0-9_-])", text) and customer in text:
+            oid, customer = str(order.get("order_id", "")), str(order.get("customer_name", ""))
+            if not (oid and customer and re.search(r"(?<![A-Za-z0-9_-])" + re.escape(oid) + r"(?![A-Za-z0-9_-])", text) and customer in text):
+                continue
+            source_id = order.get("source_ticket_id")
+            if not isinstance(source_id, str) or not source_id:
+                continue
+            source = await self._hot_store.get_ticket(source_id)
+            if source is None or source.ticket_id != source_id or source.initiator_id != user_id or source.slot_id != slot_id or source.status != "COMPLETED":
+                continue
+            try:
+                require_ticket_claim(source)
+            except (ValueError, TypeError, KeyError):
+                continue
+            if (source.sanitized_payload.get("order_draft") == order
+                and source.sanitized_payload.get("claim_decision", {}).get("kind") == "draft_recorded"):
                 return order
         return None
 
@@ -426,7 +451,7 @@ class SpiderNetwork:
         # 3. Tier L2 ExplorerSpider 门禁核查与业务处理
         accessible_balls = self._particles.get_accessible_balls(slot_id, effective_ids)
         has_forwarded = bool(raw_wechat_forward and len(raw_wechat_forward) > 0)
-        matched_order = self._matching_verified_order(sender_id, l1_report.clean_text)
+        matched_order = await self._matching_verified_order(sender_id, slot_id, l1_report.clean_text)
         has_prior_order = matched_order is not None
 
         decision = await self._llm.analyze_explorer_turn(
@@ -443,6 +468,7 @@ class SpiderNetwork:
             ],
         )
 
+        gaps: list[str] = []
         # Enforce provenance independently of model decisions and inline order-number claims.
         unit_suffix = r"(?:把|台|张|套|件|片|块|吨|辆|柜|箱|批|个|单位|份|瓶|盒|支|克|千克|公斤)"
         fulfillment_words = (
@@ -467,29 +493,26 @@ class SpiderNetwork:
         )
         if fulfillment_requested and not has_prior_order:
             decision.context_complete = False
+            gaps.extend(["已核验订单号", "对应客户"])
             decision.missing_context_prompt = "🛑【不入网不认账拦截】请提供已核验订单号和对应客户；新订单须先导入客户确认记录。"
         if decision.structured_order_draft:
             draft = decision.structured_order_draft
-            quantity = re.search(
-                rf"(\d+)\s*{unit_suffix}", l1_report.clean_text
-            )
-            customer = str(draft.get("customer_name", ""))
-            product = str(draft.get("product_name", ""))
-            if (
-                not quantity
-                or not customer
-                or customer not in l1_report.clean_text
-                or not product
-                or (
-                    product not in l1_report.clean_text
-                    and product.split("-")[0] not in l1_report.clean_text
-                )
-                or int(quantity.group(1)) != draft.get("quantity")
-            ):
+            allowed = {"customer_name", "product_name", "quantity", "unit_price", "total_amount", "invoice_title", "tax_id", "clean_notes"}
+            decision.structured_order_draft = draft = {key: value for key, value in draft.items() if key in allowed}
+            for field in ("invoice_title", "tax_id"):
+                value = str(draft.get(field) or "")
+                if value and value not in l1_report.clean_text:
+                    draft[field] = ""
+            draft["clean_notes"] = l1_report.clean_text
+            gaps = order_gaps(l1_report.clean_text, draft, has_forwarded)
+            price_source, price_gap = price_evidence(l1_report.clean_text, draft, accessible_balls)
+            if price_gap:
+                gaps.append(price_gap)
+            else:
+                draft["price_evidence"] = price_source
+            if gaps:
                 decision.context_complete = False
-                decision.missing_context_prompt = (
-                    "请补充可核验的客户、商品型号和数量；无订单内容的转发不能建单。"
-                )
+                decision.missing_context_prompt = "请补充或核对：" + "、".join(gaps) + "。"
         if decision.high_voltage_triggered and not matched_order and decision.high_voltage_category != "LEGAL_COMMITMENT":
             money = re.search(r"\d+(?:\.\d+)?\s*元", l1_report.clean_text)
             order_money = re.search(
@@ -530,6 +553,11 @@ class SpiderNetwork:
                         "请提供本次订单金额，以核验免运费条件并计算实际运费。"
                     )
                 break
+        # A model response is not proof that an external business action occurred.
+        if re.search(r"(?:已|已经|成功)(?:经|为您|帮您|给您)?(?:完成.{0,8}(?:发货|出库|锁库|开票|付款|支付|签约|下单|订单|交易|合同|履约|退款|执行)|发货|出库|锁库|开票|付款|支付|签约|下单|退款|执行)", decision.reply_to_user or ""):
+            decision.context_complete = False
+            gaps.extend(["业务执行授权", "执行回执"])
+            decision.missing_context_prompt = "尚无业务执行授权和回执。请提供关联订单、授权记录及执行回执；当前只能提供草稿或信息答复。"
         # 分支 3A：不入网不认账（无前置订单依据直接请求发货/出库）
         if not decision.context_complete:
             ticket = WorkTicket(
@@ -541,9 +569,16 @@ class SpiderNetwork:
                 facade_bot="GOVERNANCE",
                 status="PENDING_CONTEXT",
                 summary="不入网不认账挂起：缺少前置订单依据",
-                sanitized_payload={"clean_text": l1_report.clean_text},
+                sanitized_payload={"clean_text": l1_report.clean_text, "gaps": gaps or [decision.missing_context_prompt or "补充必要业务上下文"]},
             )
             await self._hot_store.upsert_ticket(ticket)
+            match_ref = re.search(r"\bORD-[A-Za-z0-9_-]+\b", l1_report.clean_text)
+            followup = await schedule_evidence_followup(
+                hot_store=self._hot_store, containers=self._containers, vault=self._vault,
+                parent=ticket, gap_code="ORDER_EVIDENCE" if decision.structured_order_draft or fulfillment_requested else "BUSINESS_EVIDENCE",
+                subject_ref=match_ref.group(0) if match_ref else None,
+                account_directory=self._account_directory_provider() if self._account_directory_provider else None,
+            )
             await self._pulse.publish(
                 event_type="RELAY_INTERCEPTED",
                 node_id=worker_node.node_id,
@@ -561,6 +596,7 @@ class SpiderNetwork:
                     "clean_text": l1_report.clean_text,
                 },
                 "spawned_card": None,
+                "evidence_followup": followup,
             }
 
         # 分支 3B：涉钱/超低折扣/客户赔偿高压线挂起 -> 动态推送至当前企业风控/复核组长审批卡
@@ -777,9 +813,16 @@ class SpiderNetwork:
             decision.structured_order_draft["order_id"] = (
                 f"ORD-{uuid.uuid4().hex[:12].upper()}"
             )
+            invoice_title = str(decision.structured_order_draft.get("invoice_title") or "")
+            if invoice_title and invoice_title not in l1_report.clean_text:
+                decision.structured_order_draft["invoice_title"] = ""
             decision.structured_order_draft["verified_by_user_id"] = sender_id
             decision.structured_order_draft["verified_at"] = utc_now_iso()
-            decision.reply_to_user += f"\n• 订单号：{decision.structured_order_draft['order_id']}（后续操作须同时提供对应客户）"
+            decision.reply_to_user = (
+                f"已记录客户订单草稿：{decision.structured_order_draft['customer_name']}，"
+                f"{decision.structured_order_draft['product_name']} × {decision.structured_order_draft['quantity']}。"
+                f"\n• 草稿编号：{decision.structured_order_draft['order_id']}；正式履约须另行授权并取得回执。"
+            )
 
         # 3D：【造球即用闭环】若当前工位挂载了已晋升 ACTIVE 的可执行 Python 技能球，且消息涉及运费/重量计算，直接净室调用脚本！
         executed_skill_meta: Optional[dict[str, Any]] = None
@@ -882,14 +925,25 @@ class SpiderNetwork:
                 except Exception:
                     pass
 
+        if not decision.reply_to_user:
+            decision.reply_to_user = "当前没有足够信息生成答复，请补充具体问题。"
+        if not decision.structured_order_draft and executed_skill_meta is None:
+            decision.reply_to_user += "\n（以上为生成的回复；实际业务执行状态以授权和回执为准。）"
+        ticket_id = f"TKT_{uuid.uuid4().hex[:8].upper()}"
+        if decision.structured_order_draft:
+            decision.structured_order_draft["source_ticket_id"] = ticket_id
+        claim_kind = "draft_recorded" if decision.structured_order_draft else "response_prepared"
+        claim_evidence = ({"source": digest_ref(l1_report.clean_text), "validation": digest_ref(decision.structured_order_draft)}
+                          if decision.structured_order_draft else {"response": digest_ref(decision.reply_to_user) if decision.reply_to_user else ""})
+        claim = decide_claim(claim_kind, subject_id=ticket_id, version="1", evidence=claim_evidence)
         ticket = WorkTicket(
-            ticket_id=f"TKT_{uuid.uuid4().hex[:8].upper()}",
+            ticket_id=ticket_id,
             subtree_root_id=worker_node.subtree_root_id,
             node_id=worker_node.node_id,
             initiator_id=sender_id,
             slot_id=slot_id,
             facade_bot=facade_bot,
-            status="COMPLETED",
+            status="COMPLETED" if claim.accepted else "PENDING_CONTEXT",
             summary=(
                 f"导单入网：{decision.structured_order_draft['customer_name']}"
                 if decision.structured_order_draft
@@ -897,20 +951,19 @@ class SpiderNetwork:
             ),
             sanitized_payload={
                 "clean_text": l1_report.clean_text,
+                "completion_scope": "order_draft_recorded" if decision.structured_order_draft else "response_prepared",
+                "source_ref": digest_ref(l1_report.clean_text),
+                "claim_decision": claim.as_dict(),
                 "order_draft": decision.structured_order_draft,
                 "stripped_private_count": l1_report.stripped_private_count,
                 "redacted_pii_count": l1_report.redacted_pii_count,
             },
         )
-        if decision.structured_order_draft:
-            decision.structured_order_draft["source_ticket_id"] = ticket.ticket_id
-            ticket.sanitized_payload["order_draft"] = copy.deepcopy(
-                decision.structured_order_draft
-            )
+        await self._hot_store.upsert_ticket(ticket)
+        if decision.structured_order_draft and claim.accepted:
             self._verified_orders_by_user.setdefault(sender_id, []).append(
                 copy.deepcopy(decision.structured_order_draft)
             )
-        await self._hot_store.upsert_ticket(ticket)
 
         # 封存合法业务里程碑快照
         clean_sub_state = await self._hot_store.export_subtree_state(
@@ -959,15 +1012,14 @@ class SpiderNetwork:
         owner_slots = list(dict.fromkeys([slot_id, leader_slot_id, *mgr_slots, *boss_slots]))
         for cand in extracted_candidates:
             minted = self._particles.mint_from_candidate(
-                candidate=cand, owner_slot_ids=owner_slots
+                candidate=cand, owner_slot_ids=owner_slots, status="CANDIDATE"
             )
-            self._containers.attach_ball_to_slot(slot_id, minted.ball_id)
             await self._pulse.publish(
                 event_type="BALL_MINTED",
                 node_id=worker_node.node_id,
                 subtree_root_id=worker_node.subtree_root_id,
-                severity="SUCCESS",
-                summary=f"🟢 自动搓球入桶：[{minted.ball_type}] {minted.title} → 挂载至 {slot_id}",
+                severity="INFO",
+                summary=f"候选能力待复核：[{minted.ball_type}] {minted.title}",
                 payload={"ball_id": minted.ball_id, "title": minted.title},
             )
 
@@ -1160,6 +1212,14 @@ class SpiderNetwork:
                 ticket.updated_at = utc_now_iso()
                 await self._hot_store.upsert_ticket(ticket)
         elif card.card_kind == "LEGAL_REVIEW":
+            if updated_card.status == "APPROVED":
+                final_claim = decide_claim("business_execution", subject_id=ticket.ticket_id, version="1", evidence={
+                    "authorization": digest_ref({"actor_id": actor_user_id, "card_id": card.card_id}),
+                    "receipt": digest_ref({"card_id": card.card_id, "status": updated_card.status, "output": updated_card.submitted_output}),
+                })
+                if not final_claim.accepted:
+                    raise WorkflowConflictError("法务审查缺少授权或回执")
+                ticket.sanitized_payload["claim_decision"] = final_claim.as_dict()
             ticket.status = "COMPLETED" if updated_card.status == "APPROVED" else "INTERCEPTED"
             ticket.updated_at = utc_now_iso()
             await self._hot_store.upsert_ticket(ticket)
@@ -1207,6 +1267,13 @@ class SpiderNetwork:
                 self._submission_results[card_id] = {"next_card_id": None, "ticket_snapshot": ticket.model_dump()}
                 return {"accepted": True, "validation_errors": [], "card": updated_card,
                         "ticket": ticket, "next_card": None}
+            final_claim = decide_claim("business_execution", subject_id=ticket.ticket_id, version="1", evidence={
+                "authorization": digest_ref({"actor_id": actor_user_id, "card_id": card.card_id}),
+                "receipt": digest_ref({"card_id": card.card_id, "output": updated_card.submitted_output, "relay_verdict": audit.verdict}),
+            })
+            if not final_claim.accepted:
+                raise WorkflowConflictError("财务处理缺少授权或回执")
+            ticket.sanitized_payload["claim_decision"] = final_claim.as_dict()
             ticket.status = "COMPLETED"
             ticket.sanitized_payload["finance_relay_summary"] = audit.sanitized_summary
             ticket.updated_at = utc_now_iso()

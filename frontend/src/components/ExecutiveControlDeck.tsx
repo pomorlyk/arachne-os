@@ -992,7 +992,7 @@ export const ExecutiveControlDeck: React.FC<Props> = ({
                   </div>
                   <div className="text-[#9aa0a6] flex flex-wrap gap-1 pt-0.5">
                     <span>
-                      零损耗继承能力模块 ({handoverReceipt.inherited_ball_count}
+                      继承能力模块 ({handoverReceipt.inherited_ball_count}
                       )：
                     </span>
                     {handoverReceipt.inherited_ball_ids.map((bid) => (

@@ -16,6 +16,7 @@ from surfaces.api_routes import create_arachne_runtime, router
 from surfaces.auth_custody_routes import auth_custody_router
 from surfaces.crucible_routes import crucible_router
 from surfaces.dag_mission_routes import dag_mission_router
+from surfaces.evidence_followup_routes import evidence_followup_router
 from surfaces.exploration_routes import exploration_router
 from surfaces.connector_routes import connector_router, prepare_connector_callback
 from surfaces.genesis_routes import genesis_router
@@ -297,6 +298,7 @@ def create_app(custom_settings: ArachneSettings | None = None) -> FastAPI:
     app.include_router(skill_pipeline_router)
     app.include_router(lifecycle_router)
     app.include_router(exploration_router)
+    app.include_router(evidence_followup_router)
     app.include_router(connector_router)
     return app
 

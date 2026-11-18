@@ -38,6 +38,19 @@ def _resolve_target_slot(rt: Any, explicit_slot_id: Optional[str]) -> str:
     return "SLOT_BOSS"
 
 
+def _require_real_account(request: Request) -> Any:
+    header = request.headers.get("authorization", "")
+    if not header.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="记忆操作需要有效的 Bearer 登录凭证")
+    rt = getattr(request.app.state, "runtime", None)
+    if rt is None:
+        raise HTTPException(status_code=401, detail="无法验证登录凭证")
+    try:
+        return rt.auth_custody.resolve_bearer_token(header)
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=401, detail="登录凭证无效") from exc
+
+
 def _authorize_management_actor(
     request: Request,
     rt: Any,
@@ -50,7 +63,7 @@ def _authorize_management_actor(
     caller identity was supplied, explicit_proposer_id remains None so slot
     distillation attributes proposals to the slot occupant.
     """
-    account = get_authenticated_account(request)
+    account = _require_real_account(request)
     if account is not None:
         if explicit_actor_id and explicit_actor_id.strip() != account.user_id:
             raise HTTPException(status_code=403, detail="操作身份与当前登录账号不匹配")
@@ -80,22 +93,7 @@ def _authorize_management_actor(
             )
         return clean_actor, clean_actor
 
-    if containers is not None:
-        profiles = containers.list_profiles()
-        default_mgr = next(
-            (p.user_id for p in profiles if p.role_view == "boss"),
-            next(
-                (p.user_id for p in profiles if p.role_view in ("manager", "leader")),
-                None,
-            ),
-        )
-        if default_mgr is None:
-            raise HTTPException(
-                status_code=403,
-                detail="仅主管、经理或老板有权执行记忆蒸馏与零损交接",
-            )
-        return default_mgr, None
-    return None, None
+    raise HTTPException(status_code=403, detail="请明确指定有管理权限的操作人")
 
 
 class DistillSlotMemoryPayload(BaseModel):
@@ -127,10 +125,11 @@ async def distill_slot_memory_endpoint(
     payload: DistillSlotMemoryPayload, request: Request
 ) -> dict[str, Any]:
     rt, distiller = _get_distiller(request)
-    _, explicit_proposer_id = _authorize_management_actor(
+    effective_actor_id, explicit_proposer_id = _authorize_management_actor(
         request, rt, distiller, payload.actor_user_id
     )
     target_sid = _resolve_target_slot(rt, payload.slot_id)
+    _assert_actor_slot_scope(rt, distiller, effective_actor_id, target_sid)
     try:
         res = await distiller.distill_slot_memory(
             slot_id=target_sid,
@@ -158,6 +157,7 @@ async def zero_loss_handover_endpoint(
         request, rt, distiller, payload.actor_user_id
     )
     target_sid = _resolve_target_slot(rt, payload.slot_id)
+    _assert_actor_slot_scope(rt, distiller, effective_actor_id, target_sid)
     try:
         res = await distiller.execute_zero_loss_handover(
             slot_id=target_sid,
@@ -188,11 +188,13 @@ def _allowed_slots_for_account(rt: Any, account: Any) -> Optional[set[str]]:
         p.slot_id for p in rt.containers.list_profiles() if p.role_view == "boss"
     } | {"SLOT_BOSS"}
     if account.role_view == "manager":
-        return {
-            s.slot_id
-            for s in rt.containers.list_slots()
-            if s.slot_id not in boss_slots
-        }
+        try:
+            own = rt.containers.get_profile(account.user_id)
+            department = rt.containers.get_slot(own.slot_id).department
+        except KeyError:
+            return set()
+        return {s.slot_id for s in rt.containers.list_slots()
+                if s.department == department and s.slot_id not in boss_slots}
     if account.role_view == "leader":
         allowed: set[str] = set()
         try:
@@ -212,6 +214,25 @@ def _allowed_slots_for_account(rt: Any, account: Any) -> Optional[set[str]]:
         return allowed - boss_slots
     return set()
 
+
+
+def _assert_actor_slot_scope(rt: Any, distiller: EpisodicMemoryDistiller,
+                             actor_id: Optional[str], target_sid: str) -> None:
+    containers = getattr(distiller, "_containers", None)
+    if not actor_id or containers is None or rt is None:
+        raise HTTPException(status_code=403, detail="缺少岗位管理身份或授权范围")
+    try:
+        actor = containers.get_profile(actor_id)
+        containers.get_slot(target_sid)
+    except KeyError as exc:
+        raise HTTPException(status_code=403, detail="岗位或操作人无法验证") from exc
+    directory = getattr(getattr(rt, "auth_custody", None), "account_directory", {})
+    meta = directory.get(actor_id, {})
+    if isinstance(meta, dict) and (meta.get("_disabled") or meta.get("is_active") is False):
+        raise HTTPException(status_code=403, detail="操作人账号已停用")
+    allowed = _allowed_slots_for_account(rt, actor)
+    if allowed is not None and target_sid not in allowed:
+        raise HTTPException(status_code=403, detail="当前账号无权管理目标岗位")
 
 def _is_ultra_secret_ball(rt: Any, ball_id: Optional[str]) -> bool:
     if not ball_id or rt is None or not hasattr(rt, "particles"):
@@ -283,7 +304,7 @@ async def decide_candidate_ball_endpoint(
     request: Request,
 ) -> dict[str, Any]:
     rt, distiller = _get_distiller(request)
-    account = get_authenticated_account(request)
+    account = _require_real_account(request)
     if account is not None:
         effective_role = account.role_view
         effective_reviewer = account.user_id
@@ -320,36 +341,21 @@ async def decide_candidate_ball_endpoint(
             effective_role = prof.role_view
             effective_reviewer = prof.user_id
         else:
-            effective_role = payload.role_view
-            if effective_role not in ("boss", "manager", "leader"):
-                raise HTTPException(
-                    status_code=403,
-                    detail="仅分管组长、部门经理或总控有权审核挂载蒸馏候选知识球",
-                )
-            effective_reviewer = ""
-            if containers is not None:
-                profiles = containers.list_profiles()
-                effective_reviewer = next(
-                    (p.user_id for p in profiles if p.role_view == effective_role),
-                    next(
-                        (
-                            p.user_id
-                            for p in profiles
-                            if p.role_view in ("boss", "manager", "leader")
-                        ),
-                        "",
-                    ),
-                )
-            if not effective_reviewer:
-                raise HTTPException(
-                    status_code=403,
-                    detail="仅分管组长、部门经理或总控有权审核挂载蒸馏候选知识球",
-                )
+            raise HTTPException(status_code=403, detail="请明确指定有管理权限的审核人")
     if effective_role not in ("boss", "manager", "leader"):
         raise HTTPException(
             status_code=403,
             detail="仅分管组长、部门经理或总控有权审核挂载蒸馏候选知识球",
         )
+    ball = distiller._particles.get_ball(ball_id)
+    if ball is None:
+        raise HTTPException(status_code=404, detail="候选模块不存在")
+    candidate_meta = distiller._candidate_balls.get(ball_id, {})
+    target_sid = str(candidate_meta.get("target_slot_id") or "")
+    if not target_sid:
+        owners = [sid for sid in ball.owner_slot_ids if sid != "SLOT_BOSS"]
+        target_sid = owners[0] if len(owners) == 1 else ""
+    _assert_actor_slot_scope(rt, distiller, effective_reviewer, target_sid)
     try:
         res = distiller.decide_candidate_ball(
             ball_id=ball_id,

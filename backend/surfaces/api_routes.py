@@ -384,6 +384,7 @@ async def _build_arachne_runtime(settings: ArachneSettings, writer_lease: Runtim
         wecom.bind_inbound_handler(inbound_wecom_message)
         wecom.bind_state_persistence_hook(persist_wecom_state)
         wecom.bind_sender_authorizer(authorize_wecom_sender)
+    spider.bind_account_directory_provider(lambda: rt.auth_custody.account_directory)
     if hasattr(spider, "bind_human_supervisor_authorizer"):
         def supervisor_authorizer(user_id: str, target_slot_id: str) -> bool:
             actor = containers.get_profile(user_id)
@@ -765,6 +766,7 @@ async def _process_chat_message(rt: ArachneRuntime, req: ChatMessageRequest) -> 
         "ticket": turn_res["ticket"].model_dump(),
         "l1_report": turn_res["l1_report"],
         "spawned_card": spawned_card_payload,
+        "evidence_followup": turn_res.get("evidence_followup"),
     }
 
 

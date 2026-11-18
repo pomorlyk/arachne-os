@@ -238,6 +238,23 @@ class BlackBoxVault:
                     results.append(rec)
             return results
 
+    def recent_workspace_records(self, *, max_bytes: int, max_records: int) -> list[VaultRecord]:
+        """Bounded, newest-first discovery window, scoped to the latest enterprise epoch."""
+        with self._serialized(), self._ledger_path.open("rb") as stream:
+            end = stream.seek(0, os.SEEK_END)
+            start = max(0, end - max_bytes)
+            stream.seek(start)
+            lines = stream.read(max_bytes).splitlines()
+        if start and lines:
+            lines = lines[1:]  # first line may be partial
+        records = []
+        for raw in reversed(lines[-max_records:]):
+            record = VaultRecord.model_validate_json(raw)
+            if record.event_kind == "WORKSPACE_EPOCH_STARTED":
+                break
+            records.append(record)
+        return records
+
     def list_golden_benchmarks(self, domain_tag: Optional[str] = None) -> list[dict[str, Any]]:
         all_records = self.read_records()
         epoch_start_idx = 0

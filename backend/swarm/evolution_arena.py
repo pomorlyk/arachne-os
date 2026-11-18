@@ -17,6 +17,7 @@ from typing import Any
 
 from config import ArachneSettings
 from core.blackbox_vault import BlackBoxVault
+from core.claim_gate import decide_claim, digest_ref
 from core.containers import ContainerRegistry
 from core.llm_gateway import LLMGateway, _skill_input_fields
 from core.particles import ParticleEngine
@@ -33,6 +34,7 @@ class ArenaReport(BaseArenaReport):
     candidate_status: str = "REJECTED"
     validation_status: str = "UNVALIDATED"
     evidence_provenance: dict[str, Any] = {}
+    publication_decision: dict[str, Any] | None = None
 
 
 ALLOWED_STDLIB_MODULES = frozenset(
@@ -375,7 +377,7 @@ class EvolutionArena:
     """
     达尔文自我进化中心 (ArtisanAgent + Shadow Arena)：
     口述痛点 -> 生成标准 Python 工具脚本 -> AST 白名单静态审查 -> 净室子进程历史黄金集回放 ->
-    成功率 100% 且归一化吻合率 >= 98% 时自动晋升 ACTIVE 技能球并发放反向创新绩效加分！
+    达标后生成候选技能，独立管理审核通过后才可发布。
     """
 
     def __init__(
@@ -551,6 +553,9 @@ class EvolutionArena:
             source_hash=source_hash,
             candidate_status="CANDIDATE",
             validation_status="INDEPENDENT_REVIEW_REQUIRED",
+            publication_decision=self._publication_decision(
+                proposal_id, self._candidates[proposal_id], ball.version
+            ),
             evidence_provenance={
                 "source": "COMPOSED_CANDIDATE",
                 "source_hash": source_hash,
@@ -559,6 +564,35 @@ class EvolutionArena:
         )
         self._reports.append(report)
         return report
+
+    @staticmethod
+    def _publication_decision(
+        proposal_id: str,
+        candidate: dict[str, Any],
+        version: int,
+        validation: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        artifact = f"sha256:{candidate['source_hash']}"
+        evidence = {
+            "source": digest_ref(
+                {
+                    "proposal_id": proposal_id,
+                    "proposer_id": candidate["proposer_id"],
+                    "ball_id": candidate["ball_id"],
+                    "artifact": artifact,
+                    "benchmark_source": candidate["benchmark_source"],
+                }
+            ),
+            "artifact": artifact,
+        }
+        if validation and validation.get("passed") is True:
+            evidence["review"] = digest_ref({"proposal_id": proposal_id, **validation})
+        return decide_claim(
+            "rule_publication",
+            subject_id=candidate["ball_id"],
+            version=version,
+            evidence=evidence,
+        ).as_dict()
 
     async def publish_candidate(
         self,
@@ -598,13 +632,22 @@ class EvolutionArena:
         code = path.read_text(encoding="utf-8")
         if hashlib.sha256(code.encode()).hexdigest() != approved_source_hash:
             raise ValueError("Candidate code changed after review")
+        ball = self._particles.get_ball(candidate["ball_id"])
         if report.promoted:
+            decision = report.publication_decision
+            if not decision or not decision["accepted"]:
+                raise ValueError("The existing skill has no independent publication decision")
+            if ball is None or ball.status != "ACTIVE" or str(ball.version) != decision["version"]:
+                raise ValueError("The published capability version is no longer current")
+            if decision != self._publication_decision(
+                proposal_id, candidate, ball.version, candidate.get("review_validation")
+            ):
+                raise ValueError("The stored publication evidence is inconsistent")
             return {
                 "status": "ACTIVE",
                 "report": report.model_dump(),
-                "mounted_ball": self._particles.get_ball(
-                    candidate["ball_id"]
-                ).model_dump(),
+                "mounted_ball": ball.model_dump(),
+                "publication_decision": decision,
                 "idempotent": True,
             }
         if len(independent_samples) < 3 or len(independent_samples) > 100:
@@ -671,20 +714,6 @@ class EvolutionArena:
             "samples": evidence,
             "passed": valid,
         }
-        candidate["review_validation"] = validation
-        self._vault.append_event(
-            event_kind="ARENA_CANDIDATE_REVIEWED",
-            subtree_root_id="root",
-            actor_slot_id=reviewer.slot_id,
-            payload={"proposal_id": proposal_id, **validation},
-        )
-        if not valid:
-            return {
-                "status": "VALIDATION_FAILED",
-                "report": report.model_dump(),
-                "mounted_ball": None,
-                "validation": validation,
-            }
         ball = self._particles.get_ball(candidate["ball_id"])
         if ball is None or ball.status != "CANDIDATE":
             raise ValueError(
@@ -695,6 +724,27 @@ class EvolutionArena:
             or self._containers.get_profile(report.proposer_id).slot_id
         )
         self._containers.get_slot(publication_slot_id)
+        decision = self._publication_decision(proposal_id, candidate, ball.version, validation)
+        self._vault.append_event(
+            event_kind="ARENA_CANDIDATE_REVIEWED",
+            subtree_root_id="root",
+            actor_slot_id=reviewer.slot_id,
+            payload={
+                "proposal_id": proposal_id,
+                **validation,
+                "publication_decision": decision,
+            },
+        )
+        candidate["review_validation"] = validation
+        report.publication_decision = decision
+        if not decision["accepted"]:
+            return {
+                "status": "VALIDATION_FAILED",
+                "report": report.model_dump(),
+                "mounted_ball": None,
+                "validation": validation,
+                "publication_decision": decision,
+            }
         ball.status = "ACTIVE"
         self._particles.register_ball(ball, record_to_vault=True)
         self._containers.attach_ball_to_slot(publication_slot_id, ball.ball_id)
@@ -764,11 +814,18 @@ class EvolutionArena:
         report.candidate_status = "ACTIVE"
         report.validation_status = "INDEPENDENTLY_REVIEWED"
         report.evidence_provenance["publication_review"] = validation
+        report.evidence_provenance["independent_business_validation"] = True
+        if candidate["benchmark_source"] == "VAULT_HISTORICAL":
+            await self._scoring.award_evolution_architect_bonus(
+                user_id=report.proposer_id, skill_title=report.skill_title, bonus_points=24.0
+            )
+            report.innovation_bonus_awarded = 24.0
         return {
             "status": "ACTIVE",
             "report": report.model_dump(),
             "mounted_ball": ball.model_dump(),
             "validation": validation,
+            "publication_decision": decision,
         }
 
     def _resolve_benchmarks(
@@ -1125,13 +1182,8 @@ class EvolutionArena:
             and match_rate >= self._settings.arena_min_match_rate
         )
 
-        promoted = (
-            passed
-            and bench_source == "VAULT_HISTORICAL"
-            and not schema_smoke_only
-        )
         minted_ball_id: str | None = None
-        bonus_awarded = 0.0
+        publication_decision = None
         source_hash = hashlib.sha256(code.encode()).hexdigest()
         if passed:
             mgmt_slots = [
@@ -1154,10 +1206,10 @@ class EvolutionArena:
                     title=skill_title,
                     domain_tags=domain_tags,
                     sensitivity_level=2,
-                    content=f"员工 {profile.name} 提案；基准来源 {bench_source}，业务发布状态 {'ACTIVE' if promoted else 'CANDIDATE_PENDING_REVIEW'}。",
+                    content=f"员工 {profile.name} 提案；基准来源 {bench_source}，业务发布状态 CANDIDATE_PENDING_REVIEW。",
                 ),
                 owner_slot_ids=owner_slots,
-                status="ACTIVE" if promoted else "CANDIDATE",
+                status="CANDIDATE",
                 executable_code_path=str(script_file.name),
             )
             minted_ball_id = minted.ball_id
@@ -1167,28 +1219,9 @@ class EvolutionArena:
                 "proposer_id": proposer_id,
                 "benchmark_source": bench_source,
             }
-            if promoted:
-                self._containers.attach_ball_to_slot(profile.slot_id, minted.ball_id)
-                if hasattr(self._scoring, "refresh_slot_skill_coverage"):
-                    self._scoring.refresh_slot_skill_coverage(
-                        profile.slot_id, self._particles
-                    )
-                bonus_awarded = 24.0
-                await self._scoring.award_evolution_architect_bonus(
-                    user_id=proposer_id,
-                    skill_title=skill_title,
-                    bonus_points=bonus_awarded,
-                )
-
-        if promoted:
-            candidate_status = "ACTIVE"
-            validation_status = "HISTORICAL_VALIDATED"
-        elif passed:
-            candidate_status = "CANDIDATE"
-            validation_status = "SYNTHETIC_ONLY"
-        else:
-            candidate_status = "REJECTED"
-            validation_status = "FAILED"
+            publication_decision = self._publication_decision(
+                proposal_id, self._candidates[proposal_id], minted.version
+            )
 
         report = ArenaReport(
             proposal_id=proposal_id,
@@ -1202,16 +1235,16 @@ class EvolutionArena:
             total_samples=total,
             success_rate=success_rate,
             match_rate=match_rate,
-            promoted=promoted,
+            promoted=False,
             minted_ball_id=minted_ball_id,
-            innovation_bonus_awarded=bonus_awarded,
             sample_results=sample_results,
             source_hash=source_hash,
-            candidate_status=candidate_status,
-            validation_status=validation_status,
+            candidate_status="CANDIDATE" if passed else "REJECTED",
+            validation_status="INDEPENDENT_REVIEW_REQUIRED" if passed else "FAILED",
+            publication_decision=publication_decision,
             evidence_provenance={
                 "benchmark_source": bench_source,
-                "independent_business_validation": bench_source == "VAULT_HISTORICAL",
+                "independent_business_validation": False,
                 "source_hash": source_hash,
             },
         )
@@ -1228,23 +1261,25 @@ class EvolutionArena:
                 "total_samples": total,
                 "success_rate": success_rate,
                 "match_rate": match_rate,
-                "promoted": promoted,
+                "promoted": False,
                 "minted_ball_id": minted_ball_id,
+                "publication_decision": publication_decision,
             },
         )
         await self._pulse.publish(
             event_type="ARENA_RESULT",
             node_id=self._containers.resolve_node_id_for_slot(profile.slot_id),
             subtree_root_id="root",
-            severity="SUCCESS" if promoted else "WARNING",
+            severity="WARNING",
             summary=(
                 f"⚔️ 影子擂台战报《{skill_title}》：{total} 组样本成功率 {success_rate * 100:.0f}%、"
-                f"吻合度 {match_rate * 100:.1f}% → {'已通过历史业务基准并晋升 ACTIVE' if promoted else '合成基准通过，候选待独立审批' if passed else '未达标拦截'}"
+                f"吻合度 {match_rate * 100:.1f}% → {'擂台基准通过，候选待独立审核' if passed else '未达标拦截'}"
             ),
             payload={
                 "proposal_id": proposal_id,
-                "promoted": promoted,
+                "promoted": False,
                 "minted_ball_id": minted_ball_id,
+                "publication_decision": publication_decision,
                 "match_rate": match_rate,
             },
         )

@@ -445,7 +445,7 @@ export async function apiPreviewHandoverQuizAndBrief(params: {
     slot_name: slotTitle,
     outgoing_occupant: outgoing,
     incoming_occupant: params.new_occupant_name,
-    handover_fidelity_score: 100,
+    handover_fidelity_score: undefined,
     inherited_permanent_balls: permList,
     cleaned_leases: leaseList,
     transferred_crystals: crystals,
@@ -733,7 +733,7 @@ export const AutonomousCommandStudioModal: React.FC<
     // Tab 2 State: Slot Memory Distillation & Handover Preview / Formal Handover
     // ==========================================================================
     const [memorySlotId, setMemorySlotId] = useState<string>(account.slot_id || "");
-    const [autoUpgradeBalls, setAutoUpgradeBalls] = useState<boolean>(true);
+    const [autoUpgradeBalls, setAutoUpgradeBalls] = useState<boolean>(false);
     const [distillingMemory, setDistillingMemory] = useState<boolean>(false);
     const [distillResult, setDistillResult] =
       useState<MemoryDistillResponse | null>(null);
@@ -1761,6 +1761,7 @@ export const AutonomousCommandStudioModal: React.FC<
                           <div className="text-[10px] text-[#9aa0a6]">
                             {handoverResult.handover_brief}
                           </div>
+                          <div className="text-[10px] text-[#9aa0a6]">交接完整度：{Number.isFinite(handoverResult.handover_fidelity_score) ? String(handoverResult.handover_fidelity_score) : "未评估"}</div>
                         </div>
                         <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[#81c995]/15 text-[#81c995]">
                           {handoverMode === "PREVIEW_ONLY" ? "沙盘预演" : "已同步交接"}

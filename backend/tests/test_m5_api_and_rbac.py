@@ -166,7 +166,25 @@ def test_full_6_gates_and_physical_rbac_zero_leakage_via_api(tmp_path: Path) -> 
                 },
             )
             assert evo.status_code == 200
-            assert evo.json()["arena_report"]["promoted"] is True
+            report = evo.json()["arena_report"]
+            assert report["candidate_status"] == "CANDIDATE"
+            assert not report["promoted"]
+            assert report["publication_decision"]["missing"] == ["review"]
+            publication = client.post(
+                f"/api/v1/evolution/candidates/{report['proposal_id']}/publish",
+                json={
+                    "reviewer_id": "boss_lin",
+                    "approved_source_hash": report["source_hash"],
+                    "independent_samples": [
+                        {"input_payload": {"weight_kg": 2.5, "order_amount": 101}, "expected_output": 10},
+                        {"input_payload": {"weight_kg": 5.5, "order_amount": 499.99}, "expected_output": 22},
+                        {"input_payload": {"weight_kg": 8.5, "order_amount": 500.01}, "expected_output": 0},
+                    ],
+                },
+            )
+            assert publication.status_code == 200, publication.text
+            assert publication.json()["status"] == "ACTIVE"
+            assert publication.json()["publication_decision"]["accepted"]
 
             # 6. 关卡 5 & 6：超限自动垫层 + 异常局部回滚 + 董事会盲评与师徒反转接管
             pad = client.post(

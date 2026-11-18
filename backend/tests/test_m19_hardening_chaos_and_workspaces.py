@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 from fastapi.testclient import TestClient
 
+from core.claim_gate import decide_claim, digest_ref
 from config import ArachneSettings
 from core.schemas import WorkTicket
 from main import create_app
@@ -466,6 +467,13 @@ def test_worm_ledger_and_overview_scale_benchmark(tmp_path: Path) -> None:
                 facade_bot="COPILOT",
                 status="COMPLETED" if i % 2 == 0 else "OPEN",
                 summary=f"压测工单摘要 #{i}",
+                sanitized_payload={
+                    "completion_scope": "response_prepared",
+                    "claim_decision": decide_claim(
+                        "response_prepared", subject_id=f"TKT_SCALE_{i:04d}", version=1,
+                        evidence={"response": digest_ref(f"压测工单摘要 #{i}")},
+                    ).as_dict(),
+                } if i % 2 == 0 else {},
             )
             await rt.hot_store.upsert_ticket(ticket)
 

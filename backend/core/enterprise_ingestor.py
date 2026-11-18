@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import csv
+from collections import Counter
+from hashlib import sha256
 import io
 import json
 import re
@@ -12,6 +14,7 @@ from typing import Any, Literal, Optional
 from openai import AsyncOpenAI
 
 from core.auth_custody import AuthAndCustodyService
+from core.claim_gate import digest_ref
 from core.schemas import CapabilityBall, UnitSlot
 from core.topology_resolver import resolve_frontline_user_and_slot
 from swarm.evolution_arena import run_skill_in_isolated_subprocess, sandbox_ast_guard
@@ -580,6 +583,12 @@ class EnterpriseIngestor:
                 for r in normalized_records[:6]
             ],
         }
+        supplied_keys = [_pick_row_str(row, (primary_key,)) for row in rows]
+        key_occurrences = Counter(supplied_keys)
+        profile["_evidence_subject_refs"] = [
+            digest_ref(ref) for ref in supplied_keys[:5]
+            if ref and key_occurrences[ref] == 1
+        ]
         return profile, normalized_records
 
     def _parse_csv(self, raw_content: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -1165,7 +1174,9 @@ def execute_skill(payload: dict) -> dict:
         auto_forge_query_skill: bool,
         skill_forge_result: Optional[tuple[str, dict[str, Any]]],
         actor_user_id: Optional[str] = None,
+        source_document_hash: Optional[str] = None,
     ) -> dict[str, Any]:
+        evidence_subject_refs = schema_profile.pop("_evidence_subject_refs", [])
         mounted_slot_id = self._resolve_target_slot(target_slot_id, target_department)
         # REDLINE ownership is derived from actual boss profiles, independently
         # of the requested operational target and any topology fallbacks.
@@ -1328,6 +1339,14 @@ def execute_skill(payload: dict) -> dict:
                     clean_actor = actor_user_id.strip()
                     event_payload["actor_user_id"] = clean_actor
                     event_payload["proposer_id"] = clean_actor
+                    if source_document_hash and detected_fmt in {"CSV", "JSON"}:
+                        event_payload["evidence_data_source"] = {
+                            "ball_id": data_ball.ball_id,
+                            "version": data_ball.version,
+                            "document_hash": source_document_hash,
+                            "content_sha256": sha256(data_ball.content.encode()).hexdigest(),
+                            "subject_ref_hashes": [digest_ref(source_document_hash), *evidence_subject_refs],
+                        }
                 worm_event = vault.append_event(
                     event_kind="ENTERPRISE_DOCUMENT_INGESTED",
                     subtree_root_id="root",
@@ -1416,6 +1435,7 @@ def execute_skill(payload: dict) -> dict:
         auto_forge_query_skill: bool = True,
         sample_id: Optional[str] = None,
         actor_user_id: Optional[str] = None,
+        record_evidence_source: bool = False,
     ) -> dict[str, Any]:
         clean_title, detected_fmt, raw_content, target_department, target_slot_id = (
             self._resolve_ingestion_inputs(
@@ -1445,6 +1465,11 @@ def execute_skill(payload: dict) -> dict:
             if auto_forge_query_skill
             else None
         )
+        source_document_hash = None
+        if record_evidence_source and not sample_id and all(
+            raw_content.strip() != sample["raw_content"].strip() for sample in INGESTION_SAMPLES
+        ):
+            source_document_hash = "sha256:" + sha256(raw_content.strip().encode()).hexdigest()
         return self._finalize_ingestion(
             clean_title=clean_title,
             detected_fmt=detected_fmt,
@@ -1458,4 +1483,5 @@ def execute_skill(payload: dict) -> dict:
             auto_forge_query_skill=auto_forge_query_skill,
             skill_forge_result=skill_forge_result,
             actor_user_id=actor_user_id,
+            source_document_hash=source_document_hash,
         )

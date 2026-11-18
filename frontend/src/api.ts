@@ -283,6 +283,8 @@ export async function sendChatMessage(params: {
   chat_type?: "SINGLE" | "GROUP";
   content: string;
   raw_wechat_forward?: string[];
+  requested_effect?: "business_execution";
+  subject_ref?: string;
 }) {
   const res = await authFetch(`${API_BASE}/api/v1/chat/message`, {
     method: "POST",

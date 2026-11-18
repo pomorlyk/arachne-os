@@ -753,17 +753,19 @@ export const App: React.FC = () => {
               activeBot={activeBot}
               onSelectBot={setActiveBot}
               externalPrompt={pendingQuickPrompt}
-              onSendChat={async (content, rawWechat, overrideBot) => {
+              onSendChat={async (content, rawWechat, overrideBot, effect) => {
                 setBusyAction("chat");
                 try {
-                  await sendChatMessage({
+                  const result = await sendChatMessage({
                     sender_id: account.user_id,
                     role_view: account.role_view,
                     facade_bot: overrideBot ?? activeBot,
                     content,
                     raw_wechat_forward: rawWechat ?? [],
+                    ...effect,
                   });
                   await loadState();
+                  return result;
                 } finally {
                   setBusyAction(null);
                 }

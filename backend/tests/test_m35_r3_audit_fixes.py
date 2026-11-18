@@ -439,7 +439,15 @@ def test_r3_issue_04_restore_prior_keys_proposer_provenance_incubate_403_and_non
             json={"ball_id": mem_cand_id, "independent_approval": True},
         )
         assert res_mem.status_code == 200, res_mem.text
+        decision = res_mem.json()["publication_decision"]
+        assert decision["accepted"] and decision["subject_id"] == mem_cand_id
         assert rt.memory_distiller._candidate_balls[mem_cand_id]["status"] == "ACTIVE"
+        review_record = next(
+            record for record in reversed(rt.vault.read_records())
+            if record.event_kind == "MEMORY_CANDIDATE_BALL_APPROVED"
+            and record.payload["ball_id"] == mem_cand_id
+        )
+        assert review_record.payload["gate_decision"] == decision
 
         # 6. ENTERPRISE_GENESIS_DEPLOYED attribution blocks deployer self-approval
         dep = client.post(
@@ -549,7 +557,7 @@ def test_r3_issue_05_memory_rbac_leader_list_filtering_and_demo_guard(tmp_path: 
     with TestClient(demo_app) as client:
         d_res = client.post(
             "/api/v1/memory/distill",
-            json={"slot_id": "SLOT_FOLLOWUP_01", "mint_candidate_ball": True},
+            json={"slot_id": "SLOT_FOLLOWUP_01", "actor_user_id": "leader_li", "mint_candidate_ball": True},
         )
         assert d_res.status_code == 200
         cand_id = d_res.json()["candidate_balls"][0]["ball_id"]

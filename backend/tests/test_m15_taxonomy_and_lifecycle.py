@@ -91,10 +91,40 @@ def test_midwife_incubate_and_split_classification(tmp_path: Path) -> None:
         assert split_data["mode"] == "BALL_MITOSIS"
         assert len(split_data["created_modules"]) == 2
 
-        # 原模块已淘汰归档，不应再出现在员工活跃列表里
+        report = split_data["arena_report"]
+        assert report["candidate_status"] == "CANDIDATE"
+        child_id = report["minted_ball_id"]
+        custody = client.get("/api/v1/custody/overview?user_id=leader_li").json()
+        active_ids = {b["ball_id"] for b in custody["mounted_balls"]}
+        assert target_id in active_ids
+        assert child_id not in active_ids
+
+        published = client.post(
+            "/api/v1/lifecycle/restore",
+            json={
+                "actor_user_id": "boss_lin",
+                "ball_id": child_id,
+                "independent_approval": True,
+                "approved_source_hash": report["source_hash"],
+                "independent_samples": [
+                    {"input_payload": {"weight_kg": 2.5, "order_amount": 101}, "expected_output": 10},
+                    {"input_payload": {"weight_kg": 5.5, "order_amount": 499.99}, "expected_output": 22},
+                    {"input_payload": {"weight_kg": 8.5, "order_amount": 500.01}, "expected_output": 0},
+                ],
+            },
+        )
+        assert published.status_code == 200, published.text
+        decision = published.json()["publication_decision"]
+        assert decision["accepted"] and decision["subject_id"] == child_id
+        arena_report = next(
+            item for item in app.state.runtime.arena.list_reports()
+            if item.proposal_id == report["proposal_id"]
+        )
+        assert arena_report.promoted and arena_report.publication_decision == decision
         custody = client.get("/api/v1/custody/overview?user_id=leader_li").json()
         active_ids = {b["ball_id"] for b in custody["mounted_balls"]}
         assert target_id not in active_ids
+        assert child_id in active_ids
 
 
 def test_reaper_scan_merge_archive_and_restore(tmp_path: Path) -> None:

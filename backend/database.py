@@ -8,6 +8,7 @@ from sqlalchemy import Integer, String, Text, delete, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from core.claim_gate import require_ticket_claim
 from core.schemas import (
     BorrowedBallLease,
     CapabilityBall,
@@ -174,6 +175,7 @@ class HotStateStore:
             return [SpiderNode.model_validate_json(r.payload_json) for r in rows]
 
     async def upsert_ticket(self, ticket: WorkTicket) -> None:
+        require_ticket_claim(ticket)
         async with self._write_lock:
             async with self._session_factory() as session:
                 row = ORMWorkTicket(
@@ -571,6 +573,11 @@ class HotStateStore:
                     )
                 )
                 await session.commit()
+
+    async def get_capability_ball(self, ball_id: str) -> Optional[CapabilityBall]:
+        async with self._session_factory() as session:
+            row = await session.get(ORMCapabilityBall, ball_id)
+            return CapabilityBall.model_validate_json(row.payload_json) if row else None
 
     async def upsert_capability_ball(
         self, ball: CapabilityBall, source_code: Optional[str] = None

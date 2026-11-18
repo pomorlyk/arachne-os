@@ -74,6 +74,7 @@ async def ingest_enterprise_document(
             auto_forge_query_skill=payload.auto_forge_query_skill,
             sample_id=payload.sample_id,
             actor_user_id=actor_uid,
+            record_evidence_source=account is not None and bool(request.headers.get("authorization")),
         )
         if hasattr(rt, "sync_persistence"):
             await rt.sync_persistence()

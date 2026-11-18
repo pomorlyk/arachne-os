@@ -3,11 +3,22 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastapi import FastAPI
-from fastapi.testclient import TestClient
+from fastapi.testclient import TestClient as BaseTestClient
 
 from config import load_settings
 from main import create_app
 from surfaces.memory_distiller_routes import memory_distiller_router
+
+
+class TestClient(BaseTestClient):
+    def post(self, url, **kwargs):
+        body = kwargs.get("json") or {}
+        actor = body.get("actor_user_id") or body.get("reviewer_user_id")
+        if str(url).startswith("/api/v1/memory/") and actor and "headers" not in kwargs:
+            login = super().post("/api/v1/auth/login", json={"username": actor, "password": "123456"})
+            if login.status_code == 200:
+                kwargs["headers"] = {"Authorization": "Bearer " + login.json()["token"]}
+        return super().post(url, **kwargs)
 
 
 def _build_test_app(tmp_path: Path, db_name: str) -> FastAPI:
@@ -60,7 +71,7 @@ def test_slot_memory_distillation_and_ball_version_auto_upgrade(
 
         distill_res = client.post(
             "/api/v1/memory/distill",
-            json={"slot_id": "SLOT_FOLLOWUP_01", "auto_upgrade_balls": True},
+            json={"slot_id": "SLOT_FOLLOWUP_01", "actor_user_id": "boss_lin", "auto_upgrade_balls": True},
         )
         assert distill_res.status_code == 200
         data = distill_res.json()
@@ -71,18 +82,12 @@ def test_slot_memory_distillation_and_ball_version_auto_upgrade(
 
         for crystal in data["crystals"]:
             assert crystal["tacit_rule"]
-            assert crystal["pitfall_warning"]
-            assert crystal["negotiation_strategy"]
-            assert crystal["optimal_operator_pattern"]
-            assert crystal["confidence_score"] >= 0.8
-
-        # 验证 DATA / AUTHORITY 球版本号已自动 +1 且内容已写入记忆结晶反哺记录
-        assert len(data["upgraded_balls"]) >= 2
-        after_cat_ball = rt.particles.get_ball("BALL_DATA_CATALOG_2026")
-        after_auth_ball = rt.particles.get_ball("BALL_AUTH_FOLLOWUP_QUOTE")
-        assert after_cat_ball.version == before_cat_ver + 1
-        assert after_auth_ball.version == before_auth_ver + 1
-        assert "记忆结晶反哺" in after_cat_ball.content
+            assert crystal["source_evidence_count"] == 1
+            assert crystal["confidence_score"] == 0
+        assert data["upgraded_balls"] == []
+        assert data["candidate_balls"]
+        assert rt.particles.get_ball("BALL_DATA_CATALOG_2026").version == before_cat_ver
+        assert rt.particles.get_ball("BALL_AUTH_FOLLOWUP_QUOTE").version == before_auth_ver
 
         # 验证 WORM 账本已记录 SLOT_MEMORY_DISTILLED
         assert data["worm_event"]["event_kind"] == "SLOT_MEMORY_DISTILLED"
@@ -122,7 +127,7 @@ def test_zero_loss_handover_reclaims_leases_retains_resident_balls_and_binds_new
         handover_res = client.post(
             "/api/v1/memory/zero-loss-handover",
             json={
-                "slot_id": "SLOT_FOLLOWUP_01",
+                "slot_id": "SLOT_FOLLOWUP_01", "actor_user_id": "boss_lin",
                 "outgoing_user_id": "emp_chen",
                 "incoming_user_name": "小吴",
                 "incoming_user_id": "emp_wu_new",
@@ -188,7 +193,7 @@ def test_memory_distillation_without_upgrade_and_blackbox_slot_support(
 
         res_no_upg = client.post(
             "/api/v1/memory/distill",
-            json={"slot_id": "SLOT_LEADER_01", "auto_upgrade_balls": False},
+            json={"slot_id": "SLOT_LEADER_01", "actor_user_id": "boss_lin", "auto_upgrade_balls": False},
         )
         assert res_no_upg.status_code == 200
         no_upg_data = res_no_upg.json()
@@ -199,13 +204,13 @@ def test_memory_distillation_without_upgrade_and_blackbox_slot_support(
         # 对财务黑盒工位执行蒸馏并自动反哺
         res_fin = client.post(
             "/api/v1/memory/distill",
-            json={"slot_id": "SLOT_FINANCE_BOX", "auto_upgrade_balls": True},
+            json={"slot_id": "SLOT_FINANCE_BOX", "actor_user_id": "boss_lin", "auto_upgrade_balls": True},
         )
         assert res_fin.status_code == 200
         fin_data = res_fin.json()
-        assert fin_data["crystal_count"] >= 3
-        assert len(fin_data["upgraded_balls"]) >= 1
-        assert fin_data["upgraded_balls"][0]["new_version"] == 2
+        assert fin_data["crystal_count"] == 0
+        assert fin_data["upgraded_balls"] == []
+        assert fin_data["candidate_balls"] == []
 
 
 def test_memory_crystals_query_and_slot_filtering(tmp_path: Path) -> None:
@@ -218,20 +223,20 @@ def test_memory_crystals_query_and_slot_filtering(tmp_path: Path) -> None:
     with TestClient(app) as client:
         d1 = client.post(
             "/api/v1/memory/distill",
-            json={"slot_id": "SLOT_FOLLOWUP_01", "auto_upgrade_balls": True},
+            json={"slot_id": "SLOT_FOLLOWUP_01", "actor_user_id": "boss_lin", "auto_upgrade_balls": True},
         )
         assert d1.status_code == 200
 
         d2 = client.post(
             "/api/v1/memory/distill",
-            json={"slot_id": "SLOT_WMS_01", "auto_upgrade_balls": True},
+            json={"slot_id": "SLOT_WMS_01", "actor_user_id": "boss_lin", "auto_upgrade_balls": True},
         )
         assert d2.status_code == 200
 
         h1 = client.post(
             "/api/v1/memory/zero-loss-handover",
             json={
-                "slot_id": "SLOT_WMS_01",
+                "slot_id": "SLOT_WMS_01", "actor_user_id": "boss_lin",
                 "outgoing_user_id": "wms_zhao",
                 "incoming_user_name": "新仓储主管老周",
             },
@@ -250,3 +255,150 @@ def test_memory_crystals_query_and_slot_filtering(tmp_path: Path) -> None:
         wms_data = wms_res.json()
         assert 3 <= wms_data["total_crystals"] <= 5
         assert all(c["slot_id"] == "SLOT_WMS_01" for c in wms_data["crystals"])
+
+
+def test_memory_publication_requires_independent_manager_and_bound_evidence(tmp_path: Path) -> None:
+    app = _build_test_app(tmp_path, "memory_review.db")
+    with TestClient(app) as client:
+        rt = app.state.runtime
+        res = client.post("/api/v1/memory/distill", json={
+            "slot_id": "SLOT_FOLLOWUP_01", "actor_user_id": "leader_li",
+            "auto_upgrade_balls": True,
+        })
+        assert res.status_code == 200
+        candidate = res.json()["candidate_balls"][0]
+        ball_id = candidate["ball_id"]
+        path = f"/api/v1/memory/candidate-balls/{ball_id}/decide"
+        assert rt.particles.get_ball(ball_id).status == "CANDIDATE"
+        assert client.post(path, json={"reviewer_user_id": "leader_li"}).status_code == 403
+        assert client.post(path, json={"reviewer_user_id": "emp_chen"}).status_code == 403
+        assert client.post(path, json={}).status_code == 401
+        assert rt.particles.get_ball(ball_id).status == "CANDIDATE"
+        approved = client.post(path, json={"reviewer_user_id": "boss_lin"})
+        assert approved.status_code == 200, approved.text
+        decision = approved.json()["gate_decision"]
+        assert decision["accepted"] and decision["subject_id"] == ball_id
+        assert decision["version"] == str(candidate["candidate_version"])
+        assert set(decision["evidence"]) == {"source", "review", "artifact"}
+        assert rt.particles.get_ball(ball_id).status == "ACTIVE"
+
+
+def test_memory_empty_slot_never_uses_other_slot_tickets(tmp_path: Path) -> None:
+    app = _build_test_app(tmp_path, "memory_empty.db")
+    with TestClient(app) as client:
+        chat = client.post("/api/v1/chat/message", json={
+            "sender_id": "emp_chen", "role_view": "employee", "facade_bot": "COPILOT",
+            "chat_type": "SINGLE", "content": "独有的其他岗位工单标记",
+        })
+        assert chat.status_code == 200
+        result = client.post("/api/v1/memory/distill", json={
+            "slot_id": "SLOT_FINANCE_BOX", "actor_user_id": "boss_lin", "auto_upgrade_balls": True,
+        })
+        assert result.status_code == 200
+        body = result.json()
+        assert body["scanned_context"]["ticket_count"] == 0
+        assert body["crystals"] == [] and body["candidate_balls"] == []
+        assert "独有的其他岗位工单标记" not in result.text
+
+
+def test_memory_candidate_integrity_and_legacy_evidence(tmp_path: Path) -> None:
+    app = _build_test_app(tmp_path, "memory_integrity.db")
+    with TestClient(app) as client:
+        rt = app.state.runtime
+        data = client.post("/api/v1/memory/distill", json={
+            "slot_id": "SLOT_FOLLOWUP_01", "actor_user_id": "leader_li",
+        }).json()
+        ball_id = data["candidate_balls"][0]["ball_id"]
+        distiller = rt.memory_distiller
+        meta = distiller._candidate_balls[ball_id]
+        original_hash = meta["artifact_hash"]
+        meta["artifact_hash"] = "wrong"
+        path = f"/api/v1/memory/candidate-balls/{ball_id}/decide"
+        response = client.post(path, json={"reviewer_user_id": "boss_lin"})
+        assert response.status_code == 422
+        assert rt.particles.get_ball(ball_id).status == "CANDIDATE"
+        meta = distiller._candidate_balls[ball_id]
+        meta["artifact_hash"] = original_hash
+        refs = meta.pop("source_refs")
+        assert client.post(path, json={"reviewer_user_id": "boss_lin"}).status_code == 422
+        assert rt.particles.get_ball(ball_id).status == "CANDIDATE"
+        meta = distiller._candidate_balls[ball_id]
+        meta["source_refs"] = refs
+        assert client.post(path, json={"reviewer_user_id": "boss_lin"}).status_code == 200
+
+
+def test_memory_pending_candidate_evidence_survives_restart(tmp_path: Path) -> None:
+    app = _build_test_app(tmp_path, "memory_restart.db")
+    with TestClient(app) as client:
+        res = client.post("/api/v1/memory/distill", json={
+            "slot_id": "SLOT_FOLLOWUP_01", "actor_user_id": "leader_li",
+        })
+        assert res.status_code == 200
+        ball_id = res.json()["candidate_balls"][0]["ball_id"]
+    restarted = _build_test_app(tmp_path, "memory_restart.db")
+    with TestClient(restarted) as client:
+        result = client.post(f"/api/v1/memory/candidate-balls/{ball_id}/decide", json={
+            "reviewer_user_id": "boss_lin",
+        })
+        assert result.status_code == 200, result.text
+        assert result.json()["gate_decision"]["accepted"]
+
+
+def test_memory_mutations_are_scoped_to_managed_slots(tmp_path: Path) -> None:
+    app = _build_test_app(tmp_path, "memory_scope.db")
+    with TestClient(app) as client:
+        rt = app.state.runtime
+        for actor in ("wms_zhao", "mgr_zhang"):
+            response = client.post("/api/v1/memory/distill", json={
+                "slot_id": "SLOT_FOLLOWUP_01", "actor_user_id": actor,
+            })
+            assert response.status_code == 403
+            response = client.post("/api/v1/memory/zero-loss-handover", json={
+                "slot_id": "SLOT_FOLLOWUP_01", "actor_user_id": actor,
+                "incoming_user_id": "outsider", "incoming_user_name": "Outsider",
+            })
+            assert response.status_code == 403
+        assert rt.containers.get_slot("SLOT_FOLLOWUP_01").occupant_id == "emp_chen"
+        assert client.post("/api/v1/memory/distill", json={"slot_id": "SLOT_FOLLOWUP_01"}).status_code == 401
+        assert client.post("/api/v1/memory/distill", headers={}, json={"slot_id": "SLOT_FOLLOWUP_01", "actor_user_id": "boss_lin"}).status_code == 401
+        candidate = client.post("/api/v1/memory/distill", json={
+            "slot_id": "SLOT_FOLLOWUP_01", "actor_user_id": "leader_li",
+        }).json()["candidate_balls"][0]
+        path = f"/api/v1/memory/candidate-balls/{candidate['ball_id']}/decide"
+        for reviewer in ("wms_zhao", "mgr_zhang"):
+            assert client.post(path, json={"reviewer_user_id": reviewer}).status_code == 403
+        assert rt.particles.get_ball(candidate["ball_id"]).status == "CANDIDATE"
+        assert client.post(path, json={"reviewer_user_id": "boss_lin"}).status_code == 200
+
+
+def test_memory_excludes_pending_simulation_and_unverified_tickets(tmp_path: Path) -> None:
+    from core.schemas import WorkTicket
+    from core.claim_gate import decide_claim
+    app = _build_test_app(tmp_path, "memory_evidence.db")
+    with TestClient(app) as client:
+        rt = app.state.runtime
+        def ticket(tid: str, status: str, summary: str, payload: dict) -> WorkTicket:
+            return WorkTicket(ticket_id=tid, subtree_root_id="root", node_id="node_finance",
+                              initiator_id="fin_wang", slot_id="SLOT_FINANCE_BOX",
+                              facade_bot="COPILOT", status=status, summary=summary,
+                              sanitized_payload=payload)
+        simulation = decide_claim("simulation_completed", subject_id="SIM", version=1,
+                                  evidence={"scenario": "scenario:1"}).as_dict()
+        execution = decide_claim("business_execution", subject_id="REAL", version=1,
+                                 evidence={"authorization": "auth:1", "receipt": "receipt:1"}).as_dict()
+        tickets = [ticket("PENDING", "PENDING_CONTEXT", "PENDING_SECRET_MARKER", {}),
+                   ticket("SIM", "COMPLETED", "SIM_SECRET_MARKER", {"simulation": True, "claim_decision": simulation}),
+                   ticket("LEGACY", "COMPLETED", "LEGACY_SECRET_MARKER", {}),
+                   ticket("REAL", "COMPLETED", "VERIFIED_REQUEST_MARKER", {"claim_decision": execution})]
+        async def list_tickets():
+            return tickets
+        rt.hot_store.list_tickets = list_tickets
+        result = client.post("/api/v1/memory/distill", json={
+            "slot_id": "SLOT_FINANCE_BOX", "actor_user_id": "boss_lin",
+        })
+        assert result.status_code == 200, result.text
+        assert result.json()["crystal_count"] == 1
+        assert "VERIFIED_REQUEST_MARKER" in result.text
+        assert "非事实认证" in result.text
+        for marker in ("PENDING_SECRET_MARKER", "SIM_SECRET_MARKER", "LEGACY_SECRET_MARKER"):
+            assert marker not in result.text

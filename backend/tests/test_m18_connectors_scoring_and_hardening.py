@@ -325,11 +325,14 @@ def test_3d_replaceability_difflib_soft_ceiling_and_cave_distillation(
         assert soft_slot.replaceability_breakdown["soft_skill_capped"] is True
 
         # 3. SLOT_CAVE_* 长记忆蒸馏产出 CANDIDATE DATA 球并经领导审批激活挂载
+        rt.auth_custody.sync_accounts_from_containers()
+        leader_uid = rt.auth_custody.account_directory[emp_uid]["supervisor_id"]
         before_slot_balls = set(rt.containers.get_slot(emp_sid).ball_ids)
         distill_res = client.post(
             "/api/v1/memory/distill",
             json={
                 "slot_id": emp_sid,
+                "actor_user_id": leader_uid,
                 "auto_upgrade_balls": True,
                 "mint_candidate_ball": True,
             },

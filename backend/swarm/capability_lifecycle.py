@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections import Counter
 from datetime import datetime, timezone
 import hashlib
@@ -11,7 +12,8 @@ from typing import Any, Literal, Optional
 import numpy as np
 
 from core.auth_custody import AuthAndCustodyService
-from core.schemas import CapabilityBall
+from core.claim_gate import decide_claim, digest_ref
+from core.schemas import CapabilityBall, VaultRecord
 from swarm.evolution_arena import (
     NormalizedResultComparator,
     _has_meaningful_expected_output,
@@ -322,13 +324,11 @@ class CapabilityLifecycleEngine:
         sandbox_dir = Path(
             getattr(settings, "sandbox_workspace_dir", "/tmp/arachne_sandbox_workspace")
         )
-        script_p = Path(ball.executable_code_path)
-        if not script_p.is_absolute():
-            script_p = sandbox_dir / script_p
         try:
-            if script_p.exists() and script_p.is_file():
-                code_txt = script_p.read_text(encoding="utf-8")
-                return hashlib.sha256(code_txt.encode()).hexdigest()
+            root = sandbox_dir.resolve()
+            script_p = (root / ball.executable_code_path).resolve()
+            if script_p.is_relative_to(root) and script_p.is_file():
+                return hashlib.sha256(script_p.read_bytes()).hexdigest()
         except Exception:
             pass
         return None
@@ -737,6 +737,9 @@ class CapabilityLifecycleEngine:
                     "target_ball_id": target_ball_id,
                     "target_title": target_ball.title,
                     "previous_status": target_ball.status,
+                    "previous_version": target_ball.version,
+                    "content_hash": digest_ref(target_ball.content),
+                    "source_hash": self._compute_skill_source_hash(target_ball),
                     "affected_slots": affected_slots,
                     "reason": reason or "手动淘汰下线归档",
                 },
@@ -769,7 +772,7 @@ class CapabilityLifecycleEngine:
             raise KeyError(f"未找到目标保留模块: {merge_into_ball_id}")
 
         self._ensure_manage_permission(actor_user_id, merge_into_ball_id)
-        if keep_ball.status != "ACTIVE":
+        if target_ball.status != "ACTIVE" or keep_ball.status != "ACTIVE":
             raise PermissionError("候选模块须先独立审核发布，不能通过合并自动启用")
         if keep_ball.ball_type != target_ball.ball_type:
             raise ValueError("只能合并相同类型的能力模块")
@@ -819,6 +822,9 @@ class CapabilityLifecycleEngine:
                 "target_ball_id": target_ball_id,
                 "merge_into_ball_id": merge_into_ball_id,
                 "previous_status": target_ball.status,
+                "previous_version": target_ball.version,
+                "content_hash": digest_ref(target_ball.content),
+                "source_hash": self._compute_skill_source_hash(target_ball),
                 "affected_slots": affected_slots,
                 "reason": reason or "合并重复模块并保留主版本",
             },
@@ -903,6 +909,166 @@ class CapabilityLifecycleEngine:
             ),
         }
 
+    @staticmethod
+    def _archive_origin(ball_id: str, records: list[VaultRecord]) -> tuple[VaultRecord | None, str | None]:
+        for record in reversed(records):
+            payload = record.payload
+            if (
+                record.event_kind in ("MODULE_REAPED_ARCHIVED", "MODULE_REAPED_MERGED")
+                and payload.get("target_ball_id") == ball_id
+                and payload.get("previous_status") != "DEPRECATED"
+            ):
+                return record, payload.get("previous_status")
+            if record.event_kind == "BALL_MITOSIS_COMPLETED" and payload.get("parent_ball_id") == ball_id:
+                return record, payload.get("previous_parent_status")
+        return None, None
+
+    @staticmethod
+    def _candidate_source(ball_id: str, records: list[VaultRecord]) -> VaultRecord | None:
+        for record in reversed(records):
+            if record.event_kind not in (
+                "MODULE_INCUBATED",
+                "BALL_MITOSIS_CANDIDATES_CREATED",
+                "BALL_MITOSIS_COMPLETED",
+                "POLICY_DECOMPOSED_TO_BALLS",
+                "ENTERPRISE_DOCUMENT_INGESTED",
+                "ENTERPRISE_GENESIS_DEPLOYED",
+            ):
+                continue
+            payload = record.payload
+            if record.event_kind == "BALL_MITOSIS_COMPLETED" and payload.get("triggered_by_proposal_id"):
+                continue
+            if not (payload.get("actor_user_id") or payload.get("proposer_id")):
+                continue
+            if any(payload.get(key) == ball_id for key in ("ball_id", "target_ball_id", "minted_ball_id")):
+                return record
+            if any(
+                ball_id in (payload.get(key) or [])
+                for key in ("child_ball_ids", "minted_ball_ids", "created_ball_ids", "candidate_ball_ids", "ball_ids")
+            ):
+                return record
+        return None
+
+    def _restore_publication(
+        self, ball: CapabilityBall, records: list[VaultRecord], origin: VaultRecord | None,
+        managed: bool,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        artifact = (
+            self._compute_skill_source_hash(ball)
+            if ball.ball_type == "SKILL"
+            else hashlib.sha256(ball.content.encode()).hexdigest()
+        )
+        if origin is not None:
+            archived = origin.payload
+            if "previous_version" in archived and (
+                ball.version != archived["previous_version"] + 1
+                or archived.get("content_hash") != digest_ref(ball.content)
+                or (ball.ball_type == "SKILL" and archived.get("source_hash") != artifact)
+            ):
+                raise ValueError("归档模块的版本、内容或源码与归档记录不一致")
+
+        for record in reversed(records):
+            if origin is not None and record.seq >= origin.seq:
+                continue
+            if record.event_kind == "ARENA_CANDIDATE_REVIEWED":
+                decision = record.payload.get("publication_decision")
+            elif record.event_kind == "MEMORY_CANDIDATE_BALL_APPROVED":
+                decision = record.payload.get("gate_decision")
+            elif (
+                record.event_kind == "CANDIDATE_INDEPENDENTLY_APPROVED_RESTORE"
+                and record.payload.get("review")
+            ):
+                decision = record.payload.get("publication_decision")
+            else:
+                continue
+            if not isinstance(decision, dict) or not decision.get("accepted") or decision.get("subject_id") != ball.ball_id:
+                continue
+            if (
+                decision != decide_claim(
+                    "rule_publication",
+                    subject_id=ball.ball_id,
+                    version=decision.get("version"),
+                    evidence=decision.get("evidence", {}),
+                ).as_dict()
+                or not artifact
+                or decision["evidence"]["artifact"] != f"sha256:{artifact}"
+                or int(decision["version"]) > ball.version
+            ):
+                raise ValueError("模块内容与原始发布证据不一致，请重新提交审核")
+            return decision, f"sha256:{record.record_hash}"
+        if managed:
+            raise PermissionError("受管模块缺少原始发布证据，请重新提交审核")
+        return None, None
+
+    async def _review_incubated_candidate(
+        self, ball: CapabilityBall, actor_user_id: str, source: VaultRecord,
+        approved_source_hash: str | None, samples: list[dict[str, Any]],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        artifact_hash = hashlib.sha256(ball.content.encode()).hexdigest()
+        review = {"reviewer_id": actor_user_id}
+        if ball.ball_type == "SKILL":
+            settings = self._rt.settings
+            sandbox_dir = Path(settings.sandbox_workspace_dir).resolve()
+            if not ball.executable_code_path:
+                raise PermissionError("候选计算工具缺少可执行脚本实现，禁止恢复启用")
+            script_path = (sandbox_dir / ball.executable_code_path).resolve()
+            if not script_path.is_relative_to(sandbox_dir):
+                raise ValueError("候选技能脚本不在隔离工作区")
+            code = script_path.read_bytes()
+            artifact_hash = hashlib.sha256(code).hexdigest()
+            if approved_source_hash != artifact_hash:
+                raise ValueError("候选技能恢复校验失败：源码哈希与审核哈希不匹配")
+            if not 3 <= len(samples) <= 100:
+                raise ValueError("候选技能独立审批恢复需要 3 至 100 组独立业务样本")
+            for sample in samples:
+                if (
+                    not isinstance(sample, dict)
+                    or not isinstance(sample.get("input_payload"), dict)
+                    or not _has_meaningful_expected_output(sample.get("expected_output"))
+                ):
+                    raise ValueError("每组独立审批样本均须包含 input_payload 与明确的期望输出")
+                json.dumps(sample, allow_nan=False)
+            if len({digest_ref(sample["input_payload"]) for sample in samples}) < 3:
+                raise ValueError("独立审批样本须包含至少 3 组不同的输入载荷")
+            sandbox_ast_guard(code.decode())
+            outputs = await asyncio.to_thread(
+                run_skill_in_isolated_subprocess,
+                script_path=script_path,
+                sandbox_dir=sandbox_dir,
+                input_payloads=[sample["input_payload"] for sample in samples],
+                timeout_seconds=settings.sandbox_timeout_seconds,
+                max_memory_mb=settings.sandbox_max_memory_mb,
+                max_output_bytes=settings.sandbox_max_output_bytes,
+            )
+            for idx, sample in enumerate(samples):
+                out = outputs[idx] if idx < len(outputs) else {}
+                if not out.get("ok") or not NormalizedResultComparator.is_equivalent(
+                    sample["expected_output"], out.get("output")
+                ):
+                    raise ValueError(f"独立审批样本 #{idx + 1} 净室执行未通过校验")
+            if hashlib.sha256(script_path.read_bytes()).hexdigest() != artifact_hash:
+                raise ValueError("候选技能源码在审核期间已变更")
+            if self._particles.get_ball(ball.ball_id) != ball:
+                raise ValueError("候选技能版本在审核期间已变更")
+            review["samples"] = [
+                {**sample, "actual_output": out["output"]}
+                for sample, out in zip(samples, outputs)
+            ]
+
+        decision = decide_claim(
+            "rule_publication",
+            subject_id=ball.ball_id,
+            version=ball.version + 1,
+            evidence={
+                "source": f"sha256:{source.record_hash}",
+                "review": digest_ref(review),
+                "artifact": f"sha256:{artifact_hash}",
+            },
+        )
+        if not decision.accepted:
+            raise ValueError("候选模块未通过发布证据门禁")
+        return decision.as_dict(), review
+
     async def restore_module(
         self,
         actor_user_id: str,
@@ -917,173 +1083,141 @@ class CapabilityLifecycleEngine:
         if ball is None:
             raise KeyError(f"未找到待恢复的能力模块: {ball_id}")
         actor_prof = self._ensure_manage_permission(actor_user_id, ball_id)
+        if not self._vault.verify_chain_integrity().intact:
+            raise ValueError("审计记录完整性校验失败，无法恢复模块")
+        records = self._vault.read_records()
+        arena = getattr(self._rt, "arena", None)
+        proposal = next(
+            ((pid, candidate) for pid, candidate in getattr(arena, "_candidates", {}).items()
+             if candidate.get("ball_id") == ball_id),
+            None,
+        )
+        distiller = getattr(self._rt, "memory_distiller", None)
+        memory_meta = getattr(distiller, "_candidate_balls", {}).get(ball_id)
+        is_memory = memory_meta is not None or any(
+            record.event_kind == "SLOT_MEMORY_DISTILLED"
+            and ball_id in record.payload.get("candidate_ball_ids", [])
+            for record in records
+        ) or (
+            ball.status == "CANDIDATE"
+            and ball.ball_type == "DATA" and "经验蒸馏" in ball.domain_tags
+        )
+        is_managed = is_memory or proposal is not None or any(
+            record.event_kind == "ARENA_EVALUATED" and record.payload.get("minted_ball_id") == ball_id
+            for record in records
+        )
+        origin, previous_status = self._archive_origin(ball_id, records)
+        requires_review = ball.status == "CANDIDATE"
+        if ball.status == "DEPRECATED" and previous_status != "ACTIVE":
+            raise PermissionError("未发布模块已归档，请重新提交候选并完成独立审核")
 
-        requires_independent_review = False
-        if ball.status == "CANDIDATE":
-            requires_independent_review = True
-        elif ball.status == "DEPRECATED":
-            for record in reversed(self._vault.read_records()):
-                payload = record.payload
-                if (
-                    record.event_kind
-                    in ("MODULE_REAPED_ARCHIVED", "MODULE_REAPED_MERGED")
-                    and payload.get("target_ball_id") == ball_id
-                ):
-                    if payload.get("previous_status") == "DEPRECATED":
-                        continue
-                    if payload.get("previous_status") != "ACTIVE":
-                        requires_independent_review = True
-                    break
-                if (
-                    record.event_kind == "BALL_MITOSIS_COMPLETED"
-                    and payload.get("parent_ball_id") == ball_id
-                ):
-                    if payload.get("previous_parent_status") != "ACTIVE":
-                        requires_independent_review = True
-                    break
-            else:
-                requires_independent_review = True
-
-        if requires_independent_review:
+        if requires_review:
             proposer_id = self._resolve_proposer_id(ball_id)
             if proposer_id and actor_user_id == proposer_id:
                 raise PermissionError("发起人不得自审启用自己提议的候选模块")
-            if not independent_approval:
-                raise PermissionError(
-                    "候选或未验证归档模块须通过独立审批（independent_approval=True），不能直接恢复上线"
-                )
-            if actor_prof.role_view not in ("leader", "manager", "boss"):
-                raise PermissionError("仅主管或管理层可执行独立审批恢复")
-            if ball.ball_type == "SKILL":
-                if not ball.executable_code_path:
-                    raise PermissionError("候选计算工具缺少可执行脚本实现，禁止恢复启用")
-                settings = getattr(self._rt, "settings", None)
-                sandbox_dir = Path(
-                    getattr(settings, "sandbox_workspace_dir", "/tmp/arachne_sandbox_workspace")
-                )
-                script_p = Path(ball.executable_code_path)
-                if not script_p.is_absolute():
-                    script_p = sandbox_dir / script_p
-                code_txt = script_p.read_text(encoding="utf-8")
-                actual_hash = hashlib.sha256(code_txt.encode()).hexdigest()
-                if not approved_source_hash or approved_source_hash != actual_hash:
-                    raise ValueError("候选技能恢复校验失败：源码哈希与审核哈希不匹配")
-                if not independent_samples or len(independent_samples) < 3:
-                    raise ValueError("候选技能独立审批恢复至少需要 3 组独立业务样本")
-                for s in independent_samples:
-                    if (
-                        not isinstance(s, dict)
-                        or not isinstance(s.get("input_payload"), dict)
-                        or "expected_output" not in s
-                        or s["expected_output"] is None
-                    ):
-                        raise ValueError("每组独立审批样本均须包含 input_payload 与明确的期望输出")
-                    if not _has_meaningful_expected_output(s.get("expected_output")):
-                        raise ValueError("每组独立审批样本均须包含明确的期望输出")
-                    json.dumps(s, allow_nan=False)
-                keys = [
-                    json.dumps(s["input_payload"], sort_keys=True, allow_nan=False)
-                    for s in independent_samples
-                ]
-                prior_keys: set[str] = set()
-                arena = getattr(self._rt, "arena", None)
-                if arena is not None:
-                    matched_prop_ids: set[str] = set()
-                    for cand_pid, cand in (getattr(arena, "_candidates", {}) or {}).items():
-                        if not isinstance(cand, dict) or cand.get("ball_id") != ball_id:
-                            continue
-                        matched_prop_ids.add(str(cand_pid))
-                        for sample_key in ("default_samples", "samples"):
-                            for ds in cand.get(sample_key) or []:
-                                if isinstance(ds, dict) and isinstance(ds.get("input_payload"), dict):
-                                    prior_keys.add(
-                                        json.dumps(ds["input_payload"], sort_keys=True, allow_nan=False)
-                                    )
-                    for rep in getattr(arena, "_reports", []) or []:
-                        if (
-                            getattr(rep, "minted_ball_id", None) == ball_id
-                            or getattr(rep, "proposal_id", None) in matched_prop_ids
-                        ):
-                            for sr in getattr(rep, "sample_results", []) or []:
-                                inp = (
-                                    sr.get("input_payload")
-                                    if isinstance(sr, dict)
-                                    else getattr(sr, "input_payload", None)
-                                )
-                                if isinstance(inp, dict):
-                                    prior_keys.add(
-                                        json.dumps(inp, sort_keys=True, allow_nan=False)
-                                    )
-                if len(set(keys)) < 3 or not (set(keys) - prior_keys):
-                    raise ValueError("独立审批样本须包含至少 3 组不同的输入载荷，且不得仅重放合成基准样本")
-                sandbox_ast_guard(code_txt)
-                outputs = run_skill_in_isolated_subprocess(
-                    script_path=script_p,
-                    sandbox_dir=sandbox_dir,
-                    input_payloads=[s["input_payload"] for s in independent_samples],
-                    timeout_seconds=float(getattr(settings, "sandbox_timeout_seconds", 3.0)),
-                )
-                for idx, sample in enumerate(independent_samples):
-                    out = outputs[idx] if idx < len(outputs) else {}
-                    if not out.get("ok") or not NormalizedResultComparator.is_equivalent(
-                        sample.get("expected_output"), out.get("output")
-                    ):
-                        raise ValueError(f"独立审批样本 #{idx + 1} 净室执行未通过校验")
+            if not independent_approval or actor_prof.role_view not in ("leader", "manager", "boss"):
+                raise PermissionError("候选模块须经管理层独立审批")
 
-        auth_svc = self._get_auth_custody()
         if target_slot_id:
             requested_slots = [self._containers.get_slot(target_slot_id).slot_id]
         else:
             valid_slots = {slot.slot_id for slot in self._containers.list_slots()}
-            requested_slots = [
-                slot_id for slot_id in ball.owner_slot_ids if slot_id in valid_slots
-            ]
+            requested_slots = [sid for sid in ball.owner_slot_ids if sid in valid_slots]
             if not requested_slots:
                 requested_slots = [actor_prof.slot_id]
+        if requires_review and proposal is not None:
+            proposal_id, candidate = proposal
+            publication_slot = (
+                candidate.get("target_slot_id")
+                or self._containers.get_profile(candidate["proposer_id"]).slot_id
+            )
+            requested_slots = list(dict.fromkeys([*([target_slot_id] if target_slot_id else []), publication_slot]))
+            mitosis = arena._mitosis_links.get(proposal_id)
+            if mitosis:
+                parent_id = mitosis["parent_ball_id"]
+                requested_slots = list(dict.fromkeys([
+                    *requested_slots,
+                    *(slot.slot_id for slot in self._containers.list_slots()
+                      if parent_id in slot.ball_ids),
+                ]))
+        elif requires_review and is_memory and memory_meta and memory_meta.get("target_slot_id"):
+            requested_slots = list(dict.fromkeys([
+                *([target_slot_id] if target_slot_id else []),
+                memory_meta["target_slot_id"],
+            ]))
+
+        auth_svc = self._get_auth_custody()
         for slot_id in requested_slots:
             if hasattr(auth_svc, "assert_can_manage_target_slot"):
                 auth_svc.assert_can_manage_target_slot(actor_user_id, slot_id)
             elif actor_prof.role_view != "boss":
                 raise PermissionError("缺少目标岗位管理权校验，不能恢复挂载")
 
-        restored = ball.model_copy(
-            update={"status": "ACTIVE", "version": ball.version + 1}
-        )
-        self._particles.register_ball(restored, record_to_vault=False)
-        mem_dist = getattr(self._rt, "memory_distiller", None)
-        cand_map = getattr(mem_dist, "_candidate_balls", None) if mem_dist is not None else None
-        if isinstance(cand_map, dict) and ball_id in cand_map and isinstance(cand_map[ball_id], dict):
-            cand_map[ball_id]["status"] = "ACTIVE"
-            cand_map[ball_id]["reviewed_by"] = actor_user_id
-            cand_map[ball_id]["decided_at"] = datetime.now(timezone.utc).isoformat()
-        mounted_slots = []
-        for slot_id in requested_slots:
-            self._containers.attach_ball_to_slot(slot_id, ball_id)
-            mounted_slots.append(slot_id)
-
-        scoring = getattr(self._rt, "scoring", None)
-        if restored.ball_type == "SKILL" and scoring is not None and hasattr(scoring, "refresh_slot_skill_coverage"):
-            for sid in mounted_slots:
-                try:
-                    scoring.refresh_slot_skill_coverage(sid, self._particles)
-                except Exception:
-                    pass
+        review = None
+        original_publication = None
+        if requires_review and proposal is not None:
+            result = await arena.publish_candidate(
+                proposal[0], actor_user_id,
+                approved_source_hash=approved_source_hash or "",
+                independent_samples=independent_samples or [],
+            )
+            if result["status"] != "ACTIVE":
+                raise ValueError("独立审批样本净室执行未通过校验")
+            decision = result["publication_decision"]
+            restored = self._particles.get_ball(ball_id)
+        elif requires_review and is_memory:
+            if not memory_meta:
+                raise ValueError("经验蒸馏候选缺少发布来源，请重新蒸馏")
+            result = distiller.decide_candidate_ball(ball_id, reviewer_user_id=actor_user_id)
+            decision = result["gate_decision"]
+            restored = self._particles.get_ball(ball_id)
+        else:
+            if requires_review:
+                source = self._candidate_source(ball_id, records)
+                if source is None or not proposer_id or is_managed:
+                    raise ValueError("候选模块缺少可验证的提案来源，请重新提交审核")
+                decision, review = await self._review_incubated_candidate(
+                    ball, actor_user_id, source, approved_source_hash, independent_samples or [],
+                )
+            else:
+                decision, original_publication = self._restore_publication(
+                    ball, records, origin if ball.status == "DEPRECATED" else None, is_managed,
+                )
+            restored = ball.model_copy(update={"status": "ACTIVE", "version": ball.version + 1})
 
         worm_rec = self._vault.append_event(
-            event_kind="CANDIDATE_INDEPENDENTLY_APPROVED_RESTORE" if requires_independent_review else "MODULE_RESTORED",
+            event_kind="CANDIDATE_INDEPENDENTLY_APPROVED_RESTORE" if requires_review else "MODULE_RESTORED",
             subtree_root_id="root",
             actor_slot_id=actor_prof.slot_id,
             payload={
                 "actor_user_id": actor_user_id,
                 "ball_id": ball_id,
-                "mounted_slots": mounted_slots,
+                "mounted_slots": requested_slots,
                 "independent_approval": independent_approval,
+                "publication_decision": decision,
+                "original_publication": original_publication,
+                "review": review,
             },
         )
+        self._particles.register_ball(restored, record_to_vault=False)
+        if memory_meta is not None:
+            memory_meta["status"] = "ACTIVE"
+        for slot_id in requested_slots:
+            self._containers.attach_ball_to_slot(slot_id, ball_id)
+
+        scoring = getattr(self._rt, "scoring", None)
+        if restored.ball_type == "SKILL" and scoring is not None and hasattr(scoring, "refresh_slot_skill_coverage"):
+            for sid in requested_slots:
+                try:
+                    scoring.refresh_slot_skill_coverage(sid, self._particles)
+                except Exception:
+                    pass
+
         return {
             "ok": True,
             "restored_ball": restored.model_dump(),
-            "mounted_slots": mounted_slots,
+            "mounted_slots": requested_slots,
             "worm_event": worm_rec.model_dump(),
-            "summary": f"已恢复启用《{restored.title}》，并挂载至 {len(mounted_slots)} 个岗位",
+            "publication_decision": decision,
+            "summary": f"已恢复启用《{restored.title}》，并挂载至 {len(requested_slots)} 个岗位",
         }

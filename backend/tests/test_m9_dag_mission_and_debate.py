@@ -71,9 +71,22 @@ def test_execute_dag_mission_steel_lock_sandbox_and_redline_debate(
                 "natural_instruction": "运费规则：首重3公斤10元，续重每公斤4元，满500元免运费",
             },
         ).json()["arena_report"]
-        assert (
-            proposal["benchmark_source"] == "VAULT_HISTORICAL" and proposal["promoted"]
+        assert proposal["benchmark_source"] == "VAULT_HISTORICAL"
+        assert proposal["candidate_status"] == "CANDIDATE"
+        publication = client.post(
+            f"/api/v1/evolution/candidates/{proposal['proposal_id']}/publish",
+            json={
+                "reviewer_id": "boss_lin",
+                "approved_source_hash": proposal["source_hash"],
+                "independent_samples": [
+                {"input_payload": {"weight_kg": 2.5, "order_amount": 101}, "expected_output": 10},
+                {"input_payload": {"weight_kg": 5.5, "order_amount": 499.99}, "expected_output": 22},
+                {"input_payload": {"weight_kg": 8.5, "order_amount": 500.01}, "expected_output": 0},
+                ],
+            },
         )
+        assert publication.status_code == 200, publication.text
+        assert publication.json()["status"] == "ACTIVE"
         rt = app.state.runtime
         # Install only the genuinely validated tool in this successful planning fixture.
         for slot in rt.containers.list_slots():

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from core.claim_gate import decide_claim, digest_ref
 from config import load_settings
 from core.blackbox_vault import BlackBoxVault
 from core.llm_gateway import LLMGateway, sanitize_l1_text
@@ -107,6 +108,13 @@ async def test_hot_state_surgical_subtree_restore_preserves_siblings_and_audit(
         facade_bot="COPILOT",
         status="COMPLETED",
         summary="合法历史询价单",
+        sanitized_payload={
+            "completion_scope": "response_prepared",
+            "claim_decision": decide_claim(
+                "response_prepared", subject_id="T_A1", version=1,
+                evidence={"response": digest_ref("合法历史询价单")},
+            ).as_dict(),
+        },
     )
     await store.upsert_ticket(t_a1)
 

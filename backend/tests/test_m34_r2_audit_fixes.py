@@ -279,6 +279,7 @@ def test_r2_issue_05_memory_distiller_anti_self_review_and_rbac(tmp_path: Path) 
         emp_headers = _login(client, "emp_chen")
         leader_headers = _login(client, "leader_li")
         mgr_headers = _login(client, "mgr_zhang")
+        boss_headers = _login(client, "boss_lin")
 
         # Unauthenticated rejected with 401
         assert client.post("/api/v1/memory/distill", json={"slot_id": "SLOT_FOLLOWUP_01"}).status_code == 401
@@ -314,7 +315,7 @@ def test_r2_issue_05_memory_distiller_anti_self_review_and_rbac(tmp_path: Path) 
         cand_id = cands[0]["ball_id"]
         assert cands[0]["proposer_id"] == "leader_li"
 
-        listed = client.get("/api/v1/memory/candidate-balls?slot_id=SLOT_FOLLOWUP_01", headers=mgr_headers)
+        listed = client.get("/api/v1/memory/candidate-balls?slot_id=SLOT_FOLLOWUP_01", headers=boss_headers)
         assert listed.status_code == 200
         listed_item = next(x for x in listed.json()["candidate_balls"] if x["ball_id"] == cand_id)
         assert listed_item["proposer_id"] == "leader_li"
@@ -331,8 +332,8 @@ def test_r2_issue_05_memory_distiller_anti_self_review_and_rbac(tmp_path: Path) 
         # Independent reviewer (mgr_zhang) can approve
         mgr_decide = client.post(
             f"/api/v1/memory/candidate-balls/{cand_id}/decide",
-            headers=mgr_headers,
-            json={"approve": True, "reviewer_user_id": "mgr_zhang", "comment": "独立复核通过"},
+            headers=boss_headers,
+            json={"approve": True, "reviewer_user_id": "boss_lin", "comment": "独立复核通过"},
         )
         assert mgr_decide.status_code == 200, mgr_decide.text
         assert mgr_decide.json()["ball"]["status"] == "ACTIVE"
@@ -357,7 +358,7 @@ def test_r2_issue_05_memory_distiller_anti_self_review_and_rbac(tmp_path: Path) 
         # Default distill on SLOT_LEADER_01 attributes proposer to occupant leader_li
         d_res = client.post(
             "/api/v1/memory/distill",
-            json={"slot_id": "SLOT_LEADER_01", "mint_candidate_ball": True},
+            json={"slot_id": "SLOT_LEADER_01", "actor_user_id": "leader_li", "mint_candidate_ball": True},
         )
         assert d_res.status_code == 200
         leader_cand = d_res.json()["candidate_balls"][0]
