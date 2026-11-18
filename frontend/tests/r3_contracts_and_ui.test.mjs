@@ -230,6 +230,27 @@ test("DAG 计划、审批和未知状态分别渲染，终态限定为推演", (
   }
 });
 
+test("DAG 分别展示计划输入依赖和执行回执记录的实际输入", () => {
+  const render = (props) => mod.renderToStaticMarkup(mod.createElement(mod.DagInputProvenance, props));
+  const source = { source_node_id: "DAG_STEP_01", source_field: "available" };
+  const planned = render({ kind: "planned", fields: { stock: source } });
+  assert.match(planned, /计划输入依赖/);
+  assert.match(planned, /DAG_STEP_01\.available<\/code> → <code>stock/);
+  assert.doesNotMatch(planned, /已使用|上游回执| = /);
+
+  const used = render({
+    kind: "used",
+    fields: { stock: { ...source, source_execution_id: "SKEX_01" } },
+    inputPayload: { stock: 0, manualValue: 99 },
+  });
+  assert.match(used, /已使用的上游输入/);
+  assert.match(used, /DAG_STEP_01\.available<\/code> → <code>stock<\/code><code> = 0/);
+  assert.match(used, /上游回执 <code>SKEX_01/);
+  assert.doesNotMatch(used, /manualValue| = 99/);
+  assert.equal(render({ kind: "planned" }), "");
+  assert.equal(render({ kind: "used", fields: {}, inputPayload: { stock: 0 } }), "");
+});
+
 test("R3-ISSUE-12: SwarmWarRoomModal 渲染 slot_title 与 suggested_borrow_balls 结构化标题", () => {
   const src = readComp("SwarmWarRoomModal.tsx");
   assert.ok(src.includes("slot_title"), "dag_nodes 应优先读取 node.slot_title");

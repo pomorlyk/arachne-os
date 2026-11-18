@@ -230,14 +230,14 @@ def extract_skill_io_contract(source: str) -> dict[str, Any]:
     inputs: dict[str, dict[str, Any]] = {}
     for field in ast_fields:
         spec = dict(explicit_inputs.get(field, {}))
-        aliases = list(spec.get("aliases") or _SKILL_ALIAS_TABLE.get(field, ()))
+        aliases = list(spec.get("aliases") or (() if "unit" in spec else _SKILL_ALIAS_TABLE.get(field, ())))
         spec.setdefault("aliases", aliases)
         spec.setdefault("default", None)
         inputs[field] = spec
     for field, spec in explicit_inputs.items():
         if field not in inputs:
             s = dict(spec)
-            s.setdefault("aliases", list(_SKILL_ALIAS_TABLE.get(field, ())))
+            s.setdefault("aliases", [] if "unit" in s else list(_SKILL_ALIAS_TABLE.get(field, ())))
             s.setdefault("default", None)
             inputs[field] = s
     return {"inputs": inputs, "outputs": explicit_outputs}
@@ -1291,9 +1291,12 @@ class LLMGateway:
                             "content": (
                                 "你是 Arachne-OS 的 ArtisanAgent。请将用户的业务规则转化为 JSON: "
                                 '{"title": "...", "domain_tags": ["..."], "code": "..."}。'
-                                "code 必须仅定义 def execute_skill(payload: dict) -> dict，仅允许导入 "
+                                "code 定义 def execute_skill(payload: dict) -> dict，可附带字面量 SKILL_CONTRACT，仅允许导入 "
                                 "math, json, re, datetime, decimal, collections, statistics，"
-                                '返回 {"status": "ok", "result": 数值}。严禁使用任何双下划线属性或危险函数。\n'
+                                '保留返回字段 status 和 result。用户规则明确给出业务字段、单位和类型时，'
+                                '在 SKILL_CONTRACT 的 inputs 和 outputs 中给对应具名字段声明 type（integer 或 number）和 unit，'
+                                '并将具名输出与 result 一起返回。只声明原规则能够确定的含义和单位。'
+                                '严禁使用任何双下划线属性或危险函数。\n'
                                 "请优先读取以下标准入参字段名（可保留 .get 兼容）：\n"
                                 '- 运费类: weight_kg (或 weight/重量), order_amount (或 amount/订单金额)\n'
                                 '- 批量折扣类: quantity, unit_price\n'

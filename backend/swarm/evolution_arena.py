@@ -20,12 +20,24 @@ from core.auth_custody import AuthAndCustodyService
 from core.blackbox_vault import BlackBoxVault
 from core.claim_gate import decide_claim, digest_ref
 from core.containers import ContainerRegistry
-from core.llm_gateway import LLMGateway, UnresolvedSkillRule, _skill_input_fields, parse_tiered_freight_rule
+from core.llm_gateway import (
+    LLMGateway,
+    UnresolvedSkillRule,
+    _skill_input_fields,
+    extract_skill_io_contract,
+    parse_tiered_freight_rule,
+)
 from core.particles import ParticleEngine
 from core.schemas import (
     ArenaReport as BaseArenaReport,
     ArenaSampleResult,
     ExtractedBallCandidate,
+)
+from core.skill_contracts import (
+    GENERIC_PORT_FIELDS,
+    indicates_skill_failure,
+    numeric_port_type,
+    valid_port_value,
 )
 from swarm.pulse_bus import PulseBus
 from swarm.scoring_engine import ScoringEngine
@@ -722,6 +734,11 @@ class EvolutionArena:
                 "Review requires distinct samples including an input outside the synthetic benchmark"
             )
         sandbox_ast_guard(code)
+        output_ports = {
+            name: spec
+            for name, spec in extract_skill_io_contract(code)["outputs"].items()
+            if name not in GENERIC_PORT_FIELDS and numeric_port_type(spec)
+        }
         outputs = await asyncio.to_thread(
             run_skill_in_isolated_subprocess,
             script_path=path,
@@ -734,14 +751,26 @@ class EvolutionArena:
         evidence = []
         for idx, sample in enumerate(independent_samples):
             out = outputs[idx] if idx < len(outputs) else {}
+            expected, actual = sample["expected_output"], out.get("output")
+            ports_matched = not output_ports or (
+                isinstance(expected, dict)
+                and isinstance(actual, dict)
+                and all(
+                    valid_port_value(expected.get(name), spec)
+                    and valid_port_value(actual.get(name), spec)
+                    and expected[name] == actual[name]
+                    for name, spec in output_ports.items()
+                )
+            )
             evidence.append(
                 {
                     **sample,
-                    "actual_output": out.get("output"),
+                    "actual_output": actual,
                     "matched": bool(out.get("ok"))
-                    and NormalizedResultComparator.is_equivalent(
-                        sample["expected_output"], out.get("output")
-                    ),
+                    and not indicates_skill_failure(actual)
+                    and not indicates_skill_failure(expected)
+                    and ports_matched
+                    and NormalizedResultComparator.is_equivalent(expected, actual),
                 }
             )
         valid = all(x["matched"] for x in evidence)

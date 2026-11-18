@@ -147,3 +147,66 @@ def test_legacy_proposal_uses_original_slot_after_proposer_transfer(client):
     assert response.status_code == 200, response.text
     assert data["minted_ball_id"] in rt.containers.get_slot("SLOT_FOLLOWUP_01").ball_ids
     assert data["minted_ball_id"] not in rt.containers.get_slot("SLOT_BOSS").ball_ids
+
+
+@pytest.mark.parametrize("failed_status", [False, True])
+def test_publication_requires_explicit_numeric_port_agreement(client, failed_status):
+    runtime = client.app.state.runtime
+    slot_id = runtime.containers.get_profile("boss_lin").slot_id
+    ball = CapabilityBall(
+        ball_id="BALL_SKILL_PANEL_AREA_REVIEW",
+        ball_type="SKILL",
+        title="展板面积核验",
+        content="计算展板面积。",
+        owner_slot_ids=[slot_id],
+        status="CANDIDATE",
+    )
+    runtime.particles.register_ball(ball, record_to_vault=True)
+    field = "panel_area_cm2"
+    status = "FAILED" if failed_status else "ok"
+    source = (
+        f"SKILL_CONTRACT = {{'outputs': {{'{field}': {{'type': 'integer', 'unit': 'cm2'}}}}}}\n"
+        "def execute_skill(payload):\n"
+        "    area = payload['side_cm'] ** 2\n"
+        f"    return {{'result': 1, '{field}': area, 'status': '{status}'}}\n"
+    )
+    report = runtime.arena.register_candidate(
+        proposal_id="PROP_11EA", ball_id=ball.ball_id, source_code=source,
+        source_hash=hashlib.sha256(source.encode()).hexdigest(),
+        proposer_id="emp_chen", target_slot_id=slot_id,
+    )
+    path = f"/api/v1/evolution/candidates/{report.proposal_id}/publish"
+    headers = login(client, "boss_lin")
+
+    def publish(expected):
+        response = client.post(path, headers=headers, json={
+            "approved_source_hash": report.source_hash,
+            "independent_samples": [
+                {"input_payload": {"side_cm": side}, "expected_output": expected(side ** 2)}
+                for side in (2, 3, 5)
+            ],
+        })
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def assert_rejected(expected):
+        result = publish(expected)
+        assert result["status"] == "VALIDATION_FAILED"
+        assert result["validation"]["passed"] is False
+        assert all(not sample["matched"] for sample in result["validation"]["samples"])
+        assert runtime.particles.get_ball(ball.ball_id).status == "CANDIDATE"
+        assert ball.ball_id not in runtime.containers.get_effective_ball_ids(slot_id)
+
+    if failed_status:
+        assert_rejected(lambda area: {"result": 1, field: area, "status": "FAILED"})
+    else:
+        assert_rejected(lambda _area: 1)
+        assert_rejected(lambda _area: {"result": 1})
+        assert_rejected(lambda area: {"result": 1, field: area + 1})
+        assert_rejected(lambda area: {"result": 1, field: str(area)})
+        assert_rejected(lambda area: {"result": 2, field: area})
+
+        result = publish(lambda area: {"result": 1, field: area})
+        assert result["status"] == "ACTIVE"
+        assert result["validation"]["passed"] is True
+        assert ball.ball_id in runtime.containers.get_effective_ball_ids(slot_id)

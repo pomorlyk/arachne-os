@@ -29,6 +29,8 @@ import {
   AccountDirectoryEntry,
   AdversarialDebateResponse,
   CustodyOverviewPayload,
+  DagInputBinding,
+  DagInputEvidence,
   DagMissionExecutionResponse,
   MissionPresetItem,
   UnifiedOverviewPayload,
@@ -60,6 +62,42 @@ export function readDagEvidence(result: DagMissionExecutionResponse | null) {
     rules.push({ title: record.ball_title || record.ball_id || "规则", summary });
   }
   return { executions: records.filter(record => record.isolation_mode !== "DECLARATIVE_RULE"), rules };
+}
+
+type DagInputProvenanceProps =
+  | { kind: "planned"; fields?: Record<string, DagInputBinding> }
+  | { kind: "used"; fields?: Record<string, DagInputEvidence>; inputPayload: Record<string, unknown> };
+
+export function DagInputProvenance(props: DagInputProvenanceProps) {
+  const entries = Object.entries(props.fields ?? {});
+  if (!entries.length) return null;
+  const used = props.kind === "used";
+
+  return (
+    <div className="p-2 rounded bg-[#18191b] border border-[#2d2e30] text-[11px]">
+      <div className={used ? "text-[#81c995]" : "text-[#a8c7fa]"}>
+        {used ? "已使用的上游输入" : "计划输入依赖"}
+      </div>
+      <ul className="mt-1 space-y-1 text-[#bdc1c6] break-all">
+        {entries.map(([field, source]) => {
+          const sourceExecutionId = used ? props.fields?.[field].source_execution_id : undefined;
+          return (
+            <li key={field}>
+              <code>{source.source_node_id}.{source.source_field}</code>
+              {" → "}
+              <code>{field}</code>
+              {used && Object.prototype.hasOwnProperty.call(props.inputPayload, field) && (
+                <code>{" = "}{JSON.stringify(props.inputPayload[field])}</code>
+              )}
+              {sourceExecutionId && (
+                <div className="text-[#9aa0a6]">上游回执 <code>{sourceExecutionId}</code></div>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
 }
 
 function describeDagStatus(raw?: string) {
@@ -888,6 +926,7 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                                     </div>
                                     <div className="text-[10px] text-[#9aa0a6]">
                                       {node.department ?? "核心业务部门"}
+                                      {node.node_id && <> · <code>{node.node_id}</code></>}
                                     </div>
                                   </div>
                                 </div>
@@ -937,6 +976,8 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                                   })}
                                 </div>
                               )}
+
+                              <DagInputProvenance kind="planned" fields={node.input_bindings} />
 
                               <div className="text-[11px] text-[#e3e3e3] leading-relaxed bg-[#18191b] p-2.5 rounded border border-[#2d2e30]/80 whitespace-pre-wrap">
                                 {conclusionText}
@@ -999,7 +1040,7 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                               `计算工具 #${idx + 1}`;
                             return (
                               <div
-                                key={sk.ball_id ?? idx}
+                                key={sk.execution_id ?? idx}
                                 className="p-3 rounded-lg bg-[#131314] border border-[#2d2e30] space-y-2 text-[11px]"
                               >
                                 <div className="flex items-center justify-between">
@@ -1019,6 +1060,13 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                                       : ""}
                                   </span>
                                 </div>
+                                {(sk.node_id || sk.execution_id) && (
+                                  <div className="text-[#9aa0a6] break-all">
+                                    {sk.node_id && <>节点 <code>{sk.node_id}</code></>}
+                                    {sk.node_id && sk.execution_id && " · "}
+                                    {sk.execution_id && <>回执 <code>{sk.execution_id}</code></>}
+                                  </div>
+                                )}
                                 <div className="grid grid-cols-1 gap-1.5 font-mono">
                                   <div className="p-2 rounded bg-[#18191b] border border-[#2d2e30]">
                                     <div className="text-[10px] text-[#9aa0a6] mb-0.5 font-sans">
@@ -1028,6 +1076,7 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                                       {JSON.stringify(inputObj, null, 2)}
                                     </pre>
                                   </div>
+                                  <DagInputProvenance kind="used" fields={sk.input_evidence} inputPayload={inputObj} />
                                   <div className="p-2 rounded bg-[#18191b] border border-[#2d2e30]">
                                     <div className="text-[10px] text-[#9aa0a6] mb-0.5 font-sans">
                                       沙箱实算结果:

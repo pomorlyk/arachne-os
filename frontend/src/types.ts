@@ -485,8 +485,18 @@ export interface MissionPresetItem {
   [key: string]: unknown;
 }
 
+export interface DagInputBinding {
+  source_node_id: string;
+  source_field: string;
+}
+
+export interface DagInputEvidence extends DagInputBinding {
+  source_execution_id: string;
+}
+
 export interface DagMissionNodeResult {
   declarative_rule_references?: Array<{ ball_id: string; ball_title: string; summary: string; execution_status: "NOT_EXECUTED" }>;
+  input_bindings?: Record<string, DagInputBinding>;
   node_id?: string;
   step_index?: number;
   slot_id?: string;
@@ -536,6 +546,9 @@ export interface DebateTranscriptTurn {
 }
 
 export interface MissionSkillExecutionItem {
+  execution_id?: string;
+  node_id?: string;
+  input_evidence?: Record<string, DagInputEvidence>;
   isolation_mode?: string;
   ball_id?: string;
   ball_title?: string;

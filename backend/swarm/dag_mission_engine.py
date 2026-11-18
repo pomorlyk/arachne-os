@@ -4,14 +4,16 @@ import asyncio
 import copy
 import math
 import json
+from hashlib import sha256
 from pathlib import Path
 import re
 import time
 import uuid
 from typing import Any, Optional
 
-from core.llm_gateway import extract_skill_io_contract, sanitize_l1_text
+from core.llm_gateway import sanitize_l1_text
 from core.schemas import CapabilityBall, UnitSlot, utc_now_iso
+from core.skill_contracts import indicates_skill_failure, valid_port_value
 from core.topology_resolver import (
     resolve_active_authority_ball,
     resolve_active_redline_and_floor,
@@ -24,10 +26,11 @@ from core.topology_resolver import (
 )
 from seed_demo import ensure_seed_skill_script
 from swarm.evolution_arena import (
-    SandboxSecurityViolation,
     run_skill_in_isolated_subprocess,
     sandbox_ast_guard,
 )
+
+from swarm.skill_dependencies import plan_steps
 
 EnterpriseState = Any
 
@@ -502,41 +505,24 @@ class DAGMissionEngine:
             matching_skills = [
                 ball for ball in mounted_skills if any(matches(tag) for tag in ball.domain_tags)
             ]
-        sandbox_root = sandbox_dir.resolve()
+        steps = plan_steps(matching_skills, mounted_skills, facts, sandbox_dir.resolve())
+        node_ids = {step.ball.ball_id: f"DAG_STEP_{index:02d}" for index, step in enumerate(steps, 1)}
         nodes = []
-        for ball in matching_skills:
-            node = self._build_node(slot, len(nodes) + 1, f"只读核算 · {ball.title}", [ball], [])
-            node["node_kind"] = "READ_ONLY_CALCULATION"
-            node["missing_inputs"] = []
-            try:
-                if not ball.executable_code_path:
-                    raise ValueError("技能没有可运行脚本")
-                script = (sandbox_root / ball.executable_code_path).resolve()
-                if not script.is_relative_to(sandbox_root):
-                    raise ValueError("技能脚本位于当前沙箱之外")
-                if script.parent == sandbox_root:
-                    ensure_seed_skill_script(ball.executable_code_path, sandbox_root)
-                source = script.read_text(encoding="utf-8")
-                sandbox_ast_guard(source)
-                inputs = extract_skill_io_contract(source)["inputs"]
-                if not inputs:
-                    raise ValueError("技能缺少可核验的输入契约")
-            except (OSError, ValueError, RuntimeError, SandboxSecurityViolation) as exc:
-                node["tool_unavailable_reason"] = (
-                    str(exc) if isinstance(exc, ValueError) else "技能脚本不可用或未通过沙箱校验"
-                )
-            else:
-                payload = {}
-                for field, spec in inputs.items():
-                    names = (field, *(spec.get("aliases") or ()))
-                    matched = next((name for name in names if name in facts), None)
-                    if matched is None:
-                        if spec.get("required") is not False:
-                            node["missing_inputs"].append(field)
-                    else:
-                        payload[field] = facts[matched]
-                node["_skill_input"] = payload
-                node["_skill_script"] = script
+        for index, step in enumerate(steps, 1):
+            bindings = {
+                name: {"source_node_id": node_ids[producer], "source_field": name}
+                for name, producer in step.producers.items()
+            }
+            dependencies = list(dict.fromkeys(binding["source_node_id"] for binding in bindings.values()))
+            node = self._build_node(slot, index, f"只读核算 · {step.ball.title}", [step.ball], dependencies)
+            node.update(
+                node_kind="READ_ONLY_CALCULATION", input_bindings=bindings,
+                missing_inputs=[name for name in step.missing if name not in bindings],
+                dependency_issues=step.issues, _skill_input=step.payload, _skill_script=step.script,
+                _source_hash=step.source_hash, _outputs=step.outputs,
+            )
+            if step.unavailable:
+                node["tool_unavailable_reason"] = step.unavailable
             nodes.append(node)
 
         if not nodes:
@@ -760,16 +746,37 @@ class DAGMissionEngine:
             rehydrated_node_ids = await self._state.spider.rehydrate_slot_nodes(
                 list(dict.fromkeys(n["slot_id"] for n in nodes)), reason="dag_mission_dispatch"
             )
-        tool_missing = list(dict.fromkeys(
-            field for node in nodes for field in node.get("missing_inputs", [])
-        ))
+        required_outputs = {}
+        for node in nodes:
+            for binding in node.get("input_bindings", {}).values():
+                required_outputs.setdefault(binding["source_node_id"], set()).add(binding["source_field"])
+        planned_fields = {name for names in required_outputs.values() for name in names}
+        missing = [name for name in missing if name not in planned_fields]
+        usable_receipts = {}
+        derived_fields = set()
         unavailable_tool = any("tool_unavailable_reason" in node for node in nodes)
         attempts = responses = 0
         for node in nodes:
             balls = node.pop("_ball_objects", [])
             planned_input = node.pop("_skill_input", None)
             planned_script = node.pop("_skill_script", None)
+            planned_hash = node.pop("_source_hash", "")
+            output_specs = node.pop("_outputs", {})
             node_inputs = facts if preset else planned_input or {}
+            input_evidence = {}
+            if auto_execute_skills and not conflict:
+                for name, binding in node.get("input_bindings", {}).items():
+                    receipt = usable_receipts.get(binding["source_node_id"])
+                    if receipt is None:
+                        node["missing_inputs"].append(name)
+                        node["dependency_issues"][name] = "UPSTREAM_RECEIPT_UNAVAILABLE"
+                        continue
+                    node_inputs[name] = receipt["sandbox_output"][binding["source_field"]]
+                    input_evidence[name] = {**binding, "source_execution_id": receipt["execution_id"]}
+            if not preset and has_policy_floor and "unit_price" in input_evidence and node_inputs["unit_price"] < policy_floor:
+                conflict = True
+                if policy_floor_id not in triggered:
+                    triggered.append(policy_floor_id)
             runs = []
             rule_references = [
                 {
@@ -789,7 +796,7 @@ class DAGMissionEngine:
                 )
             ):
                 for ball in balls:
-                    if ball.ball_type != "SKILL" or ball.status != "ACTIVE" or not ball.executable_code_path:
+                    if preset and (ball.ball_type != "SKILL" or ball.status != "ACTIVE" or not ball.executable_code_path):
                         continue
                     record = {
                         "execution_id": f"SKEX_{uuid.uuid4().hex[:8].upper()}",
@@ -800,6 +807,8 @@ class DAGMissionEngine:
                         "isolation_mode": "python -I",
                         "input_payload": dict(node_inputs),
                     }
+                    if not preset:
+                        record.update(input_evidence=input_evidence, source_sha256=planned_hash)
                     try:
                         if preset:
                             path = self._ensure_executable_skill_script(ball, sandbox_dir)
@@ -807,6 +816,12 @@ class DAGMissionEngine:
                             path = planned_script
                             if ball.ball_id not in self._state.containers.get_effective_ball_ids(node["slot_id"]):
                                 raise ValueError("技能在调用前已从发起岗位卸载")
+                            if self._state.particles.get_ball(ball.ball_id) != ball or ball.status != "ACTIVE":
+                                raise ValueError("技能在调用前已变更")
+                            if path.parent == sandbox_dir.resolve():
+                                ensure_seed_skill_script(ball.executable_code_path, sandbox_dir)
+                            if sha256(path.read_text(encoding="utf-8").encode()).hexdigest() != planned_hash:
+                                raise ValueError("技能脚本已变更，请重新规划")
                         output = await asyncio.to_thread(
                             run_skill_in_isolated_subprocess,
                             script_path=path,
@@ -826,20 +841,29 @@ class DAGMissionEngine:
                         record.update(
                             script_path=path.name,
                             sandbox_output=item.get("output"),
-                            executed_ok=bool(item.get("ok")),
+                            executed_ok=item.get("ok") is True,
                             error=item.get("error", ""),
                             env_keys_leaked=item.get("env_keys_leaked", []),
                         )
-                        if isinstance(item.get("output"), dict) and item["output"].get(
-                            "status"
-                        ) in ("error", "failed", "rejected"):
-                            record["executed_ok"] = False
+                        output = item.get("output")
+                        if indicates_skill_failure(output):
+                            record.update(executed_ok=False, error="技能返回失败状态")
+                        if record["executed_ok"] and node["node_id"] in required_outputs:
+                            output = record["sandbox_output"]
+                            if not isinstance(output, dict) or any(
+                                not valid_port_value(output.get(name), output_specs[name])
+                                for name in required_outputs[node["node_id"]]
+                            ):
+                                record.update(executed_ok=False, error="上游输出不满足下游字段的数值契约")
                     except Exception as exc:
                         record.update(
                             executed_ok=False, sandbox_output=None, error=str(exc)
                         )
                     runs.append(record)
                     executions.append(record)
+                    if not preset and record["executed_ok"]:
+                        usable_receipts[node["node_id"]] = record
+                        derived_fields.update(input_evidence)
             failed |= any(not r["executed_ok"] for r in runs)
             if any(not r["executed_ok"] for r in runs):
                 node_status = "FAILED"
@@ -924,6 +948,9 @@ class DAGMissionEngine:
                 triggered_redline_ids=triggered,
                 handoff_to_downstream=sanitize_l1_text(summary).clean_text,
             )
+        tool_missing = list(dict.fromkeys(
+            name for node in nodes for name in node.get("missing_inputs", [])
+        ))
         transcript: list[dict[str, Any]] = []
         debate_calls = 0
         if preset or conflict or approval_needed:
@@ -1070,11 +1097,12 @@ class DAGMissionEngine:
                 if preset
                 else "CALLER_ASSERTIONS",
                 "policy_floor_source": policy_floor_id if has_policy_floor else None,
-                "validated_requirements": [k for k in required if k in facts],
+                "validated_requirements": [k for k in required if k in facts or k in derived_fields],
                 "missing_requirements": list(dict.fromkeys([*missing, *tool_missing])),
-                "read_only_calculation_completed": bool(not preset and executions) and not (
+                "read_only_calculation_completed": bool(usable_receipts) and not (
                     failed or missing or tool_missing or unavailable_tool
-                ),
+                ) and all(node["node_id"] in usable_receipts for node in nodes
+                          if node.get("node_kind") == "READ_ONLY_CALCULATION"),
             },
             "continuation": {
                 "status": status,
