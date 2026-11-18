@@ -4,6 +4,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from config import load_settings
+from core.llm_gateway import LLMGateway
 from core.schemas import CapabilityBall
 from main import create_app
 
@@ -210,3 +211,102 @@ def test_publication_requires_explicit_numeric_port_agreement(client, failed_sta
         assert result["status"] == "ACTIVE"
         assert result["validation"]["passed"] is True
         assert ball.ball_id in runtime.containers.get_effective_ball_ids(slot_id)
+
+
+def test_http_evolution_and_dag_compose_new_audio_archive_skills(client, monkeypatch):
+    source_request = "根据音频时长和采样频率计算每声道 PCM 采样点数"
+    target_request = "根据每声道采样点数计算双声道十六位 PCM 原始字节数"
+    sample_count = "pcm_sample_count_per_channel"
+    byte_count = "pcm_archive_byte_count"
+    source_contract = {
+        "inputs": {
+            "audio_duration_seconds": {"type": "integer", "unit": "s"},
+            "audio_sample_rate_hz": {"type": "integer", "unit": "Hz"},
+        },
+        "outputs": {sample_count: {"type": "integer", "unit": "samples/channel"}},
+    }
+    target_contract = {
+        "inputs": {sample_count: {"type": "integer", "unit": "samples/channel"}},
+        "outputs": {byte_count: {"type": "integer", "unit": "byte"}},
+    }
+    generated = {
+        source_request: (
+            "PCM 单声道采样点数",
+            ["音频归档", "信号采样"],
+            f"SKILL_CONTRACT = {source_contract!r}\n"
+            "def execute_skill(payload):\n"
+            "    count = payload['audio_duration_seconds'] * payload['audio_sample_rate_hz']\n"
+            f"    return {{'{sample_count}': count}}\n",
+        ),
+        target_request: (
+            "PCM 双声道归档容量",
+            ["音频归档", "介质容量"],
+            f"SKILL_CONTRACT = {target_contract!r}\n"
+            "def execute_skill(payload):\n"
+            f"    return {{'{byte_count}': payload['{sample_count}'] * 4}}\n",
+        ),
+    }
+
+    # Only the offline model response is synthetic. Both arena passes and
+    # the mission use their real HTTP endpoints and isolated subprocesses.
+    async def synthesize_offline(_gateway, instruction):
+        return generated[instruction]
+
+    monkeypatch.setattr(LLMGateway, "synthesize_artisan_skill", synthesize_offline)
+    proposer = login(client, "mgr_zhang")
+    reviewer = login(client, "boss_lin")
+
+    def propose_and_publish(instruction, samples):
+        proposal = client.post("/api/v1/evolution/propose", headers=proposer, json={
+            "natural_instruction": instruction,
+        })
+        assert proposal.status_code == 200, proposal.text
+        report = proposal.json()["arena_report"]
+        assert report["candidate_status"] == "CANDIDATE", report
+        assert report["validation_status"] == "INDEPENDENT_REVIEW_REQUIRED"
+        assert report["promoted"] is False
+
+        publication = client.post(
+            f"/api/v1/evolution/candidates/{report['proposal_id']}/publish",
+            headers=reviewer,
+            json={
+                "approved_source_hash": report["source_hash"],
+                "independent_samples": [
+                    {"input_payload": payload, "expected_output": expected}
+                    for payload, expected in samples
+                ],
+            },
+        )
+        assert publication.status_code == 200, publication.text
+        published = publication.json()
+        assert published["status"] == "ACTIVE", published
+        assert published["validation"]["passed"] is True
+        return published["mounted_ball"]["ball_id"]
+
+    target = propose_and_publish(target_request, [
+        ({sample_count: count}, {byte_count: encoded})
+        for count, encoded in ((512, 2048), (1024, 4096), (44100, 176400))
+    ])
+    source = propose_and_publish(source_request, [
+        ({"audio_duration_seconds": seconds, "audio_sample_rate_hz": rate}, {sample_count: count})
+        for seconds, rate, count in ((2, 8000, 16000), (3, 16000, 48000), (4, 24000, 96000))
+    ])
+
+    mission = client.post("/api/v1/missions/execute-dag", headers=proposer, json={
+        "mission_brief": f"使用 {target} 核算本段录像的 PCM 音轨归档容量",
+        "metrics": {"audio_duration_seconds": 10, "audio_sample_rate_hz": 48000},
+        "requirements": [sample_count],
+    })
+    assert mission.status_code == 200, mission.text
+    result = mission.json()
+    assert result["status"] == "PLAN_READY", result["execution_evidence"]
+    upstream, downstream = result["skill_executions"]
+    assert (upstream["ball_id"], downstream["ball_id"]) == (source, target)
+    for receipt in (upstream, downstream):
+        assert receipt["executed_ok"] is True
+        assert receipt["isolation_mode"] == "python -I"
+    assert upstream["sandbox_output"] == {sample_count: 480000}
+    assert downstream["input_payload"] == upstream["sandbox_output"]
+    assert downstream["sandbox_output"] == {byte_count: 1920000}
+    assert downstream["input_evidence"][sample_count]["source_execution_id"] == upstream["execution_id"]
+    assert result["execution_evidence"]["read_only_calculation_completed"] is True
