@@ -10,7 +10,7 @@ import time
 import uuid
 from typing import Any, Optional
 
-from core.llm_gateway import sanitize_l1_text
+from core.llm_gateway import extract_skill_io_contract, sanitize_l1_text
 from core.schemas import CapabilityBall, UnitSlot, utc_now_iso
 from core.topology_resolver import (
     resolve_active_authority_ball,
@@ -23,7 +23,11 @@ from core.topology_resolver import (
     resolve_slot_by_role_keywords,
 )
 from seed_demo import ensure_seed_skill_script
-from swarm.evolution_arena import run_skill_in_isolated_subprocess, sandbox_ast_guard
+from swarm.evolution_arena import (
+    SandboxSecurityViolation,
+    run_skill_in_isolated_subprocess,
+    sandbox_ast_guard,
+)
 
 EnterpriseState = Any
 
@@ -417,7 +421,137 @@ class DAGMissionEngine:
     # Step 1 ~ Step 4: 多智能体跨部门 DAG 协同规划、执行与多轮红线博弈
     # ==========================================================================
 
-    def _plan_dag_topology(
+    def _build_node(
+        self,
+        slot: UnitSlot,
+        step_index: int,
+        stage_name: str,
+        mounted: list[CapabilityBall],
+        depends_on: list[str],
+    ) -> dict[str, Any]:
+        return {
+            "node_id": f"DAG_STEP_{step_index:02d}",
+            "step_index": step_index,
+            "stage_name": stage_name,
+            "title": stage_name,
+            "slot_id": slot.slot_id,
+            "slot_title": slot.slot_name,
+            "slot_name": slot.slot_name,
+            "occupant_id": slot.occupant_id,
+            "occupant_name": self._resolve_occupant_name(slot),
+            "department": self._resolve_slot_department(slot),
+            "depends_on": depends_on,
+            "mounted_balls": [
+                {
+                    "ball_id": ball.ball_id,
+                    "ball_type": ball.ball_type,
+                    "title": ball.title,
+                    "sensitivity_level": ball.sensitivity_level,
+                    "domain_tags": list(ball.domain_tags),
+                    "executable_code_path": ball.executable_code_path,
+                }
+                for ball in mounted
+            ],
+            "_ball_objects": mounted,
+        }
+
+    def _custom_initiator_slot(self, initiator_account_id: Optional[str]) -> UnitSlot:
+        containers = self._state.containers
+        if initiator_account_id:
+            try:
+                return containers.get_slot(containers.get_profile(initiator_account_id).slot_id)
+            except (KeyError, ValueError) as exc:
+                raise ValueError("Initiator is not a member of the selected enterprise") from exc
+        _, slot_id = resolve_frontline_user_and_slot(containers)
+        if not slot_id:
+            raise ValueError("Selected enterprise has no configured posts")
+        return containers.get_slot(slot_id)
+
+    def _custom_mission_nodes(
+        self,
+        task: str,
+        slot: UnitSlot,
+        facts: dict[str, Any],
+        sandbox_dir: Path,
+        needs_policy_review: bool,
+    ) -> list[dict[str, Any]]:
+        task_folded = task.casefold()
+
+        def matches(label: str) -> bool:
+            label = label.strip()
+            if len(label) < 2:
+                return False
+            if not label.isascii():
+                return label.casefold() in task_folded
+            pattern = rf"(?<![A-Za-z0-9_]){re.escape(label)}(?![A-Za-z0-9_])"
+            return re.search(pattern, task, re.IGNORECASE) is not None
+
+        mounted_skills = [
+            ball for ball in self._get_slot_mounted_balls(slot.slot_id)
+            if ball.ball_type == "SKILL"
+        ]
+        named_skills = [ball for ball in mounted_skills if matches(ball.ball_id) or matches(ball.title)]
+        matching_skills = named_skills
+        calculation_requested = any(matches(term) for term in (
+            "核算", "测算", "计算", "估算", "核验", "核查", "检验", "盘点",
+            "多少", "评估", "统计", "calculate", "compute", "validate", "verify",
+        ))
+        if calculation_requested and not named_skills and not re.search(
+            r"(?<![A-Za-z0-9_])BALL_SKILL_[A-Za-z0-9_]+", task, re.IGNORECASE
+        ):
+            matching_skills = [
+                ball for ball in mounted_skills if any(matches(tag) for tag in ball.domain_tags)
+            ]
+        sandbox_root = sandbox_dir.resolve()
+        nodes = []
+        for ball in matching_skills:
+            node = self._build_node(slot, len(nodes) + 1, f"只读核算 · {ball.title}", [ball], [])
+            node["node_kind"] = "READ_ONLY_CALCULATION"
+            node["missing_inputs"] = []
+            try:
+                if not ball.executable_code_path:
+                    raise ValueError("技能没有可运行脚本")
+                script = (sandbox_root / ball.executable_code_path).resolve()
+                if not script.is_relative_to(sandbox_root):
+                    raise ValueError("技能脚本位于当前沙箱之外")
+                if script.parent == sandbox_root:
+                    ensure_seed_skill_script(ball.executable_code_path, sandbox_root)
+                source = script.read_text(encoding="utf-8")
+                sandbox_ast_guard(source)
+                inputs = extract_skill_io_contract(source)["inputs"]
+                if not inputs:
+                    raise ValueError("技能缺少可核验的输入契约")
+            except (OSError, ValueError, RuntimeError, SandboxSecurityViolation) as exc:
+                node["tool_unavailable_reason"] = (
+                    str(exc) if isinstance(exc, ValueError) else "技能脚本不可用或未通过沙箱校验"
+                )
+            else:
+                payload = {}
+                for field, spec in inputs.items():
+                    names = (field, *(spec.get("aliases") or ()))
+                    matched = next((name for name in names if name in facts), None)
+                    if matched is None:
+                        if spec.get("required") is not False:
+                            node["missing_inputs"].append(field)
+                    else:
+                        payload[field] = facts[matched]
+                node["_skill_input"] = payload
+                node["_skill_script"] = script
+            nodes.append(node)
+
+        if not nodes:
+            node = self._build_node(slot, 1, "核对任务输入与已挂载技能", [], [])
+            node["node_kind"] = "CAPABILITY_CHECK"
+            node["tool_unavailable_reason"] = "发起岗位没有挂载与本任务匹配的活跃技能"
+            nodes.append(node)
+        if needs_policy_review:
+            dependencies = [node["node_id"] for node in nodes]
+            node = self._build_node(slot, len(nodes) + 1, "记录审批与红线审查要求", [], dependencies)
+            node["node_kind"] = "POLICY_REVIEW"
+            nodes.append(node)
+        return nodes
+
+    def _plan_preset_topology(
         self,
         mission_brief: str,
         initiator_account_id: Optional[str],
@@ -531,33 +665,9 @@ class DAGMissionEngine:
         for item in raw_plan:
             slot = containers.get_slot(item["slot_id"])
             mounted = self._get_slot_mounted_balls(slot.slot_id)
-            dag_nodes.append(
-                {
-                    "node_id": item["node_id"],
-                    "step_index": item["step_index"],
-                    "stage_name": item["stage_name"],
-                    "title": item["stage_name"],
-                    "slot_id": slot.slot_id,
-                    "slot_title": slot.slot_name,
-                    "slot_name": slot.slot_name,
-                    "occupant_id": slot.occupant_id,
-                    "occupant_name": self._resolve_occupant_name(slot),
-                    "department": self._resolve_slot_department(slot),
-                    "depends_on": list(item["depends_on"]),
-                    "mounted_balls": [
-                        {
-                            "ball_id": b.ball_id,
-                            "ball_type": b.ball_type,
-                            "title": b.title,
-                            "sensitivity_level": b.sensitivity_level,
-                            "domain_tags": list(b.domain_tags),
-                            "executable_code_path": b.executable_code_path,
-                        }
-                        for b in mounted
-                    ],
-                    "_ball_objects": mounted,
-                }
-            )
+            dag_nodes.append(self._build_node(
+                slot, item["step_index"], item["stage_name"], mounted, item["depends_on"],
+            ))
         return dag_nodes
 
     async def execute_dag_mission(
@@ -590,12 +700,12 @@ class DAGMissionEngine:
             self._state.particles
         )
         policy_ball = self._state.particles.get_ball(policy_floor_id)
-        if (
+        has_policy_floor = (
             policy_ball is not None
             and policy_ball.status == "ACTIVE"
             and policy_floor > 0
-        ):
-            # The current policy controls the threshold, never a caller-supplied lower number.
+        )
+        if preset and has_policy_floor:
             facts["floor_price"] = policy_floor
         required = list(requirements or [])
         if any(not isinstance(k, str) or not k.strip() for k in required):
@@ -603,58 +713,83 @@ class DAGMissionEngine:
         missing = [k for k in required if k not in facts]
         if not mission_brief.strip():
             missing.append("mission_brief")
-        nodes = self._plan_dag_topology(mission_brief, initiator_account_id)
-        rehydrated_node_ids = []
-        if getattr(self._state, "spider", None) is not None:
-            rehydrated_node_ids = await self._state.spider.rehydrate_slot_nodes(
-                [n["slot_id"] for n in nodes], reason="dag_mission_dispatch"
-            )
         sandbox_dir = Path(self._state.settings.sandbox_workspace_dir)
         executions = []
         failed = False
         triggered = []
+        policy_text = mission_brief if preset else f"{mission_title}\n{mission_brief}"
         for ball in self._state.particles.list_redline_balls():
             if ball.status == "ACTIVE" and any(
-                k and k in mission_brief for k in ball.redline_keywords
+                k and k in policy_text for k in ball.redline_keywords
             ):
                 triggered.append(ball.ball_id)
+        # Compare with the trusted threshold without passing it to custom skills.
+        comparison_floor = policy_floor if has_policy_floor else facts.get("floor_price")
         price_conflict = (
-            all(k in facts for k in ("unit_price", "floor_price"))
-            and facts["unit_price"] < facts["floor_price"]
+            comparison_floor is not None
+            and "unit_price" in facts
+            and facts["unit_price"] < comparison_floor
         )
         if (
             price_conflict
-            and policy_ball is not None
+            and has_policy_floor
             and policy_floor_id not in triggered
         ):
             triggered.append(policy_floor_id)
-        conflict = price_conflict or "无限连带责任" in mission_brief
+        conflict = price_conflict or "无限连带责任" in policy_text
+        approval_topics = [
+            term
+            for term in ("特批", "折扣", "赔偿", "返利", "账期", "合同", "任免")
+            if term in policy_text
+        ]
+        approval_needed = bool(approval_topics)
+        if preset:
+            nodes = self._plan_preset_topology(mission_brief, initiator_account_id)
+        else:
+            slot = self._custom_initiator_slot(initiator_account_id)
+            if triggered and not conflict:
+                effective_ids = self._state.containers.get_effective_ball_ids(slot.slot_id)
+                conflict = self._state.particles.check_redline_violation(
+                    slot.slot_id, effective_ids, policy_text
+                ) is not None
+            nodes = self._custom_mission_nodes(
+                policy_text, slot, facts, sandbox_dir, conflict or approval_needed,
+            )
+        rehydrated_node_ids = []
+        if getattr(self._state, "spider", None) is not None:
+            rehydrated_node_ids = await self._state.spider.rehydrate_slot_nodes(
+                list(dict.fromkeys(n["slot_id"] for n in nodes)), reason="dag_mission_dispatch"
+            )
+        tool_missing = list(dict.fromkeys(
+            field for node in nodes for field in node.get("missing_inputs", [])
+        ))
+        unavailable_tool = any("tool_unavailable_reason" in node for node in nodes)
         attempts = responses = 0
         for node in nodes:
             balls = node.pop("_ball_objects", [])
+            planned_input = node.pop("_skill_input", None)
+            planned_script = node.pop("_skill_script", None)
+            node_inputs = facts if preset else planned_input or {}
             runs = []
-            if auto_execute_skills and not missing:
+            rule_references = [
+                {
+                    "ball_id": ball.ball_id,
+                    "ball_title": ball.title,
+                    "summary": sanitize_l1_text(ball.content).clean_text[:120],
+                    "execution_status": "NOT_EXECUTED",
+                }
+                for ball in balls
+                if preset and ball.ball_type == "SKILL" and not ball.executable_code_path
+            ]
+            if auto_execute_skills and not missing and (
+                preset or (
+                    planned_script is not None
+                    and not conflict
+                    and not node["missing_inputs"]
+                )
+            ):
                 for ball in balls:
-                    if ball.ball_type != "SKILL" or ball.status != "ACTIVE":
-                        continue
-                    if not ball.executable_code_path:
-                        executions.append(
-                            {
-                                "execution_id": f"SKEX_{uuid.uuid4().hex[:8].upper()}",
-                                "node_id": node["node_id"],
-                                "slot_id": node["slot_id"],
-                                "ball_id": ball.ball_id,
-                                "ball_title": ball.title,
-                                "isolation_mode": "DECLARATIVE_RULE",
-                                "input_payload": dict(facts),
-                                "executed_ok": True,
-                                "sandbox_output": {
-                                    "status": "declarative_rule_applied",
-                                    "summary": ball.content[:120],
-                                },
-                                "error": "",
-                            }
-                        )
+                    if ball.ball_type != "SKILL" or ball.status != "ACTIVE" or not ball.executable_code_path:
                         continue
                     record = {
                         "execution_id": f"SKEX_{uuid.uuid4().hex[:8].upper()}",
@@ -663,18 +798,25 @@ class DAGMissionEngine:
                         "ball_id": ball.ball_id,
                         "ball_title": ball.title,
                         "isolation_mode": "python -I",
-                        "input_payload": dict(facts),
+                        "input_payload": dict(node_inputs),
                     }
                     try:
-                        path = self._ensure_executable_skill_script(ball, sandbox_dir)
+                        if preset:
+                            path = self._ensure_executable_skill_script(ball, sandbox_dir)
+                        else:
+                            path = planned_script
+                            if ball.ball_id not in self._state.containers.get_effective_ball_ids(node["slot_id"]):
+                                raise ValueError("技能在调用前已从发起岗位卸载")
                         output = await asyncio.to_thread(
                             run_skill_in_isolated_subprocess,
                             script_path=path,
                             sandbox_dir=sandbox_dir,
-                            input_payloads=[facts],
+                            input_payloads=[node_inputs],
                             timeout_seconds=float(
                                 self._state.settings.sandbox_timeout_seconds
                             ),
+                            max_memory_mb=self._state.settings.sandbox_max_memory_mb,
+                            max_output_bytes=self._state.settings.sandbox_max_output_bytes,
                         )
                         item = (
                             output[0]
@@ -703,14 +845,22 @@ class DAGMissionEngine:
                 node_status = "FAILED"
             elif conflict:
                 node_status = "BLOCKED"
+            elif not preset and node["node_kind"] == "POLICY_REVIEW":
+                node_status = "PENDING_APPROVAL"
+            elif not preset and "tool_unavailable_reason" in node:
+                node_status = "TOOL_UNAVAILABLE"
+            elif not preset and (missing or node.get("missing_inputs")):
+                node_status = "NEEDS_INPUTS"
             else:
                 node_status = "PLAN_READY"
             ball_titles = "、".join(b.title for b in balls[:3]) or "当前岗位暂未挂载专用球"
             run_brief = (
-                f"；沙箱执行 {len(runs)} 个技能算子（全部通过={all(r['executed_ok'] for r in runs)}）"
+                f"；记录 {len(runs)} 个沙箱调用结果，成功 {sum(r['executed_ok'] for r in runs)} 个"
                 if runs
                 else ""
             )
+            if rule_references:
+                run_brief += f"；列出 {len(rule_references)} 条声明式规则供参考，未执行"
             fact_hint = (
                 f"；关键输入参数 qty={facts.get('quantity')}, order_amount={facts.get('order_amount')}"
                 if facts
@@ -720,15 +870,32 @@ class DAGMissionEngine:
                 f"【{node['slot_title']}】基于已挂载权能（{ball_titles}）完成协同研判"
                 f"{run_brief}{fact_hint}；正式业务动作须经独立人工审批与执行回执。"
             )
-            if self._is_llm_live():
+            if not preset:
+                if conflict:
+                    summary = "已记录适用红线，任务暂停。"
+                elif node["node_kind"] == "POLICY_REVIEW":
+                    summary = "审批要求已记录，等待有权人员在业务流程中核验。"
+                elif "tool_unavailable_reason" in node:
+                    summary = node["tool_unavailable_reason"]
+                elif missing or node["missing_inputs"]:
+                    summary = "缺少只读核算所需输入。"
+                elif not auto_execute_skills:
+                    summary = "本次已生成只读核算计划，沙箱调用未启用。"
+                elif runs and runs[0]["executed_ok"]:
+                    summary = "已取得只读沙箱计算回执，正式业务动作仍需独立执行。"
+                else:
+                    summary = "未取得成功的只读沙箱计算回执。"
+            if preset and self._is_llm_live():
                 attempts += 1
                 out = await self._call_llm_json(
-                    "Return JSON with status, reasoning_summary, veto. Planning never authorizes business execution.",
+                    "Return JSON with status, reasoning_summary, veto. Only tool_receipts attest to sandbox calls. "
+                    "Declarative rule references are unexecuted. Planning never authorizes business execution.",
                     json.dumps(
                         {
                             "brief": mission_brief,
                             "facts": facts,
                             "mounted_balls": [b.model_dump() for b in balls],
+                            "declarative_rule_references": rule_references,
                             "tool_receipts": runs,
                         },
                         ensure_ascii=False,
@@ -751,20 +918,26 @@ class DAGMissionEngine:
                 reasoning_summary=summary,
                 output_summary=summary,
                 risk_assessment="待核验审批、执行与业务事实",
-                quantitative_metrics=dict(facts),
+                quantitative_metrics=dict(node_inputs),
                 executed_skill_ids=[r["ball_id"] for r in runs],
+                declarative_rule_references=rule_references,
                 triggered_redline_ids=triggered,
                 handoff_to_downstream=sanitize_l1_text(summary).clean_text,
             )
-        transcript, debate_calls, _ = await self._run_mission_redline_debate(
-            mission_title=mission_title,
-            mission_brief=mission_brief,
-            dag_nodes=nodes,
-            metrics=facts,
-            skill_executions=executions,
-            triggered_redlines=[self._state.particles.get_ball(b) for b in triggered],
-            max_debate_rounds=max_debate_rounds,
-        )
+        transcript: list[dict[str, Any]] = []
+        debate_calls = 0
+        if preset or conflict or approval_needed:
+            transcript, debate_calls, _ = await self._run_mission_redline_debate(
+                mission_title=mission_title,
+                mission_brief=mission_brief,
+                dag_nodes=nodes,
+                metrics=facts,
+                skill_executions=executions,
+                triggered_redlines=[self._state.particles.get_ball(b) for b in triggered],
+                max_debate_rounds=max_debate_rounds,
+                allow_llm=bool(preset) or (approval_needed and not conflict),
+                custom_approval_topics=None if preset else approval_topics,
+            )
         attempts += sum(bool(turn.get("llm_attempted")) for turn in transcript)
         responses += debate_calls
         debate_veto = any(
@@ -772,10 +945,6 @@ class DAGMissionEngine:
             for turn in transcript
         )
         veto = conflict or debate_veto or any(n["status"] == "BLOCKED" for n in nodes)
-        approval_needed = any(
-            term in mission_brief
-            for term in ("特批", "折扣", "赔偿", "返利", "账期", "合同", "任免")
-        )
         if failed:
             status = "FAILED"
             summary = "工具失败，任务不能完成。"
@@ -784,21 +953,36 @@ class DAGMissionEngine:
             status = "BLOCKED"
             summary = "存在否决或红线冲突，需修订方案。"
             next_action = "REVISE_BLOCKED_PLAN"
-        elif missing or approval_needed:
+        elif approval_needed or (preset and missing):
             status = "PENDING_APPROVAL"
             summary = "方案已记录；尚无实际业务完成证据。"
             next_action = "SUBMIT_FOR_HUMAN_APPROVAL"
+        elif missing or tool_missing:
+            status = "NEEDS_INPUTS"
+            summary = "缺少核算所需输入。"
+            next_action = "PROVIDE_REQUIRED_INPUTS"
+        elif unavailable_tool:
+            status = "TOOL_UNAVAILABLE"
+            summary = "当前岗位缺少可运行的匹配技能。"
+            next_action = "BIND_RELEVANT_READONLY_TOOL"
         else:
             status = "PLAN_READY"
-            summary = "方案已记录；尚无实际业务完成证据。"
-            next_action = "EXECUTE_THROUGH_AUTHORIZED_BUSINESS_WORKFLOW"
+            if preset:
+                summary = "推演方案已记录，正式业务动作须经独立流程执行。"
+                next_action = "EXECUTE_THROUGH_AUTHORIZED_BUSINESS_WORKFLOW"
+            elif executions:
+                summary = "只读核算已取得沙箱回执。"
+                next_action = "REVIEW_CALCULATION_RECEIPTS"
+            else:
+                summary = "只读核算方案已记录，等待启用沙箱核算。"
+                next_action = "ENABLE_READONLY_CALCULATION"
         # 基于任务要素对比全企业工位能力，生成只读的“建议临时借球清单”（不自动发放租约）
         suggested_borrows: list[dict[str, Any]] = []
         participating_slots = {n["slot_id"] for n in nodes}
         mounted_ball_ids = {
             b["ball_id"] for n in nodes for b in n.get("mounted_balls", [])
         }
-        for other_slot in self._state.containers.list_slots():
+        for other_slot in self._state.containers.list_slots() if preset else ():
             if other_slot.slot_id in participating_slots:
                 continue
             for bid in other_slot.ball_ids:
@@ -856,6 +1040,7 @@ class DAGMissionEngine:
                 "mission_id": mission_id,
                 "status": status,
                 "skill_execution_count": len(executions),
+                "declarative_rule_reference_count": sum(len(node["declarative_rule_references"]) for node in nodes),
                 "token_telemetry": telemetry,
             },
         )
@@ -884,11 +1069,12 @@ class DAGMissionEngine:
                 "metrics_source": "SYNTHETIC_PRESET_ASSERTIONS"
                 if preset
                 else "CALLER_ASSERTIONS",
-                "policy_floor_source": policy_floor_id
-                if policy_ball is not None and policy_floor > 0
-                else None,
+                "policy_floor_source": policy_floor_id if has_policy_floor else None,
                 "validated_requirements": [k for k in required if k in facts],
-                "missing_requirements": missing,
+                "missing_requirements": list(dict.fromkeys([*missing, *tool_missing])),
+                "read_only_calculation_completed": bool(not preset and executions) and not (
+                    failed or missing or tool_missing or unavailable_tool
+                ),
             },
             "continuation": {
                 "status": status,
@@ -910,6 +1096,8 @@ class DAGMissionEngine:
         skill_executions: list[dict[str, Any]],
         triggered_redlines: list[CapabilityBall],
         max_debate_rounds: int,
+        allow_llm: bool = True,
+        custom_approval_topics: Optional[list[str]] = None,
     ) -> tuple[list[dict[str, Any]], int, int]:
         transcript = []
         responses = 0
@@ -923,7 +1111,7 @@ class DAGMissionEngine:
                 text = (
                     f"【{speaker['slot_title']}】发起方案：围绕《{mission_title}》"
                     f"（关键事实 qty={metrics.get('quantity')}, amount={metrics.get('order_amount')}），"
-                    f"调用已挂载能力 {[b['ball_id'] for b in speaker['mounted_balls'][:3]]} 申请跨岗位协同核验。"
+                    f"参考已挂载能力 {[b['ball_id'] for b in speaker['mounted_balls'][:3]]} 申请跨岗位协同核验。"
                 )
             elif index == 1:
                 speaker = dag_nodes[min(2, len(dag_nodes) - 1)]
@@ -935,7 +1123,7 @@ class DAGMissionEngine:
             else:
                 speaker = dag_nodes[min(index, len(dag_nodes) - 1)]
                 text = (
-                    f"【{speaker['slot_title']}】第 {index + 1} 轮汇总：整合 {len(dag_nodes)} 个节点事实与沙箱回执，"
+                    f"【{speaker['slot_title']}】第 {index + 1} 轮汇总：核对 {len(dag_nodes)} 个节点及 {len(skill_executions)} 项沙箱调用结果，"
                     f"保留红线约束 {redline_ids or '无'} 并提交人工终审。"
                 )
             turn = {
@@ -952,22 +1140,35 @@ class DAGMissionEngine:
                 "llm_attempted": False,
                 "evidence_source": "CURRENT_ENTERPRISE_RULES_AND_TOOL_RECEIPTS",
             }
-            if self._is_llm_live():
+            if allow_llm and self._is_llm_live():
                 turn["llm_attempted"] = True
+                if custom_approval_topics is None:
+                    review_context = {
+                        "title": mission_title,
+                        "brief": mission_brief,
+                        "stance": stance,
+                        "facts": metrics,
+                        "nodes": dag_nodes,
+                        "tool_receipts": skill_executions,
+                        "prior_turns": transcript,
+                    }
+                else:
+                    review_context = {
+                        "approval_topics": custom_approval_topics,
+                        "stance": stance,
+                        "checks": [
+                            {
+                                "kind": node["node_kind"],
+                                "status": node["status"],
+                                "missing_input_count": len(node.get("missing_inputs", [])),
+                            }
+                            for node in dag_nodes
+                        ],
+                        "calculation_receipts": [r["executed_ok"] for r in skill_executions],
+                    }
                 parsed = await self._call_llm_json(
                     "Return JSON argument, concession_or_demand, veto. Cite supplied real evidence. You discuss a plan and cannot grant approvals, leases, rebates, or execution authority.",
-                    json.dumps(
-                        {
-                            "title": mission_title,
-                            "brief": mission_brief,
-                            "stance": stance,
-                            "facts": metrics,
-                            "nodes": dag_nodes,
-                            "tool_receipts": skill_executions,
-                            "prior_turns": transcript,
-                        },
-                        ensure_ascii=False,
-                    ),
+                    json.dumps(review_context, ensure_ascii=False),
                 )
                 if parsed:
                     responses += 1

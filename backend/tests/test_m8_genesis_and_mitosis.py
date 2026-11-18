@@ -200,10 +200,14 @@ def test_policy_auto_decompose_ball_mitosis_and_autonomous_patrol(
         boss_uid = next(
             a["user_id"] for a in deploy_data["accounts"] if a["role_view"] == "boss"
         )
+        boss_login = client.post(
+            "/api/v1/auth/login", json={"username": boss_uid, "password": "123456"}
+        )
+        assert boss_login.status_code == 200, boss_login.text
         review = client.post(
             f"/api/v1/evolution/candidates/{decomp_data['arena_report']['proposal_id']}/publish",
+            headers={"Authorization": f"Bearer {boss_login.json()['token']}"},
             json={
-                "reviewer_id": boss_uid,
                 "approved_source_hash": decomp_data["arena_report"]["source_hash"],
                 "independent_samples": [
                     {
@@ -619,10 +623,14 @@ def test_generic_genesis_avoids_furniture_template_and_mitosis_deprecates_on_pub
         if arena_rep and not arena_rep.get("promoted") and arena_rep.get("proposal_id"):
             prop_id = arena_rep["proposal_id"]
             src_hash = arena_rep["source_hash"]
+            boss_login = client.post(
+                "/api/v1/auth/login", json={"username": boss, "password": "123456"}
+            )
+            assert boss_login.status_code == 200, boss_login.text
             pub = client.post(
                 f"/api/v1/evolution/candidates/{prop_id}/publish",
+                headers={"Authorization": f"Bearer {boss_login.json()['token']}"},
                 json={
-                    "reviewer_id": boss,
                     "approved_source_hash": src_hash,
                     "independent_samples": [
                         {"input_payload": {"amount": 100.0}, "expected_output": 6.0},

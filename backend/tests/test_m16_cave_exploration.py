@@ -10,6 +10,7 @@ from main import create_app
 def _make_test_app(tmp_path: Path, name: str):
     settings = load_settings(
         enforce_bearer_auth=False,
+        bootstrap_password="123456",
         llm_api_key="",
         sqlite_db_url=f"sqlite+aiosqlite:///{(tmp_path / f'{name}.db').as_posix()}",
         vault_storage_dir=tmp_path / f"{name}_vault",
@@ -228,6 +229,20 @@ def test_explored_enterprise_end_to_end_live_operations(tmp_path: Path) -> None:
         assert "73" in calc_reply
 
         # 6. 一线实战 C：低于8.5折 + 质量赔付400元触发动态领导审批 -> 财务20位专票结单
+        approval_content = (
+            f"{verified_order['customer_name']}订单号{verified_order['order_id']}，"
+            "批次2，20套PCB样板单价180元，总金额3，600元，申请7.0折特批，并赔付质量重做400元"
+        )
+        invalid_amount = client.post(
+            "/api/v1/chat/message",
+            json={"sender_id": emp_uid, "content": approval_content.replace("3，600元", "3，60元")},
+        )
+        assert invalid_amount.status_code == 200
+        invalid_data = invalid_amount.json()
+        assert invalid_data["ticket"]["status"] == "PENDING_CONTEXT"
+        assert "格式明确的申请金额" in invalid_data["ticket"]["sanitized_payload"]["gaps"]
+        assert invalid_data["spawned_card"] is None
+
         hv_res = client.post(
             "/api/v1/chat/message",
             json={
@@ -235,7 +250,7 @@ def test_explored_enterprise_end_to_end_live_operations(tmp_path: Path) -> None:
                 "role_view": "employee",
                 "facade_bot": "COPILOT",
                 "chat_type": "SINGLE",
-                "content": f"{verified_order['customer_name']}订单号{verified_order['order_id']}，20套PCB样板单价180元，总金额3600元，申请7.0折特批，并赔付质量重做400元",
+                "content": approval_content,
             },
         )
         assert hv_res.status_code == 200
@@ -483,8 +498,14 @@ def test_explored_enterprise_multi_event_simulation(tmp_path: Path) -> None:
         original_repetition = slot_before_publication.rule_repetition_ratio
         assert good_rep["minted_ball_id"] not in rt.containers.get_effective_ball_ids(emp_slot)
         # A separate manager checks independently chosen below/at/above-threshold cases.
+        review_login = client.post(
+            "/api/v1/auth/login",
+            json={"username": "boss_lin", "password": "123456"},
+        )
+        assert review_login.status_code == 200, review_login.text
         publish = client.post(
             f"/api/v1/evolution/candidates/{good_rep['proposal_id']}/publish",
+            headers={"Authorization": f"Bearer {review_login.json()['token']}"},
             json={
                 "reviewer_id": "boss_lin",
                 "approved_source_hash": good_rep["source_hash"],
@@ -567,13 +588,19 @@ def test_explored_enterprise_multi_event_simulation(tmp_path: Path) -> None:
         )
         assert dag_res.status_code == 200
         dag_data = dag_res.json()
-        assert dag_data["status"] == "PENDING_APPROVAL"
-        assert len(dag_data["dag_nodes"]) == 4
-        assert dag_data["consensus_resolution"]["final_status"] == "PENDING_APPROVAL"
+        assert dag_data["status"] == "BLOCKED"
+        policy_node = dag_data["dag_nodes"][-1]
+        assert policy_node["node_kind"] == "POLICY_REVIEW"
+        assert policy_node["depends_on"] == [
+            node["node_id"] for node in dag_data["dag_nodes"][:-1]
+        ]
+        assert dag_data["consensus_resolution"]["final_status"] == "BLOCKED"
+        assert dag_data["consensus_resolution"]["triggered_redline_ball_ids"]
+        assert dag_data["skill_executions"] == []
         assert dag_data["consensus_resolution"]["approved_conditions"] == []
         assert dag_data["execution_evidence"]["business_execution_completed"] is False
         assert dag_data["execution_evidence"]["missing_requirements"] == []
-        assert dag_data["continuation"]["required_action"] == "SUBMIT_FOR_HUMAN_APPROVAL"
+        assert dag_data["continuation"]["required_action"] == "REVISE_BLOCKED_PLAN"
         assert dag_data["continuation"]["business_effects_applied"] is False
         assert len(dag_data["debate_transcript"]) >= 2
 

@@ -486,6 +486,7 @@ export interface MissionPresetItem {
 }
 
 export interface DagMissionNodeResult {
+  declarative_rule_references?: Array<{ ball_id: string; ball_title: string; summary: string; execution_status: "NOT_EXECUTED" }>;
   node_id?: string;
   step_index?: number;
   slot_id?: string;
@@ -535,6 +536,7 @@ export interface DebateTranscriptTurn {
 }
 
 export interface MissionSkillExecutionItem {
+  isolation_mode?: string;
   ball_id?: string;
   ball_title?: string;
   skill_name?: string;

@@ -47,10 +47,27 @@ interface Props {
 
 type WarRoomTab = "dag_campaign" | "adversarial_debate";
 
+export function readDagEvidence(result: DagMissionExecutionResponse | null) {
+  const records = result?.skill_executions ?? [];
+  const rules = (result?.dag_nodes ?? []).flatMap(node =>
+    (node.declarative_rule_references ?? []).map(rule => ({ title: rule.ball_title, summary: rule.summary }))
+  );
+  for (const record of records) {
+    if (record.isolation_mode !== "DECLARATIVE_RULE") continue;
+    const output = record.sandbox_output;
+    const summary = output && typeof output === "object" && "summary" in output && typeof output.summary === "string"
+      ? output.summary : "";
+    rules.push({ title: record.ball_title || record.ball_id || "规则", summary });
+  }
+  return { executions: records.filter(record => record.isolation_mode !== "DECLARATIVE_RULE"), rules };
+}
+
 function describeDagStatus(raw?: string) {
   const status = raw?.trim().toUpperCase();
   switch (status) {
     case "PLAN_READY": return { label: "计划已生成", tone: "neutral" };
+    case "NEEDS_INPUTS": return { label: "待补充核算输入", tone: "pending" };
+    case "TOOL_UNAVAILABLE": return { label: "当前岗位缺少可用工具", tone: "pending" };
     case "PENDING_APPROVAL": return { label: "待审批", tone: "pending" };
     case "ESCALATED": return { label: "已提交复核", tone: "pending" };
     case "CONDITIONAL": return { label: "待核对通过条件", tone: "pending" };
@@ -79,7 +96,6 @@ export function DagStatusBadge({ status }: { status?: string }) {
 
 const FALLBACK_MISSION_PRESETS: MissionPresetItem[] = [
   {
-    preset_id: "preset_vip_lockprice",
     mission_title: "大客户跨国紧急锁价与90天账期特批会战",
     mission_brief:
       "华东核心KA客户（年采购额3800万）要求紧急锁定500吨特级阴极铜/精密耗材批次，申请在基准挂网价基础上额外折让14.5%，并将账期从标准30天延长至90天，且要求明日08:00前完成首车冷链/重卡发运。需销售岗位、基层审批组长、财务风控岗位与顶层管理岗位联合推演定价毛利底线、现金流占用成本与底线合规性。",
@@ -87,7 +103,6 @@ const FALLBACK_MISSION_PRESETS: MissionPresetItem[] = [
     complexity: "极高复杂度 · 4岗位联合作战",
   },
   {
-    preset_id: "preset_supply_shortage",
     mission_title: "供应链断供紧急跨仓调拨与违约金止损核算",
     mission_brief:
       "受极端天气与边境清关延误影响，主仓库存水位跌破安全红线（缺口180件），3家签约三甲医院/海外大客户面临48小时内断供违约（合同约定日违约金0.5%/天，上限15%）。需调度全国分仓余量、测算空派加急冷链运费 vs 延期违约金最优解，并完成跨区借货与财务紧急预付款核准。",
@@ -95,7 +110,6 @@ const FALLBACK_MISSION_PRESETS: MissionPresetItem[] = [
     complexity: "高复杂度 · 跨仓调拨博弈",
   },
   {
-    preset_id: "preset_annual_margin_defense",
     mission_title: "年度大促全渠道阶梯返利与净毛利保卫战",
     mission_brief:
       "Q4大促期间三大渠道代理商同时申报阶梯满返激励与达人坑位费补贴（累计申领金额达125万元），部分订单疑似通过拆单绕过单笔审批上限且叠加了特批折扣券。需联合核算真实净毛利率（严守≥18%集团红线）、穿透稽核拆单异常并制定分级兑付决议。",
@@ -103,7 +117,6 @@ const FALLBACK_MISSION_PRESETS: MissionPresetItem[] = [
     complexity: "极高复杂度 · 净毛利底线防御",
   },
   {
-    preset_id: "preset_redline_compliance_purge",
     mission_title: "高危合规审计与越权承诺全链路清查行动",
     mission_brief:
       "内审捕获到外部客户企微群转发记录中疑似包含内部底价系数、非标返点口头承诺及未脱敏履约单号。需立即启动跨部门联合清查：定位源头岗位、评估合同法律敞口、冻结异常折扣审批单并生成防篡改审计账本整改决议。",
@@ -120,7 +133,7 @@ const SAMPLE_DEBATE_TOPICS: string[] = [
 
 // FALLBACK_SLOTS 已移除：严格绑定 overview.all_slots，空列表时显示空态提示
 
-function normalizeMissionPresets(raw: unknown): MissionPresetItem[] {
+export function normalizeMissionPresets(raw: unknown): MissionPresetItem[] {
   const list = Array.isArray(raw)
     ? raw
     : raw &&
@@ -148,7 +161,7 @@ function normalizeMissionPresets(raw: unknown): MissionPresetItem[] {
           ? (obj.involved_slots as unknown[]).map(String)
           : undefined;
     parsed.push({
-      preset_id: String(obj.preset_id ?? obj.id ?? `preset_${idx}`),
+      preset_id: typeof obj.preset_id === "string" && obj.preset_id.trim() ? obj.preset_id : undefined,
       mission_title,
       mission_brief,
       departments: depts,
@@ -161,6 +174,41 @@ function normalizeMissionPresets(raw: unknown): MissionPresetItem[] {
   if (Array.isArray(raw) && (raw as unknown[]).length === 0) return [];
   if (raw && typeof raw === "object" && "presets" in (raw as object) && Array.isArray((raw as {presets: unknown[]}).presets) && (raw as {presets: unknown[]}).presets.length === 0) return [];
   return parsed.length > 0 ? parsed : FALLBACK_MISSION_PRESETS;
+}
+
+export function missionInputPreset(
+  selected: MissionPresetItem | null,
+  available: MissionPresetItem[],
+  title: string,
+  brief: string,
+): string | undefined {
+  const presetId = selected?.preset_id;
+  if (!presetId || selected.mission_title !== title || selected.mission_brief !== brief) return undefined;
+  return available.some((preset) =>
+    preset.preset_id === presetId && preset.mission_title === title && preset.mission_brief === brief
+  ) ? presetId : undefined;
+}
+
+export function parseDagMissionInputs(metricsText: string, requirementsText: string) {
+  const metrics: Record<string, number> = Object.create(null);
+  const validField = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+  for (const [index, line] of metricsText.split(/\r?\n/).entries()) {
+    if (!line.trim()) continue;
+    const [key, rawValue, extra] = line.split("=").map((part) => part.trim());
+    const value = Number(rawValue);
+    if (!validField.test(key) || !rawValue || extra !== undefined ||
+      !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(rawValue) ||
+      !Number.isFinite(value) || value < 0) {
+      return { error: `第 ${index + 1} 行需填写字段名和非负有限数值，例如 quantity=12。` };
+    }
+    if (Object.hasOwn(metrics, key)) return { error: `核算字段 ${key} 重复填写。` };
+    metrics[key] = value;
+  }
+  const requirements = [...new Set(requirementsText.split(/[,，\r\n]+/).map((field) => field.trim()).filter(Boolean))];
+  if (!requirements.every((field) => validField.test(field))) {
+    return { error: "必需字段用逗号分隔，并填写字段名，例如 quantity, unit_price。" };
+  }
+  return { metrics, requirements };
 }
 
 const BALL_TYPE_LABEL: Record<string, string> = {
@@ -192,6 +240,14 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
   const [missionBrief, setMissionBrief] = useState(
     FALLBACK_MISSION_PRESETS[0].mission_brief
   );
+  const [selectedPreset, setSelectedPreset] = useState<MissionPresetItem | null>(null);
+  const [metricsText, setMetricsText] = useState("");
+  const [requirementsText, setRequirementsText] = useState("");
+  const presetId = loadingPresets
+    ? undefined
+    : missionInputPreset(selectedPreset, presets, missionTitle, missionBrief);
+  const customInputs = parseDagMissionInputs(metricsText, requirementsText);
+  const inputError = presetId ? undefined : customInputs.error;
   const [maxDebateRounds, setMaxDebateRounds] = useState<number>(2);
   const [autoExecuteSkills, setAutoExecuteSkills] = useState<boolean>(true);
   const [runningDag, setRunningDag] = useState(false);
@@ -342,12 +398,15 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
 
   const handleExecuteDagMission = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!missionTitle.trim() || !missionBrief.trim() || runningDag) return;
+    if (!missionTitle.trim() || !missionBrief.trim() || runningDag || loadingPresets || inputError) return;
     setRunningDag(true);
     try {
       const res = await executeDagMission({
         mission_title: missionTitle.trim(),
         mission_brief: missionBrief.trim(),
+        preset_id: presetId,
+        metrics: presetId ? undefined : customInputs.metrics,
+        requirements: presetId ? undefined : customInputs.requirements,
         initiator_account_id: account.user_id,
         max_debate_rounds: maxDebateRounds,
         auto_execute_skills: autoExecuteSkills,
@@ -420,6 +479,7 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
       .replace(/MEDIUM/gi, "中等复杂度")
       .replace(/工位/g, "岗位");
   };
+  const { executions, rules } = readDagEvidence(dagResult);
 
   return (
     <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
@@ -517,12 +577,14 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
 
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2.5">
                   {presets.map((p, idx) => {
-                    const isSelected = missionTitle === p.mission_title;
+                    const isSelected = p === selectedPreset || (presetId !== undefined && presetId === p.preset_id);
                     return (
                       <button
                         key={p.preset_id ?? idx}
                         type="button"
+                        aria-pressed={isSelected}
                         onClick={() => {
+                          setSelectedPreset(p);
                           setMissionTitle(p.mission_title);
                           setMissionBrief(p.mission_brief);
                         }}
@@ -539,6 +601,7 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                             >
                               {p.mission_title}
                             </span>
+                            {!p.preset_id && <span className="shrink-0 text-[10px]">示例</span>}
                           </div>
                           <p className="text-[11px] text-[#9aa0a6] line-clamp-2 leading-relaxed">
                             {p.mission_brief}
@@ -565,6 +628,9 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                 </div>
 
                 <form onSubmit={handleExecuteDagMission} className="space-y-3 pt-1">
+                  <p className="text-[11px] text-[#9aa0a6]">
+                    {presetId ? "服务端预设演练" : "自定义任务"}
+                  </p>
                   <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
                     <div className="space-y-1">
                       <label className="text-[11px] text-[#9aa0a6] block">
@@ -573,7 +639,10 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                       <input
                         required
                         value={missionTitle}
-                        onChange={(e) => setMissionTitle(e.target.value)}
+                        onChange={(e) => {
+                          setSelectedPreset(null);
+                          setMissionTitle(e.target.value);
+                        }}
                         placeholder="输入跨部门联合作战标题..."
                         className="w-full bg-[#131314] border border-[#3c4043] focus:border-[#a8c7fa] rounded-lg px-3 py-2 text-xs text-[#e3e3e3] outline-none"
                       />
@@ -586,12 +655,43 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                         required
                         rows={2}
                         value={missionBrief}
-                        onChange={(e) => setMissionBrief(e.target.value)}
+                        onChange={(e) => {
+                          setSelectedPreset(null);
+                          setMissionBrief(e.target.value);
+                        }}
                         placeholder="详细描述涉及的客户诉求、价格/账期冲突、库存调拨约束或底线审计场景..."
                         className="w-full bg-[#131314] border border-[#3c4043] focus:border-[#a8c7fa] rounded-lg px-3 py-2 text-xs text-[#e3e3e3] outline-none"
                       />
                     </div>
                   </div>
+
+                  {!presetId && (
+                    <details className="rounded-lg border border-[#2d2e30] p-3 text-xs text-[#e3e3e3]">
+                      <summary className="cursor-pointer">核算输入（可选）</summary>
+                      <div className="grid gap-3 pt-2 md:grid-cols-2">
+                        <label className="space-y-1">
+                          <span>核算数值，每行填写一个字段</span>
+                          <textarea
+                            rows={3}
+                            value={metricsText}
+                            onChange={(e) => setMetricsText(e.target.value)}
+                            placeholder={"quantity=12\nunit_price=100\navailable_stock=8"}
+                            className="block w-full bg-[#131314] border border-[#3c4043] rounded-lg px-3 py-2 font-mono"
+                          />
+                        </label>
+                        <label className="space-y-1">
+                          <span>必需核算字段，用逗号分隔</span>
+                          <input
+                            value={requirementsText}
+                            onChange={(e) => setRequirementsText(e.target.value)}
+                            placeholder="quantity, unit_price"
+                            className="block w-full bg-[#131314] border border-[#3c4043] rounded-lg px-3 py-2 font-mono"
+                          />
+                        </label>
+                      </div>
+                    </details>
+                  )}
+                  {inputError && <p role="alert" className="text-xs text-[#f28b82]">{inputError}</p>}
 
                   <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                     <div className="flex flex-wrap items-center gap-4">
@@ -635,6 +735,8 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                       type="submit"
                       disabled={
                         runningDag ||
+                        loadingPresets ||
+                        Boolean(inputError) ||
                         !missionTitle.trim() ||
                         !missionBrief.trim()
                       }
@@ -696,11 +798,11 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                       <div className="px-2.5 py-1 rounded-md bg-[#131314] border border-[#2d2e30] flex items-center gap-1.5">
                         <span className="text-[#9aa0a6]">工具直算:</span>
                         <strong className="text-[#81c995]">
-                          成功 {(dagResult.skill_executions ?? []).filter((item) => item.executed_ok === true).length} 项
+                          成功 {executions.filter((item) => item.executed_ok === true).length} 项
                         </strong>
-                        {(dagResult.skill_executions ?? []).some((item) => item.executed_ok === false) && (
+                        {executions.some((item) => item.executed_ok === false) && (
                           <strong className="text-[#f28b82]">
-                            · 失败 {(dagResult.skill_executions ?? []).filter((item) => item.executed_ok === false).length} 项
+                            · 失败 {executions.filter((item) => item.executed_ok === false).length} 项
                           </strong>
                         )}
                       </div>
@@ -860,9 +962,16 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                     </div>
                   </div>
 
+                  {rules.length > 0 && (
+                    <details className="rounded-xl border border-[#2d2e30] p-3">
+                      <summary className="cursor-pointer">引用的规则文本（{rules.length} 条）</summary>
+                      <ul className="mt-2 space-y-2">
+                        {rules.map((rule, index) => <li key={index}><strong>{rule.title}</strong> {rule.summary}</li>)}
+                      </ul>
+                    </details>
+                  )}
                   {/* 3. Sandbox Calculation Live Execution Panel */}
-                  {Array.isArray(dagResult.skill_executions) &&
-                    dagResult.skill_executions.length > 0 && (
+                  {executions.length > 0 && (
                       <div className="p-4 rounded-xl bg-[#18191b] border border-[#2d2e30] space-y-3">
                         <div className="flex items-center justify-between">
                           <div className="flex items-center gap-2">
@@ -872,12 +981,12 @@ export const SwarmWarRoomModal: React.FC<Props> = ({
                             </span>
                           </div>
                           <span className="text-[11px] text-[#81c995]">
-                            已触发 {dagResult.skill_executions.length} 项计算工具
+                            已触发 {executions.length} 项计算工具
                           </span>
                         </div>
 
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                          {dagResult.skill_executions.map((sk, idx) => {
+                          {executions.map((sk, idx) => {
                             const inputObj =
                               sk.input_payload ?? sk.inputs ?? {};
                             const outputObj =

@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from config import load_settings
+from core.schemas import CapabilityBall
 from main import create_app
 from surfaces.dag_mission_routes import dag_mission_router
 
@@ -15,6 +16,7 @@ def _create_app_with_missions(tmp_path: Path, db_name: str) -> tuple[FastAPI, Pa
     sandbox_dir = tmp_path / "sandbox"
     settings = load_settings(
         enforce_bearer_auth=False,
+        bootstrap_password="m9-test-password",
         llm_api_key="",
         sqlite_db_url=f"sqlite+aiosqlite:///{(tmp_path / db_name).as_posix()}",
         vault_storage_dir=tmp_path / f"vault_{db_name}",
@@ -58,6 +60,43 @@ def test_mission_presets_catalog_completeness(tmp_path: Path) -> None:
         assert len(steel["involved_departments"]) >= 3
 
 
+def test_preset_dag_lists_declarative_rules_without_execution(tmp_path: Path) -> None:
+    app, _ = _create_app_with_missions(tmp_path, "m9_declarative.db")
+    with TestClient(app) as client:
+        rt = app.state.runtime
+        rule = CapabilityBall(
+            ball_id="BALL_SKILL_DAG_DECLARATIVE_TEST",
+            ball_type="SKILL",
+            title="交付窗口规则",
+            content="交付窗口由项目组复核。",
+        )
+        rt.particles.register_ball(rule)
+        for slot in rt.containers.list_slots():
+            slot.ball_ids = [bid for bid in slot.ball_ids if rt.particles.get_ball(bid).ball_type != "SKILL"]
+            rt.containers.attach_ball_to_slot(slot.slot_id, rule.ball_id)
+        response = client.post("/api/v1/missions/execute-dag", json={
+            "preset_id": "preset_global_steel_lock",
+            "initiator_account_id": "emp_chen",
+            "auto_execute_skills": True,
+        })
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["status"] == "BLOCKED"
+        assert result["skill_executions"] == []
+        assert result["consensus_resolution"]["executed_skill_ball_ids"] == []
+        event = result["worm_event"]["payload"]
+        assert event["skill_execution_count"] == 0
+        assert event["declarative_rule_reference_count"] == len(result["dag_nodes"])
+        for node in result["dag_nodes"]:
+            assert node["executed_skill_ids"] == []
+            assert node["declarative_rule_references"] == [{
+                "ball_id": rule.ball_id,
+                "ball_title": rule.title,
+                "summary": "交付窗口由项目组复核",
+                "execution_status": "NOT_EXECUTED",
+            }]
+
+
 def test_execute_dag_mission_steel_lock_sandbox_and_redline_debate(
     tmp_path: Path,
 ) -> None:
@@ -73,8 +112,14 @@ def test_execute_dag_mission_steel_lock_sandbox_and_redline_debate(
         ).json()["arena_report"]
         assert proposal["benchmark_source"] == "VAULT_HISTORICAL"
         assert proposal["candidate_status"] == "CANDIDATE"
+        login = client.post(
+            "/api/v1/auth/login",
+            json={"username": "boss_lin", "password": "m9-test-password"},
+        )
+        assert login.status_code == 200, login.text
         publication = client.post(
             f"/api/v1/evolution/candidates/{proposal['proposal_id']}/publish",
+            headers={"Authorization": f"Bearer {login.json()['token']}"},
             json={
                 "reviewer_id": "boss_lin",
                 "approved_source_hash": proposal["source_hash"],
@@ -127,7 +172,13 @@ def test_execute_dag_mission_steel_lock_sandbox_and_redline_debate(
             "SYNTHESIZE",
         ]
         assert 3 <= len(data["dag_nodes"]) <= 5
+        assert data["skill_executions"]
         assert all(r["executed_ok"] for r in data["skill_executions"])
+        for node in data["dag_nodes"]:
+            assert node["executed_skill_ids"] == [
+                run["ball_id"] for run in data["skill_executions"]
+                if run["node_id"] == node["node_id"] and run["slot_id"] == node["slot_id"]
+            ]
         assert all(
             (sandbox_dir / r["script_path"]).exists() for r in data["skill_executions"]
         )

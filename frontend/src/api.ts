@@ -615,6 +615,9 @@ export async function fetchMissionPresets(): Promise<
 export async function executeDagMission(params: {
   mission_title: string;
   mission_brief: string;
+  preset_id?: string;
+  metrics?: Record<string, number>;
+  requirements?: string[];
   initiator_account_id?: string | null;
   max_debate_rounds?: number;
   auto_execute_skills?: boolean;

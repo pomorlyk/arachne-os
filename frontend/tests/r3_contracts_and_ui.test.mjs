@@ -206,10 +206,22 @@ test("R3-ISSUE-04: CapabilityCenterView 发送 { input_payload, expected_output 
 // ============================================================================
 // R3-ISSUE-12: SwarmWarRoomModal & RedBlueCrucibleModal 字段对齐
 // ============================================================================
+test("DAG 旧版声明式成功记录与新版规则文本均按引用展示", () => {
+  const calculation = { ball_id: "CALC", isolation_mode: "python -I", executed_ok: true };
+  const evidence = mod.readDagEvidence({
+    dag_nodes: [{ declarative_rule_references: [{ ball_title: "新规则", summary: "条款 A" }] }],
+    skill_executions: [calculation, { ball_title: "旧规则", isolation_mode: "DECLARATIVE_RULE",
+      executed_ok: true, sandbox_output: { summary: "条款 B" } }],
+  });
+  assert.deepEqual(evidence.executions, [calculation]);
+  assert.deepEqual(evidence.rules, [{ title: "新规则", summary: "条款 A" }, { title: "旧规则", summary: "条款 B" }]);
+});
+
 test("DAG 计划、审批和未知状态分别渲染，终态限定为推演", () => {
   const label = (status) => mod.renderToStaticMarkup(mod.createElement(mod.DagStatusBadge, { status }));
   for (const [status, expected] of [
     ["PLAN_READY", "计划已生成"], ["PENDING_APPROVAL", "待审批"], ["FAILED", "推演失败"],
+    ["NEEDS_INPUTS", "待补充核算输入"], ["TOOL_UNAVAILABLE", "当前岗位缺少可用工具"],
     ["BLOCKED", "风控拦截"], ["COMPLETED", "推演完成"], [undefined, "状态未提供"],
     ["UNRECOGNIZED_DONE", "待核实状态（UNRECOGNIZED_DONE）"],
   ]) {

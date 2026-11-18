@@ -59,18 +59,17 @@ async def _publish_freight_candidate(arena, report):
 @pytest.mark.asyncio
 async def test_dag_tool_failure(runtime, monkeypatch):
     engine = DAGMissionEngine(runtime)
-    path = runtime.settings.sandbox_workspace_dir / "test_tool.py"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("def execute_skill(payload):\n    return {'result': 1}\n")
-    monkeypatch.setattr(engine, "_ensure_executable_skill_script", lambda *args: path)
     monkeypatch.setattr(
         "swarm.dag_mission_engine.run_skill_in_isolated_subprocess",
         lambda **kw: [{"ok": False, "error": "broken tool"}],
     )
     result = await engine.execute_dag_mission(
-        mission_brief="采购 10 件按 600 元，底价 480 元，30 天账期，现货 10 件"
+        mission_brief="调用 BALL_SKILL_ORDER_CHECKLIST 核算订单金额",
+        metrics={"quantity": 10, "unit_price": 600, "discount_rate": 1},
     )
     assert result["status"] == "FAILED"
+    assert result["skill_executions"][0]["ball_id"] == "BALL_SKILL_ORDER_CHECKLIST"
+    assert result["skill_executions"][0]["error"] == "broken tool"
     assert result["token_telemetry"]["llm_calls"] == 0
     assert not result["execution_evidence"]["business_execution_completed"]
     assert not result["consensus_resolution"]["approved_conditions"]
@@ -319,16 +318,22 @@ async def test_dag_missing_facts_and_debate_veto(runtime, monkeypatch):
     pending = await engine.execute_dag_mission(
         mission_brief="核验库存", auto_execute_skills=False, requirements=["quantity"]
     )
-    assert pending["status"] == "PENDING_APPROVAL"
+    assert pending["status"] == "NEEDS_INPUTS"
     assert pending["execution_evidence"]["missing_requirements"] == ["quantity"]
     runtime.llm_gateway.is_live = True
 
-    async def veto(*args, **kwargs):
+    async def veto(system_prompt, user_prompt):
+        assert "合同" in user_prompt
+        assert "内部客户名称" not in user_prompt
+        assert "9876543" not in user_prompt
         return {"veto": True, "reasoning_summary": "否决：证据不足"}
 
     monkeypatch.setattr(engine, "_call_llm_json", veto)
     blocked = await engine.execute_dag_mission(
-        mission_brief="仅分析方案", auto_execute_skills=False
+        mission_title="内部客户名称",
+        mission_brief="仅分析合同审批方案",
+        metrics={"quantity": 9876543},
+        auto_execute_skills=False,
     )
     assert blocked["status"] == "BLOCKED"
     assert blocked["debate_transcript"][0]["veto"] is True
