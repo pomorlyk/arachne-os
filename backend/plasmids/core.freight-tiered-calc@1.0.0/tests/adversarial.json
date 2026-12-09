@@ -1,0 +1,14 @@
+[
+  {
+    "payload": {
+      "weight_kg": 2,
+      "order_amount": 600,
+      "base_weight": 1,
+      "base_fee": 8,
+      "extra_rate": 3,
+      "waiver_threshold": 500,
+      "waiver_negated": true
+    },
+    "expected": {"shipping_fee": 11.0, "waived": false}
+  }
+]

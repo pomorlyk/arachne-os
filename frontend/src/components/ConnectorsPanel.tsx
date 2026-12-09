@@ -13,12 +13,15 @@ import {
   checkConnectorsHealth,
   fetchConnectorsOverview,
   registerExternalConnector,
+  replayDeadLetterDispatch,
   retryConnectorDispatch,
 } from "../api";
 import {
+  AdapterMetadataItem,
   ConnectorDeliveryItem,
   ConnectorRegistrationItem,
   ConnectorsOverviewPayload,
+  DeadLetterItem,
   UnitSlot,
 } from "../types";
 
@@ -30,17 +33,21 @@ interface Props {
 
 const CONNECTOR_TYPE_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "WECOM_GROUP_BOT", label: "企业微信群机器人" },
+  { value: "WECOM_AES_CALLBACK", label: "企微 AES 加密回调" },
+  { value: "TAX_INVOICE", label: "诺诺 / 百望数电专票" },
+  { value: "ERP_SYNC", label: "金蝶 / 旺店通 ERP 锁库" },
   { value: "HTTP_WEBHOOK", label: "外部系统回调网关" },
   { value: "LOCAL_WORKBENCH", label: "本地工作台直连" },
 ];
 
 const CONNECTOR_TYPE_LABELS: Record<string, string> = {
   WECOM_GROUP_BOT: "企业微信群机器人",
+  WECOM_AES_CALLBACK: "企微 AES 加密回调",
   HTTP_WEBHOOK: "外部系统回调网关",
   LOCAL_WORKBENCH: "本地工作台直连",
   WECOM_WEBHOOK: "企业微信通知通道",
-  ERP_SYNC: "ERP 订单同步网关",
-  TAX_INVOICE: "数电发票回传接口",
+  ERP_SYNC: "金蝶 / 旺店通 ERP 锁库",
+  TAX_INVOICE: "诺诺 / 百望数电专票",
   OA_CALLBACK: "OA 审批回调通道",
   WEBHOOK: "通用业务回调接口",
 };
@@ -246,8 +253,26 @@ export const ConnectorsPanel: React.FC<Props> = ({ slots = [], departments = [],
     }
   };
 
+  const handleReplayDeadLetter = async (dispatchId: string) => {
+    try {
+      const res = await replayDeadLetterDispatch(dispatchId);
+      onToast?.(
+        res.replayed ? `死信 ${dispatchId} 已安全重放送达` : `死信重放未成功：${res.error_sanitized || res.dlq_status}`,
+        res.replayed ? "ok" : "err"
+      );
+      await loadConnectors();
+    } catch (err) {
+      onToast?.(
+        err instanceof Error ? err.message : "死信重放失败",
+        "err"
+      );
+    }
+  };
+
   const connectors: ConnectorRegistrationItem[] = data?.connectors ?? [];
   const queue: ConnectorDeliveryItem[] = data?.queue ?? [];
+  const deadLetters: DeadLetterItem[] = data?.dead_letters ?? [];
+  const adapters: AdapterMetadataItem[] = data?.adapters ?? [];
 
   return (
     <div className="space-y-3 text-xs">
@@ -570,6 +595,73 @@ export const ConnectorsPanel: React.FC<Props> = ({ slots = [], departments = [],
                 </div>
               );
             })}
+          </div>
+        )}
+      </div>
+
+      {/* Dead-Letter Queue (DLQ) & Safe Replay */}
+      <div className="p-3 rounded-lg bg-[#1e1f20] border border-[#2d2e30] space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="font-medium text-[#e3e3e3] flex items-center gap-1.5">
+            <RefreshCw className="w-3.5 h-3.5 text-[#fdd663]" />
+            <span>死信重放台（DLQ）与厂商协议插件</span>
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+            {adapters.map((ad) => (
+              <span
+                key={ad.adapter_id}
+                className={`px-1.5 py-0.5 rounded border ${
+                  ad.configured
+                    ? "bg-[#81c995]/10 text-[#81c995] border-[#81c995]/30"
+                    : "bg-[#131314] text-[#9aa0a6] border-[#2d2e30]"
+                }`}
+              >
+                {ad.display_name}
+              </span>
+            ))}
+            <span className="text-[#9aa0a6]">
+              死信待重放 {deadLetters.filter((d) => d.status === "DEAD_LETTER").length} 条
+            </span>
+          </div>
+        </div>
+        {deadLetters.length === 0 ? (
+          <div className="py-2.5 text-center text-[#9aa0a6]">
+            当前无失败死信记录；失败投递将自动脱敏转入死信队列。
+          </div>
+        ) : (
+          <div className="space-y-1.5 max-h-40 overflow-y-auto">
+            {deadLetters.map((dlq) => (
+              <div
+                key={dlq.dispatch_id || dlq.card_id}
+                className="px-2.5 py-1.5 rounded bg-[#131314] border border-[#2d2e30] flex items-center justify-between gap-3"
+              >
+                <div className="min-w-0 flex items-center gap-2">
+                  <span
+                    className={`px-1.5 py-0.5 rounded border text-[10px] shrink-0 ${
+                      dlq.status === "REPLAYED"
+                        ? "bg-[#81c995]/15 text-[#81c995] border-[#81c995]/40"
+                        : "bg-[#f28b82]/15 text-[#f28b82] border-[#f28b82]/40"
+                    }`}
+                  >
+                    {dlq.status === "REPLAYED" ? "已重放送达" : "死信待核"}
+                  </span>
+                  <span className="text-[#e3e3e3] font-mono shrink-0">{dlq.card_id}</span>
+                  <span className="text-[#9aa0a6] truncate">{dlq.error_sanitized || dlq.connector_type}</span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="text-[10px] text-[#9aa0a6]">重放 {dlq.replayed_count} 次</span>
+                  {dlq.status !== "REPLAYED" && (
+                    <button
+                      type="button"
+                      onClick={() => void handleReplayDeadLetter(dlq.dispatch_id || dlq.card_id)}
+                      className="px-2 py-0.5 rounded bg-[#fdd663]/15 hover:bg-[#fdd663]/25 border border-[#fdd663]/40 text-[#fdd663] text-[10px]"
+                    >
+                      安全重放
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
           </div>
         )}
       </div>

@@ -1,0 +1,13 @@
+[
+  {
+    "payload": {
+      "required_sources": 1,
+      "required_readers": 2,
+      "attestations": [
+        {"actor_id": "aud1", "lineage_id": "LIN_V3", "source_id": "V3", "verified": true},
+        {"actor_id": "aud2", "lineage_id": "LIN_V3", "source_id": "V3", "verified": true}
+      ]
+    },
+    "expected": {"corroborated": true, "distinct_sources": 1, "distinct_readers": 2}
+  }
+]

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import {
   ChevronDown,
   Cpu,
@@ -6,6 +6,7 @@ import {
   LogOut,
   MessageSquare,
   Network,
+  Orbit,
   RefreshCw,
   ShieldCheck,
   SlidersHorizontal,
@@ -21,6 +22,7 @@ import {
   fetchCurrentAccount,
   AuthenticationError,
   onAuthenticationRequired,
+  fetchProkaryoteStatus,
   fetchWorkspaceState,
   stepSimulation,
   runFullDaySimulation,
@@ -41,15 +43,51 @@ import {
   connectAuthenticatedEvents,
   createRefreshScheduler,
 } from "./sessionTransport";
-import { DaySimulationTimeline } from "./components/DaySimulationTimeline";
-import { AIEngineQuickConnectModal } from "./components/AIEngineQuickConnectModal";
 import { BallCustodyPanel } from "./components/BallCustodyPanel";
-import { CapabilityCenterView } from "./components/CapabilityCenterView";
 import { ClusterOperationsBar } from "./components/ClusterOperationsBar";
-import { ExecutiveControlDeck } from "./components/ExecutiveControlDeck";
 import { LoginGateView } from "./components/LoginGateView";
-import { SpiderTopologyFlow } from "./components/SpiderTopologyFlow";
 import { WeComSimulatorPane } from "./components/WeComSimulatorPane";
+
+const DaySimulationTimeline = React.lazy(() =>
+  import("./components/DaySimulationTimeline").then((m) => ({
+    default: m.DaySimulationTimeline,
+  }))
+);
+const AIEngineQuickConnectModal = React.lazy(() =>
+  import("./components/AIEngineQuickConnectModal").then((m) => ({
+    default: m.AIEngineQuickConnectModal,
+  }))
+);
+const CapabilityCenterView = React.lazy(() =>
+  import("./components/CapabilityCenterView").then((m) => ({
+    default: m.CapabilityCenterView,
+  }))
+);
+const ExecutiveControlDeck = React.lazy(() =>
+  import("./components/ExecutiveControlDeck").then((m) => ({
+    default: m.ExecutiveControlDeck,
+  }))
+);
+const SpiderTopologyFlow = React.lazy(() =>
+  import("./components/SpiderTopologyFlow").then((m) => ({
+    default: m.SpiderTopologyFlow,
+  }))
+);
+const BacteriumJourneyTracker = React.lazy(() =>
+  import("./components/BacteriumJourneyTracker").then((m) => ({
+    default: m.BacteriumJourneyTracker,
+  }))
+);
+const UniverseOSStage = React.lazy(() =>
+  import("./universe/UniverseOSStage").then((m) => ({
+    default: m.UniverseOSStage,
+  }))
+);
+import type {
+  UniverseSeedKind,
+  UniverseTheme,
+  UniverseWorldState,
+} from "./universe/types";
 import {
   AccountDirectoryEntry,
   DaySimulationStatus,
@@ -57,13 +95,22 @@ import {
   CustodyOverviewPayload,
   FacadeBotType,
   LLMTelemetrySnapshot,
+  ProkaryoteStatusPayload,
   UnifiedOverviewPayload,
 } from "./types";
 
 type MainStageView = "stream" | "capabilities" | "canvas" | "governance";
+type OsSurface = "universe" | "enterprise";
 
 export const App: React.FC = () => {
   const [account, setAccount] = useState<AccountDirectoryEntry | null>(null);
+  const [osSurface, setOsSurface] = useState<OsSurface>("universe");
+  const [universeTheme, setUniverseTheme] = useState<UniverseTheme>("void-black");
+  const [universeSeed, setUniverseSeed] = useState<UniverseSeedKind>("void");
+  const universeWorldCacheRef = useRef<{
+    userId: string;
+    world: UniverseWorldState;
+  } | null>(null);
   const [sessionChecking, setSessionChecking] = useState(!!getStoredAuthToken());
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -80,6 +127,8 @@ export const App: React.FC = () => {
   const [custody, setCustody] = useState<CustodyOverviewPayload | null>(null);
   const [simStatus, setSimStatus] = useState<DaySimulationStatus | null>(null);
   const [telemetry, setTelemetry] = useState<LLMTelemetrySnapshot | null>(null);
+  const [prokaryoteStatus, setProkaryoteStatus] =
+    useState<ProkaryoteStatusPayload | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [toast, setToast] = useState<{ text: string; kind: "ok" | "err" } | null>(
@@ -110,12 +159,14 @@ export const App: React.FC = () => {
   const clearIdentity = useCallback(() => {
     identityGeneration.current += 1;
     stateInFlight.current = null;
+    universeWorldCacheRef.current = null;
     setStoredAuthToken(null);
     setAccount(null);
     setOverview(null);
     setCustody(null);
     setTelemetry(null);
     setSimStatus(null);
+    setProkaryoteStatus(null);
     setWsConnected(false);
     setBusyAction(null);
     setSessionChecking(false);
@@ -196,6 +247,7 @@ export const App: React.FC = () => {
           }
           identityGeneration.current += 1;
           stateInFlight.current = null;
+          universeWorldCacheRef.current = null;
           setStoredAuthToken(cachedToken);
           saveAccountTokenToPool(verified.user_id, cachedToken);
           setSessionError(null);
@@ -265,6 +317,11 @@ export const App: React.FC = () => {
         setTelemetry(tele);
         setSimStatus(simulation);
         setLoadError(null);
+        void fetchProkaryoteStatus().then((pk) => {
+          if (generation === identityGeneration.current && pk) {
+            setProkaryoteStatus(pk);
+          }
+        });
         void fetchAuthAccounts()
           .then((raw) => {
             if (generation !== identityGeneration.current) return;
@@ -336,6 +393,7 @@ export const App: React.FC = () => {
   ) => {
     identityGeneration.current += 1;
     stateInFlight.current = null;
+    universeWorldCacheRef.current = null;
     if (token) {
       saveAccountTokenToPool(loggedAcc.user_id, token);
     }
@@ -357,6 +415,17 @@ export const App: React.FC = () => {
     clearIdentity();
     void pendingLogout.catch(() => undefined);
   };
+
+  const handleWorldChange = useCallback(
+    (nextWorld: UniverseWorldState) => {
+      if (!account) return;
+      universeWorldCacheRef.current = {
+        userId: account.user_id,
+        world: nextWorld,
+      };
+    },
+    [account]
+  );
 
   if (sessionChecking || (sessionError && getStoredAuthToken() && !account)) {
     return (
@@ -441,6 +510,90 @@ export const App: React.FC = () => {
     }
   };
 
+  if (osSurface === "universe") {
+    return (
+      <Suspense
+        fallback={
+          <div className="h-screen w-screen bg-[#07080d] text-slate-200 flex items-center justify-center text-xs tracking-wide">
+            正在唤醒 3D 细菌宇宙 OS…
+          </div>
+        }
+      >
+        <UniverseOSStage
+          key={`${account.user_id}:${account.slot_id ?? ""}`}
+          account={account}
+          overview={overview}
+          custody={custody}
+          prokaryoteStatus={prokaryoteStatus}
+          busyAction={busyAction}
+          theme={universeTheme}
+          onChangeTheme={setUniverseTheme}
+          seed={universeSeed}
+          onChangeSeed={setUniverseSeed}
+          initialCachedWorld={
+            universeWorldCacheRef.current?.userId === account.user_id
+              ? universeWorldCacheRef.current.world
+              : null
+          }
+          onWorldChange={handleWorldChange}
+          onSwitchToEnterprise={(targetStage) => {
+            if (targetStage) {
+              setStageView(targetStage);
+            }
+            setOsSurface("enterprise");
+          }}
+          onSendAgentCommand={async (content) => {
+            setBusyAction("chat");
+            try {
+              const result = await sendChatMessage({
+                sender_id: account.user_id,
+                role_view: account.role_view,
+                facade_bot: activeBot,
+                content,
+                raw_wechat_forward: [],
+              });
+              await loadState();
+              return result;
+            } finally {
+              setBusyAction(null);
+            }
+          }}
+          onDecideCard={async (cardId, output) => {
+            setBusyAction("card");
+            try {
+              const res = await submitHumanToolCard({
+                actor_user_id: account.user_id,
+                card_id: cardId,
+                submitted_output: output,
+              });
+              await loadState();
+              return res;
+            } finally {
+              setBusyAction(null);
+            }
+          }}
+          onDecideBallRequest={async (reqId, approve) => {
+            setBusyAction("decide_ball");
+            try {
+              await decideBallRequest(reqId, {
+                actor_user_id: account.user_id,
+                approve,
+              });
+              await loadState();
+              showToast(
+                approve ? "已批准权限申请并开通" : "已驳回权限申请"
+              );
+            } finally {
+              setBusyAction(null);
+            }
+          }}
+          onRefreshLiveState={loadState}
+          onToast={showToast}
+        />
+      </Suspense>
+    );
+  }
+
   return (
     <div className="h-screen bg-[#131314] text-[#e3e3e3] flex flex-col overflow-hidden">
       {/* Top App Bar: Single-Row Human-Friendly Navigation */}
@@ -452,7 +605,16 @@ export const App: React.FC = () => {
               企业工作台
             </span>
           </div>
-          <span className="text-xs text-[#9aa0a6] hidden md:inline truncate">
+          <button
+            type="button"
+            onClick={() => setOsSurface("universe")}
+            className="px-2.5 py-1 rounded-md bg-[#a8c7fa]/15 hover:bg-[#a8c7fa]/25 border border-[#a8c7fa]/45 text-[#a8c7fa] flex items-center gap-1.5 text-[11px] font-medium transition shrink-0"
+            title="进入极简 3D 细菌宇宙 Agent OS"
+          >
+            <Orbit className="w-3.5 h-3.5" />
+            <span>进入 3D 细菌宇宙</span>
+          </button>
+          <span className="text-xs text-[#9aa0a6] hidden xl:inline truncate">
             / {account.department} · {account.name}（{account.title}）
           </span>
         </div>
@@ -670,15 +832,30 @@ export const App: React.FC = () => {
 
       {/* Full-Day 12-Tick Simulation Timeline: Progressive disclosure (hidden while idle unless toggled) */}
       {shouldShowSimTimeline && (
-        <DaySimulationTimeline
-          simStatus={simStatus}
-          telemetry={telemetry}
-          busyAction={busyAction}
-          canControl={isExecutive}
-          onStep={() => performSimulation("step")}
-          onRunFullDay={() => performSimulation("run")}
-          onResetDay={() => performSimulation("reset")}
-        />
+        <Suspense fallback={<div className="px-4 py-2 text-xs text-[#9aa0a6]">正在加载演练时间轴…</div>}>
+          <DaySimulationTimeline
+            simStatus={simStatus}
+            telemetry={telemetry}
+            busyAction={busyAction}
+            canControl={isExecutive}
+            onStep={() => performSimulation("step")}
+            onRunFullDay={() => performSimulation("run")}
+            onResetDay={() => performSimulation("reset")}
+          />
+        </Suspense>
+      )}
+
+      {/* Live Prokaryote Bacterium Journey Visualizer */}
+      {overview && (
+        <Suspense fallback={null}>
+          <BacteriumJourneyTracker
+            overview={overview}
+            prokaryoteStatus={prokaryoteStatus}
+            custody={custody}
+            busyAction={busyAction}
+            stageView={stageView}
+          />
+        </Suspense>
       )}
 
       {/* Main Body: Left Personal Capability Rail + Right Main Stage */}
@@ -813,85 +990,91 @@ export const App: React.FC = () => {
               }}
             />
           ) : stageView === "capabilities" ? (
-            <CapabilityCenterView
-              key={`${account.user_id}:${account.slot_id ?? ""}`}
-              account={account}
-              onQuickUse={handleQuickUse}
-              onRefreshAll={loadState}
-              onToast={showToast}
-            />
+            <Suspense fallback={<div className="p-4 text-xs text-[#9aa0a6]">正在加载能力中心…</div>}>
+              <CapabilityCenterView
+                key={`${account.user_id}:${account.slot_id ?? ""}`}
+                account={account}
+                onQuickUse={handleQuickUse}
+                onRefreshAll={loadState}
+                onToast={showToast}
+              />
+            </Suspense>
           ) : stageView === "canvas" ? (
             <div className="h-full p-2.5">
-              <SpiderTopologyFlow
-                key={`${account.user_id}:${account.slot_id ?? ""}`}
-                nodesData={overview.topology_nodes ?? []}
-                canControlDrills={isExecutive}
-                roleView={account.role_view}
-                busyAction={busyAction}
-                onRefreshAll={loadState}
-                onQuickUse={handleQuickUse}
-                onToast={showToast}
-                onDrill={async (mode) => {
-                  setBusyAction(mode);
-                  try {
-                    await triggerSwarmDrill({ mode });
-                    await loadState();
-                  } finally {
-                    setBusyAction(null);
-                  }
-                }}
-              />
+              <Suspense fallback={<div className="p-4 text-xs text-[#9aa0a6]">正在加载拓扑画布…</div>}>
+                <SpiderTopologyFlow
+                  key={`${account.user_id}:${account.slot_id ?? ""}`}
+                  nodesData={overview.topology_nodes ?? []}
+                  canControlDrills={isExecutive}
+                  roleView={account.role_view}
+                  busyAction={busyAction}
+                  onRefreshAll={loadState}
+                  onQuickUse={handleQuickUse}
+                  onToast={showToast}
+                  onDrill={async (mode) => {
+                    setBusyAction(mode);
+                    try {
+                      await triggerSwarmDrill({ mode });
+                      await loadState();
+                    } finally {
+                      setBusyAction(null);
+                    }
+                  }}
+                />
+              </Suspense>
             </div>
           ) : (
             <div className="h-full p-3">
-              <ExecutiveControlDeck
-                key={`${account.user_id}:${account.slot_id ?? ""}`}
-                overview={overview}
-                custody={custody}
-                directoryAccounts={directoryAccounts}
-                actorUserId={account.user_id}
-                busyAction={busyAction}
-                onRefreshAll={loadState}
-                onToast={showToast}
-                onConveneBoard={async (agenda, targetSlotId, forceVeto) => {
-                  setBusyAction("convene");
-                  try {
-                    await conveneBoard({
-                      agenda,
-                      target_slot_id: targetSlotId,
-                      force_security_veto: forceVeto,
-                    });
-                    await loadState();
-                  } finally {
-                    setBusyAction(null);
-                  }
-                }}
-                onDecideResolution={async (resolutionId, approve) => {
-                  setBusyAction("decide");
-                  try {
-                    await decideBoardTransition({
-                      resolution_id: resolutionId,
-                      approve,
-                    });
-                    await loadState();
-                  } finally {
-                    setBusyAction(null);
-                  }
-                }}
-                onRollbackVault={async (scope, subtreeRootId, reason) => {
-                  setBusyAction("rollback");
-                  try {
-                    await executeVaultRollback({
-                      scope,
-                      subtree_root_id: subtreeRootId,
-                      reason: reason ?? "管理员执行部门状态恢复",
-                    });
-                    await loadState();
-                  } finally {
-                    setBusyAction(null);
-                  }
-                }}
-              />
+              <Suspense fallback={<div className="p-4 text-xs text-[#9aa0a6]">正在加载管理控制台…</div>}>
+                <ExecutiveControlDeck
+                  key={`${account.user_id}:${account.slot_id ?? ""}`}
+                  overview={overview}
+                  custody={custody}
+                  directoryAccounts={directoryAccounts}
+                  actorUserId={account.user_id}
+                  busyAction={busyAction}
+                  onRefreshAll={loadState}
+                  onToast={showToast}
+                  onConveneBoard={async (agenda, targetSlotId, forceVeto) => {
+                    setBusyAction("convene");
+                    try {
+                      await conveneBoard({
+                        agenda,
+                        target_slot_id: targetSlotId,
+                        force_security_veto: forceVeto,
+                      });
+                      await loadState();
+                    } finally {
+                      setBusyAction(null);
+                    }
+                  }}
+                  onDecideResolution={async (resolutionId, approve) => {
+                    setBusyAction("decide");
+                    try {
+                      await decideBoardTransition({
+                        resolution_id: resolutionId,
+                        approve,
+                      });
+                      await loadState();
+                    } finally {
+                      setBusyAction(null);
+                    }
+                  }}
+                  onRollbackVault={async (scope, subtreeRootId, reason) => {
+                    setBusyAction("rollback");
+                    try {
+                      await executeVaultRollback({
+                        scope,
+                        subtree_root_id: subtreeRootId,
+                        reason: reason ?? "管理员执行部门状态恢复",
+                      });
+                      await loadState();
+                    } finally {
+                      setBusyAction(null);
+                    }
+                  }}
+                />
+              </Suspense>
             </div>
           )}
         </main>
@@ -977,12 +1160,16 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      <AIEngineQuickConnectModal
-        open={aiConfigOpen}
-        onClose={() => setAiConfigOpen(false)}
-        onConfigUpdated={loadState}
-        onToast={showToast}
-      />
+      {aiConfigOpen && (
+        <Suspense fallback={null}>
+          <AIEngineQuickConnectModal
+            open={aiConfigOpen}
+            onClose={() => setAiConfigOpen(false)}
+            onConfigUpdated={loadState}
+            onToast={showToast}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };

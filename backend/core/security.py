@@ -120,6 +120,10 @@ def authorize_operation(request: Request, demo_mode: bool = False) -> None:
             require_roles(request, "manager", "boss")
     elif path.startswith("/api/v1/ingest/") and request.method != "GET":
         require_roles(request, "manager", "boss")
+    elif path.startswith("/api/v1/prokaryote/mcp/chemotaxis-probe-mcp/"):
+        get_authenticated_account(request)
+    elif path.startswith("/api/v1/prokaryote/") and request.method != "GET":
+        require_roles(request, "leader", "manager", "boss")
     elif path.startswith("/api/v1/memory/") and request.method != "GET":
         require_roles(request, "leader", "manager", "boss")
     elif path in {"/api/v1/custody/grant", "/api/v1/custody/revoke", "/api/v1/custody/handover"} or (

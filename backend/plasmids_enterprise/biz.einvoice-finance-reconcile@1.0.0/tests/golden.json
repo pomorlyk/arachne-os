@@ -1,0 +1,22 @@
+[
+  {
+    "payload": {
+      "invoice_number": "24312000000188991234",
+      "approved_amount": 1130.00,
+      "net_amount": 1000.00,
+      "tax_amount": 130.00,
+      "billed_amount": 1130.00
+    },
+    "expected": {"reconciled": true, "invoice_format": "DIGITAL_20", "diff_amount": 0.0, "reason": "OK"}
+  },
+  {
+    "payload": {
+      "invoice_number": "12345678",
+      "approved_amount": 226.00,
+      "net_amount": 200.00,
+      "tax_amount": 26.00,
+      "billed_amount": 226.00
+    },
+    "expected": {"reconciled": true, "invoice_format": "VAT_8", "diff_amount": 0.0, "reason": "OK"}
+  }
+]

@@ -24,10 +24,14 @@ from core.runtime_state import (
     clear_workspace_runtime,
     export_extension_state,
     export_runtime_state,
+    restore_modules,
     restore_runtime_state,
 )
 from core.security import get_authenticated_account, require_bearer_account, require_roles, require_self_or_roles
+from prokaryote import HostCleanroomAndE11MCP, MCPHostGateway, PassiveECM, ReadOnlyEventPump
 from core.schemas import (
+    BorrowedBallLease,
+    ChatMessageItem,
     ChatScopeType,
     EmployeeOverviewResponse,
     ExecutiveOverviewResponse,
@@ -85,16 +89,138 @@ class ArachneRuntime:
     connectors: Optional[ExternalConnectorRegistry] = None
     restored_from_persistence: bool = False
     simulation_runtime: Optional[Any] = None
+    prokaryote_ecm: Optional[PassiveECM] = None
+    prokaryote_host_e11: Optional[HostCleanroomAndE11MCP] = None
+    prokaryote_pump: Optional[ReadOnlyEventPump] = None
+    prokaryote_mcp: Optional[MCPHostGateway] = None
 
     def __post_init__(self) -> None:
         self._transactions = RuntimeTransactions(self)
+        if self.prokaryote_ecm is None:
+            self.prokaryote_ecm = PassiveECM()
+        if self.prokaryote_host_e11 is None:
+            self.prokaryote_host_e11 = HostCleanroomAndE11MCP(self.prokaryote_ecm)
+        if self.prokaryote_pump is None:
+            self.prokaryote_pump = ReadOnlyEventPump(self.prokaryote_ecm)
+        if self.prokaryote_mcp is None:
+            self.prokaryote_mcp = MCPHostGateway(self)
+        if hasattr(self.edge_relay, "bind_prokaryote_ecm"):
+            self.edge_relay.bind_prokaryote_ecm(self.prokaryote_ecm)
+        if hasattr(self.board, "bind_prokaryote_ecm"):
+            self.board.bind_prokaryote_ecm(self.prokaryote_ecm)
+
+    def export_prokaryote_state(self) -> dict[str, Any]:
+        return {
+            "ecm": self.prokaryote_ecm.export_state(),
+            "revocations": self.prokaryote_host_e11.export_revocations(),
+        }
+
+    def restore_prokaryote_state(self, data: Optional[dict[str, Any]]) -> None:
+        if not isinstance(data, dict):
+            return
+        if isinstance(data.get("ecm"), dict):
+            self.prokaryote_ecm.restore_state(data["ecm"])
+        if isinstance(data.get("revocations"), list):
+            self.prokaryote_host_e11.restore_revocations(data["revocations"])
 
     def export_runtime_state(self) -> dict[str, Any]:
         return export_runtime_state(self)
 
+    async def capture_incremental_state(self) -> dict[str, Any]:
+        return {
+            "prokaryote": deepcopy(self.export_prokaryote_state()),
+            "human_tools": (
+                deepcopy(self.human_tools.export_state())
+                if hasattr(self.human_tools, "export_state")
+                else {}
+            ),
+            "connectors": (
+                deepcopy(self.connectors.export_state())
+                if self.connectors is not None
+                else {}
+            ),
+            "scoring": (
+                deepcopy(self.scoring.export_state())
+                if hasattr(self.scoring, "export_state")
+                else {}
+            ),
+            "borrowed_leases": {
+                s.slot_id: [b.model_dump(mode="json") for b in s.borrowed_balls]
+                for s in self.containers.list_slots()
+            },
+            "extension_state": deepcopy(export_extension_state(self)),
+        }
+
+    async def restore_incremental_state(
+        self, pending: dict[str, Any], preserve_security: bool = True
+    ) -> None:
+        del preserve_security
+        await self.hot_store.apply_hot_undo(pending.get("hot_undo") or {})
+        domains = pending.get("before_domains") or {}
+        if "prokaryote" in domains:
+            self.restore_prokaryote_state(domains["prokaryote"])
+        if "human_tools" in domains and hasattr(self.human_tools, "restore_state"):
+            self.human_tools.restore_state(domains["human_tools"])
+        if "connectors" in domains and self.connectors is not None:
+            self.connectors.restore_state(domains["connectors"])
+        if "scoring" in domains and hasattr(self.scoring, "restore_state"):
+            self.scoring.restore_state(domains["scoring"])
+        if "borrowed_leases" in domains:
+            leases_by_slot = domains["borrowed_leases"] or {}
+            for slot in self.containers.list_slots():
+                if slot.slot_id in leases_by_slot:
+                    slot.borrowed_balls = [BorrowedBallLease(**raw) for raw in leases_by_slot[slot.slot_id]]
+        ext = domains.get("extension_state")
+        if isinstance(ext, dict):
+            if "messages" in ext:
+                self.wecom._messages_by_user = {
+                    uid: [ChatMessageItem(**m) for m in items]
+                    for uid, items in (ext.get("messages") or {}).items()
+                }
+            if ext.get("wecom_state") and hasattr(self.wecom, "restore_state"):
+                self.wecom.restore_state(ext["wecom_state"])
+            if "shadow_reviews" in ext:
+                self.shadow_reviews = deepcopy(ext["shadow_reviews"])
+            if "modules" in ext:
+                restore_modules(self, ext["modules"])
+
+    def _build_workspace_meta_snapshot(
+        self, override_mode: Optional[str] = None
+    ) -> tuple[str, str, dict[str, Any], dict[str, Any]]:
+        if self.auth_custody is None:
+            self.auth_custody = AuthAndCustodyService(
+                vault=self.vault,
+                particles=self.particles,
+                containers=self.containers,
+                settings=self.settings,
+            )
+        auth_payload = self.auth_custody.export_persistence_payload()
+        cave_meta = self.cave_explorer.export_meta_state() if self.cave_explorer else {}
+        enterprise_name = str(cave_meta.get("enterprise_name") or "商务跟单与客户运营部")
+        mode = str(override_mode or cave_meta.get("mode") or "DEMO_SEED")
+        meta_payload = {
+            "cave_meta": cave_meta,
+            "slot_aliases": dict(self.containers._slot_aliases),
+            "human_tools_state": (
+                self.human_tools.export_state() if hasattr(self.human_tools, "export_state") else {}
+            ),
+            "connector_state": self.connectors.export_state() if self.connectors is not None else {},
+            "sessions": auth_payload.get("sessions", {}),
+            "runtime_state": export_extension_state(self),
+        }
+        return enterprise_name, mode, meta_payload, auth_payload
+
+    async def sync_incremental_persistence(self, tracker: Any) -> None:
+        await self.hot_store.upsert_prokaryote_state(self.export_prokaryote_state())
+        enterprise_name, mode, meta_payload, _ = self._build_workspace_meta_snapshot()
+        await self.hot_store.upsert_workspace_meta(enterprise_name, mode, meta_payload)
+        if getattr(tracker, "workspace_dirty", False):
+            await self.sync_persistence()
+
     async def capture_state(self) -> dict[str, Any]:
         payload = self.export_runtime_state()
         payload["hot_state"] = await self.hot_store.export_global_state()
+        payload["prokaryote_state"] = self.export_prokaryote_state()
         if self.auth_custody:
             payload["security_state"] = self.auth_custody.export_persistence_payload()
             payload["security_state"]["sessions"] = dict(self.auth_custody._sessions)
@@ -110,12 +236,14 @@ class ArachneRuntime:
 
     async def restore_runtime_state(self, payload: dict[str, Any], preserve_security: bool = True) -> None:
         await restore_runtime_state(self, payload, preserve_security)
+        if "prokaryote_state" in payload:
+            self.restore_prokaryote_state(payload["prokaryote_state"])
 
     def clear_workspace_runtime(self) -> None:
         clear_workspace_runtime(self)
 
-    def mutation_scope(self, precheck=None):
-        return self._transactions.scope(precheck=precheck)
+    def mutation_scope(self, precheck=None, mode: str = "FULL_EPOCH"):
+        return self._transactions.scope(precheck=precheck, mode=mode)
 
     async def close(self) -> None:
         from core.simulation_workspace import close_simulation_runtime
@@ -126,35 +254,7 @@ class ArachneRuntime:
 
     async def sync_persistence(self, override_mode: Optional[str] = None) -> None:
         """将当前内存注册表（容器、员工档案、权能球及脚本、账号权限与探网元状态）写穿落盘至 SQLite。"""
-        if self.auth_custody is None:
-            self.auth_custody = AuthAndCustodyService(
-                vault=self.vault,
-                particles=self.particles,
-                containers=self.containers,
-                settings=self.settings,
-            )
-        auth_payload = self.auth_custody.export_persistence_payload()
-        cave_meta = self.cave_explorer.export_meta_state() if self.cave_explorer else {}
-        enterprise_name = str(
-            cave_meta.get("enterprise_name") or "商务跟单与客户运营部"
-        )
-        mode = str(override_mode or cave_meta.get("mode") or "DEMO_SEED")
-        meta_payload = {
-            "cave_meta": cave_meta,
-            "slot_aliases": dict(self.containers._slot_aliases),
-            "human_tools_state": (
-                self.human_tools.export_state()
-                if hasattr(self.human_tools, "export_state")
-                else {}
-            ),
-            "connector_state": (
-                self.connectors.export_state()
-                if self.connectors is not None
-                else {}
-            ),
-            "sessions": auth_payload.get("sessions", {}),
-            "runtime_state": export_extension_state(self),
-        }
+        enterprise_name, mode, meta_payload, auth_payload = self._build_workspace_meta_snapshot(override_mode)
         balls_with_src = self.particles.export_balls_with_source(
             self.settings.sandbox_workspace_dir
         )
@@ -169,6 +269,7 @@ class ArachneRuntime:
             custody_requests=auth_payload["custody_requests"],
             meta_payload=meta_payload,
         )
+        await self.hot_store.upsert_prokaryote_state(self.export_prokaryote_state())
 
 
 def _bind_dynamic_human_tool_slots(rt: ArachneRuntime) -> None:
@@ -411,6 +512,9 @@ async def _build_arachne_runtime(settings: ArachneSettings, writer_lease: Runtim
             metadata = auth_custody.account_directory.get(target.occupant_id, {})
             return metadata.get("supervisor_id") == user_id
         spider.bind_human_supervisor_authorizer(supervisor_authorizer)
+    saved_prokaryote = await hot_store.load_prokaryote_state()
+    if saved_prokaryote is not None:
+        rt.restore_prokaryote_state(saved_prokaryote)
     await rt._transactions.recover()
     return rt
 

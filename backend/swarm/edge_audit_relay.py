@@ -33,6 +33,10 @@ class EdgeAuditRelay:
         self._particles = particles
         self._llm = llm_gateway
         self._pulse = pulse_bus
+        self._prokaryote_ecm: Any = None
+
+    def bind_prokaryote_ecm(self, ecm: Any) -> None:
+        self._prokaryote_ecm = ecm
 
     async def relay_inspect(
         self,
@@ -116,6 +120,15 @@ class EdgeAuditRelay:
         )
         await self._hot_store.restore_subtree_state(subtree_root_id, clean_state)
         self._vault.append_event("ROLLBACK_COMPLETED", subtree_root_id, actor_slot_id, {"snapshot_hash": snap_hash, "scope": "LOCAL"})
+        if self._prokaryote_ecm is not None:
+            new_ver = self._prokaryote_ecm.rotate_fence(subtree_root_id)
+            self._prokaryote_ecm.worm_events.append({
+                "kind": "LOCAL_ROLLBACK",
+                "subtree_id": subtree_root_id,
+                "snapshot_hash": snap_hash,
+                "new_fence_ver": new_ver,
+                "reason": reason,
+            })
 
         await self._pulse.publish(
             event_type="RELAY_INTERCEPTED",

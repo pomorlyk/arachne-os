@@ -901,7 +901,11 @@ class SpiderNetwork:
         # 3D：【造球即用闭环】若当前工位挂载了已晋升 ACTIVE 的可执行 Python 技能球，且消息涉及运费/重量计算，直接净室调用脚本！
         executed_skill_meta: Optional[dict[str, Any]] = None
         if weight_m:
-            from swarm.evolution_arena import run_skill_in_isolated_subprocess
+            from core.llm_gateway import extract_skill_data_requirements
+            from swarm.evolution_arena import (
+                build_runtime_skill_context,
+                run_skill_in_isolated_subprocess,
+            )
 
             for b in accessible_balls:
                 if (
@@ -939,10 +943,25 @@ class SpiderNetwork:
                             {"order_amount": a_val, "amount": a_val, "订单金额": a_val}
                         )
                     try:
+                        reqs = extract_skill_data_requirements(code_preview)
+                        ctx_snaps = (
+                            [
+                                build_runtime_skill_context(
+                                    self._particles,
+                                    self._containers,
+                                    slot_id,
+                                    requirements=reqs,
+                                    tickets=await self._hot_store.list_tickets(),
+                                )
+                            ]
+                            if reqs.get("views")
+                            else None
+                        )
                         run_out = run_skill_in_isolated_subprocess(
                             script_path=script_p,
                             sandbox_dir=self._settings.sandbox_workspace_dir,
                             input_payloads=[inp_payload],
+                            context_snapshots=ctx_snaps,
                         )
                         if run_out and run_out[0].get("ok"):
                             fee_val = run_out[0]["output"].get("result", 0)
@@ -973,13 +992,33 @@ class SpiderNetwork:
             )
             if matched_call is not None:
                 b, script_p, inp_payload = matched_call
-                from swarm.evolution_arena import run_skill_in_isolated_subprocess
+                from core.llm_gateway import extract_skill_data_requirements
+                from swarm.evolution_arena import (
+                    build_runtime_skill_context,
+                    run_skill_in_isolated_subprocess,
+                )
 
                 try:
+                    script_src = script_p.read_text(encoding="utf-8", errors="ignore")
+                    reqs = extract_skill_data_requirements(script_src)
+                    ctx_snaps = (
+                        [
+                            build_runtime_skill_context(
+                                self._particles,
+                                self._containers,
+                                slot_id,
+                                requirements=reqs,
+                                tickets=await self._hot_store.list_tickets(),
+                            )
+                        ]
+                        if reqs.get("views")
+                        else None
+                    )
                     run_out = run_skill_in_isolated_subprocess(
                         script_path=script_p,
                         sandbox_dir=self._settings.sandbox_workspace_dir,
                         input_payloads=[inp_payload],
+                        context_snapshots=ctx_snaps,
                     )
                     if run_out and run_out[0].get("ok"):
                         res_val = run_out[0]["output"].get(

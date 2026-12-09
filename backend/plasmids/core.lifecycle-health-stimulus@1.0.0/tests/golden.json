@@ -1,0 +1,12 @@
+[
+  {
+    "payload": {
+      "pending_tickets": 3,
+      "skills": [
+        {"ball_id": "SK_OLD", "idle_days": 45, "recent_calls": 0},
+        {"ball_id": "SK_HOT", "idle_days": 1, "recent_calls": 18}
+      ]
+    },
+    "expected": {"allow_fission": true, "deprecation_candidates": ["SK_OLD"]}
+  }
+]

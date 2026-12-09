@@ -48,6 +48,10 @@ class BoardOfDirectors:
         self._resolutions: list[BoardResolution] = []
         self._boss_decisions: dict[str, dict[str, Any]] = {}
         self._decision_lock = asyncio.Lock()
+        self._prokaryote_ecm: Any = None
+
+    def bind_prokaryote_ecm(self, ecm: Any) -> None:
+        self._prokaryote_ecm = ecm
 
     def export_state(self) -> dict[str, Any]:
         return {"resolutions": [r.model_dump() for r in self._resolutions],
@@ -284,6 +288,17 @@ class BoardOfDirectors:
             )
 
         self._resolutions.append(resolution)
+        if self._prokaryote_ecm is not None:
+            from prokaryote import PheromoneTuple
+
+            tup_id = f"board:{resolution.resolution_id}"
+            tup = PheromoneTuple(tup_id, "1", "SLOT_BOSS", state="OPEN", quorum_threshold=1.0)
+            for v in resolution.votes:
+                tup.cast_quorum_vote(v.director_id, v.stance in ("APPROVE", "CONDITIONAL"), weight=1.0, note=v.rationale)
+            if resolution.vetoed:
+                tup.frozen = True
+                tup.quorum_decision = "REJECTED"
+            self._prokaryote_ecm.tuples[tup_id] = tup
         self._vault.append_event(
             event_kind="BOARD_RESOLUTION_ISSUED",
             subtree_root_id="root",

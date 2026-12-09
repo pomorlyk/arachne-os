@@ -1,0 +1,9 @@
+{
+  "schema_version": "arachne.plasmid.v2",
+  "plasmid_id": "biz.pricing-bulk-rebate",
+  "version": "1.0.0",
+  "ball_type": "SKILL",
+  "policy_version_hash": "pricing-bulk-rebate-v1",
+  "title": "大宗批量阶梯返利与不予返利极性反转 Decimal 核算酶",
+  "hgt_transferable": true
+}

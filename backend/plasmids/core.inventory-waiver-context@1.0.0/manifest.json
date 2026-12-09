@@ -1,0 +1,9 @@
+{
+  "schema_version": "arachne.plasmid.v2",
+  "plasmid_id": "core.inventory-waiver-context",
+  "version": "1.0.0",
+  "ball_type": "SKILL",
+  "policy_version_hash": "inv-ctx-waiver-v1",
+  "title": "库存水位与客户历史退货率联动加急免除与阶梯返利酶",
+  "hgt_transferable": true
+}

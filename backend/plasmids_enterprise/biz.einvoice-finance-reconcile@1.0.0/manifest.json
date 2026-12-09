@@ -1,0 +1,9 @@
+{
+  "schema_version": "arachne.plasmid.v2",
+  "plasmid_id": "biz.einvoice-finance-reconcile",
+  "version": "1.0.0",
+  "ball_type": "SKILL",
+  "policy_version_hash": "einvoice-tax-reconcile-v1",
+  "title": "数电专票 8/20 位票号与三单金额高精度核验酶",
+  "hgt_transferable": true
+}

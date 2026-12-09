@@ -1,0 +1,9 @@
+{
+  "schema_version": "arachne.plasmid.v2",
+  "plasmid_id": "biz.compliance-redline-sentinel",
+  "version": "1.0.0",
+  "ball_type": "SKILL",
+  "policy_version_hash": "compliance-sentinel-v1",
+  "title": "四大高压线风险识别与 LEG- 法务签章格式哨兵酶",
+  "hgt_transferable": true
+}

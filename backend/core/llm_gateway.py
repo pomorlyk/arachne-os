@@ -36,6 +36,7 @@ class TieredFreightRule:
     extra_rate: Decimal
     waiver_threshold: Decimal | None
     waiver_component: Literal["total", "base", "extra"] | None
+    waiver_negated: bool = False
 
 
 def parse_tiered_freight_rule(text: str) -> TieredFreightRule:
@@ -71,6 +72,7 @@ def parse_tiered_freight_rule(text: str) -> TieredFreightRule:
         clause.strip() for clause in re.split(r"[，,。；;：:\n]", text)
         if re.search(r"包邮|免邮|免.{0,4}运费|邮费全免|运费全免|满\s*\d+(?:\.\d+)?\s*元", clause)
     ]
+    waiver_negated = False
     if mentions:
         waiver = re.fullmatch(
             r"(?:单笔)?(?:订单(?:金额)?|金额)?\s*(?:满\s*" + number +
@@ -80,6 +82,7 @@ def parse_tiered_freight_rule(text: str) -> TieredFreightRule:
         if len(mentions) != 1 or not waiver:
             raise UnresolvedSkillRule("运费规则待核对：免邮适用条件不明确或当前不支持。")
         amount, negative, waiver_type = waiver.groups()
+        waiver_negated = bool(negative)
         if amount is not None:
             start = text.index(mentions[0]) + waiver.start(1)
             stated_amounts.add((start, start + len(amount)))
@@ -96,7 +99,7 @@ def parse_tiered_freight_rule(text: str) -> TieredFreightRule:
     for charge in re.finditer(number + r"\s*元", text):
         if charge.span(1) not in stated_amounts:
             raise UnresolvedSkillRule("运费规则待核对：原文还有未解释的金额。")
-    return TieredFreightRule(weight, base, extra, threshold, component)
+    return TieredFreightRule(weight, base, extra, threshold, component, waiver_negated)
 
 
 def _skill_input_fields(source: str) -> list[str]:
@@ -241,6 +244,44 @@ def extract_skill_io_contract(source: str) -> dict[str, Any]:
             s.setdefault("default", None)
             inputs[field] = s
     return {"inputs": inputs, "outputs": explicit_outputs}
+
+
+ALLOWED_CLEANROOM_VIEWS = frozenset({
+    "inventory_summary",
+    "ticket_stats",
+    "public_catalog",
+    "slot_data_balls",
+})
+
+
+def extract_skill_data_requirements(source: str) -> dict[str, Any]:
+    """Statically parse SKILL_DATA_REQUIREMENTS literal and enforce the read-only view whitelist."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return {"views": []}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name) and target.id == "SKILL_DATA_REQUIREMENTS":
+                    parsed = ast.literal_eval(stmt.value)
+                    if not isinstance(parsed, dict):
+                        raise ValueError("SKILL_DATA_REQUIREMENTS must be a literal dict")
+                    views = parsed.get("views", [])
+                    if not isinstance(views, (list, tuple)) or any(not isinstance(v, str) for v in views):
+                        raise ValueError("SKILL_DATA_REQUIREMENTS['views'] must be a list of strings")
+                    clean_views: list[str] = []
+                    for view in views:
+                        v_norm = view.strip()
+                        if v_norm not in ALLOWED_CLEANROOM_VIEWS:
+                            raise ValueError(f"Unsupported cleanroom data view: {v_norm}")
+                        if v_norm not in clean_views:
+                            clean_views.append(v_norm)
+                    out: dict[str, Any] = {"views": clean_views}
+                    if "max_bytes" in parsed:
+                        out["max_bytes"] = int(parsed["max_bytes"])
+                    return out
+    return {"views": []}
 
 
 def _normalize_skill_payload(

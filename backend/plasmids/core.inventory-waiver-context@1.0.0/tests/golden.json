@@ -1,0 +1,12 @@
+[
+  {
+    "payload": {"sku": "EQ-M38", "order_amount": 6000, "expedite_fee": 100},
+    "context": {
+      "views": {
+        "inventory_summary": [{"sku": "EQ-M38", "stock_tons": 8}],
+        "ticket_stats": {"total_tickets": 20, "return_rate": 0.0}
+      }
+    },
+    "expected": {"expedite_waived": true, "rebate_amount": 120.0, "net_payable": 5880.0}
+  }
+]

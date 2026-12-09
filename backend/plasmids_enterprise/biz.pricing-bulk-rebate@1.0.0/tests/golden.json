@@ -1,0 +1,17 @@
+[
+  {
+    "payload": {
+      "qty": 20,
+      "unit_price": 100.0,
+      "tier_qty": 10,
+      "rebate_rate": 0.05,
+      "rebate_excluded": false
+    },
+    "expected": {
+      "gross_amount": 2000.0,
+      "rebate_amount": 100.0,
+      "net_amount": 1900.0,
+      "rebate_applied": true
+    }
+  }
+]

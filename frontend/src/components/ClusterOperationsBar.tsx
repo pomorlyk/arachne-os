@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { Suspense, useEffect, useState } from "react";
 import {
   Archive,
   CheckCircle2,
@@ -27,10 +27,26 @@ import {
   LLMTelemetrySnapshot,
   UnifiedOverviewPayload,
 } from "../types";
-import { AutonomousCommandStudioModal } from "./AutonomousCommandStudioModal";
-import { EnterpriseIngestSnapshotModal } from "./EnterpriseIngestSnapshotModal";
-import { RedBlueCrucibleModal } from "./RedBlueCrucibleModal";
-import { SwarmWarRoomModal } from "./SwarmWarRoomModal";
+const AutonomousCommandStudioModal = React.lazy(() =>
+  import("./AutonomousCommandStudioModal").then((m) => ({
+    default: m.AutonomousCommandStudioModal,
+  }))
+);
+const EnterpriseIngestSnapshotModal = React.lazy(() =>
+  import("./EnterpriseIngestSnapshotModal").then((m) => ({
+    default: m.EnterpriseIngestSnapshotModal,
+  }))
+);
+const RedBlueCrucibleModal = React.lazy(() =>
+  import("./RedBlueCrucibleModal").then((m) => ({
+    default: m.RedBlueCrucibleModal,
+  }))
+);
+const SwarmWarRoomModal = React.lazy(() =>
+  import("./SwarmWarRoomModal").then((m) => ({
+    default: m.SwarmWarRoomModal,
+  }))
+);
 
 interface Props {
   account: AccountDirectoryEntry;
@@ -555,57 +571,65 @@ export const ClusterOperationsBar: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Heavy Studio Modals */}
-      <SwarmWarRoomModal
-        open={warRoomOpen}
-        onClose={() => setWarRoomOpen(false)}
-        account={account}
-        overview={overview}
-        custody={custody}
-        onClusterMutated={onRefresh}
-        onToast={onToast}
-      />
-
-      <RedBlueCrucibleModal
-        open={crucibleOpen}
-        onClose={() => setCrucibleOpen(false)}
-        account={account}
-        overview={overview}
-        custody={custody}
-        onClusterMutated={onRefresh}
-        onToast={onToast}
-      />
-
-      {(() => {
-        const IngestModalWithInitialTab =
-          EnterpriseIngestSnapshotModal as React.ComponentType<
-            React.ComponentProps<typeof EnterpriseIngestSnapshotModal> & {
-              initialTab?: "ingest" | "snapshots";
-            }
-          >;
-        return (
-          <IngestModalWithInitialTab
-            open={ingestSnapshotOpen}
-            initialTab={ingestSnapshotTab}
-            onClose={() => setIngestSnapshotOpen(false)}
+      {/* Heavy Studio Modals (Code-Split Lazy Loading) */}
+      <Suspense fallback={null}>
+        {warRoomOpen && (
+          <SwarmWarRoomModal
+            open={warRoomOpen}
+            onClose={() => setWarRoomOpen(false)}
             account={account}
             overview={overview}
             custody={custody}
             onClusterMutated={onRefresh}
             onToast={onToast}
           />
-        );
-      })()}
+        )}
 
-      <AutonomousCommandStudioModal
-        open={autonomousStudioOpen}
-        onClose={() => setAutonomousStudioOpen(false)}
-        account={account}
-        overview={overview}
-        custody={custody}
-        onClusterMutated={onRefresh}
-        onToast={onToast}
-      />
+        {crucibleOpen && (
+          <RedBlueCrucibleModal
+            open={crucibleOpen}
+            onClose={() => setCrucibleOpen(false)}
+            account={account}
+            overview={overview}
+            custody={custody}
+            onClusterMutated={onRefresh}
+            onToast={onToast}
+          />
+        )}
+
+        {ingestSnapshotOpen && (() => {
+          const IngestModalWithInitialTab =
+            EnterpriseIngestSnapshotModal as React.ComponentType<
+              React.ComponentProps<typeof EnterpriseIngestSnapshotModal> & {
+                initialTab?: "ingest" | "snapshots";
+              }
+            >;
+          return (
+            <IngestModalWithInitialTab
+              open={ingestSnapshotOpen}
+              initialTab={ingestSnapshotTab}
+              onClose={() => setIngestSnapshotOpen(false)}
+              account={account}
+              overview={overview}
+              custody={custody}
+              onClusterMutated={onRefresh}
+              onToast={onToast}
+            />
+          );
+        })()}
+
+        {autonomousStudioOpen && (
+          <AutonomousCommandStudioModal
+            open={autonomousStudioOpen}
+            onClose={() => setAutonomousStudioOpen(false)}
+            account={account}
+            overview={overview}
+            custody={custody}
+            onClusterMutated={onRefresh}
+            onToast={onToast}
+          />
+        )}
+      </Suspense>
     </div>
   );
 };

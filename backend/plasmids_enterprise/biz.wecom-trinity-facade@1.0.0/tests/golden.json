@@ -1,0 +1,26 @@
+[
+  {
+    "payload": {
+      "text": "客户李先生 13812345678 询价标准款 10 套",
+      "chat_type": "SINGLE",
+      "sender_role": "employee"
+    },
+    "expected": {
+      "facade_bot": "COPILOT",
+      "sanitized_text": "客户李先生 138****5678 询价标准款 10 套",
+      "pii_redacted": true
+    }
+  },
+  {
+    "payload": {
+      "text": "请组长审批特批折扣单",
+      "chat_type": "SINGLE",
+      "sender_role": "leader"
+    },
+    "expected": {
+      "facade_bot": "GOVERNANCE",
+      "sanitized_text": "请组长审批特批折扣单",
+      "pii_redacted": false
+    }
+  }
+]

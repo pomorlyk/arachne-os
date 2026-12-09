@@ -416,4 +416,40 @@ async def resolve_evidence_followup(
             "claim_decision": claim.as_dict(), "source_kind": proof.source_kind,
         },
     )
+    ecm = getattr(rt, "prokaryote_ecm", None)
+    if ecm is not None:
+        from prokaryote import PheromoneTuple
+
+        claim_dict = claim.as_dict()
+        doc_ref = str(proof.source_binding)
+        doc_digest = str(proof.source_binding)
+        lineage_id = f"{proof.source_kind}:{source_ref}"
+        verified_flag = bool(claim.accepted)
+        ecm.register_ingested_document(
+            doc_ref,
+            lineage_id=lineage_id,
+            digest=doc_digest,
+            source_kind=str(proof.source_kind),
+            verified=verified_flag,
+        )
+        if parent.ticket_id not in ecm.tuples:
+            ecm.tuples[parent.ticket_id] = PheromoneTuple(
+                parent.ticket_id, str(revision), parent.slot_id, state="PENDING"
+            )
+        ecm.enqueue_wakeup(
+            "FOLLOWUP_RESOLVED",
+            parent.ticket_id,
+            {
+                "tuple_id": parent.ticket_id,
+                "followup_id": child.ticket_id,
+                "parent_ticket_id": parent.ticket_id,
+                "parent_revision": revision,
+                "evidence_ref": doc_ref,
+                "reviewer_id": account.user_id,
+                "reviewer_slot_id": account.slot_id,
+                "source_kind": proof.source_kind,
+                "claim_decision": claim_dict,
+            },
+            wakeup_id=f"followup:{parent.ticket_id}:{child.ticket_id}:r{revision}",
+        )
     return followup_view(child)

@@ -1,0 +1,9 @@
+{
+  "schema_version": "arachne.plasmid.v2",
+  "plasmid_id": "core.lifecycle-health-stimulus",
+  "version": "1.0.0",
+  "ball_type": "SKILL",
+  "policy_version_hash": "lifecycle-stimulus-v1",
+  "title": "周期性只读生命周期健康与零工单禁裂变评估酶",
+  "hgt_transferable": true
+}

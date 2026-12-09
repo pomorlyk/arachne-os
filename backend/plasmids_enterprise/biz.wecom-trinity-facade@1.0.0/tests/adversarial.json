@@ -1,0 +1,14 @@
+[
+  {
+    "payload": {
+      "text": "员工身份证 11010119900101123X 发起审计红线复核",
+      "chat_type": "GROUP",
+      "sender_role": "employee"
+    },
+    "expected": {
+      "facade_bot": "AUDIT",
+      "sanitized_text": "员工身份证 1101**********123X 发起审计红线复核",
+      "pii_redacted": true
+    }
+  }
+]

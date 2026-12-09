@@ -23,6 +23,7 @@ from surfaces.genesis_routes import genesis_router
 from surfaces.ingest_snapshot_routes import ingest_snapshot_router
 from surfaces.lifecycle_routes import lifecycle_router
 from surfaces.memory_distiller_routes import memory_distiller_router
+from surfaces.prokaryote_routes import prokaryote_router
 from surfaces.sim_telemetry_routes import sim_telemetry_router
 from surfaces.skill_pipeline_routes import skill_pipeline_router
 from surfaces.wargame_routes import wargame_router
@@ -82,6 +83,8 @@ def create_app(custom_settings: ArachneSettings | None = None) -> FastAPI:
                 if not card_id or "/" in card_id:
                     raise HTTPException(status_code=404, detail="Not Found")
                 await prepare_connector_callback(card_id, request)
+            return
+        if path.startswith("/api/v1/connectors/adapters/") and path.rstrip("/").endswith("/callback"):
             return
         if path in _BEARER_EXEMPT_EXACT:
             return
@@ -243,7 +246,20 @@ def create_app(custom_settings: ArachneSettings | None = None) -> FastAPI:
             # Authorize only after obtaining the mutation lock, so reset/logout
             # cannot invalidate a credential between the check and its mutation.
             try:
-                async with rt.mutation_scope(precheck=lambda: prepare_authorized_request(request)) as mutation:
+                norm_path = path.rstrip("/")
+                tx_mode = (
+                    "INCREMENTAL"
+                    if (
+                        norm_path == "/api/v1/chat/message"
+                        or norm_path.startswith("/api/v1/evidence-followups/")
+                        or norm_path.startswith("/api/v1/prokaryote/")
+                    )
+                    else "FULL_EPOCH"
+                )
+                async with rt.mutation_scope(
+                    precheck=lambda: prepare_authorized_request(request),
+                    mode=tx_mode,
+                ) as mutation:
                     response = await call_next(request)
                     preserve_commit = (
                         path.rstrip("/") == "/api/v1/human-tool/submit"
@@ -300,6 +316,7 @@ def create_app(custom_settings: ArachneSettings | None = None) -> FastAPI:
     app.include_router(exploration_router)
     app.include_router(evidence_followup_router)
     app.include_router(connector_router)
+    app.include_router(prokaryote_router)
     return app
 
 

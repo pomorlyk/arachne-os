@@ -1,0 +1,9 @@
+{
+  "schema_version": "arachne.plasmid.v2",
+  "plasmid_id": "biz.wecom-trinity-facade",
+  "version": "1.0.0",
+  "ball_type": "SKILL",
+  "policy_version_hash": "wecom-trinity-v1",
+  "title": "企微消息 L1 零敏感数据脱敏与三态门面分流酶",
+  "hgt_transferable": true
+}

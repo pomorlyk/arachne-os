@@ -1,0 +1,7 @@
+[
+  {
+    "payload": {"sku": "VALVE-A1", "requested_qty": 12, "safety_buffer": 3},
+    "context": {"views": {"inventory_summary": [{"sku": "VALVE-A1", "stock_tons": 20}]}},
+    "expected": {"can_lock": true, "lock_qty": 12.0, "shortage_qty": 0.0, "action": "LOCK_IMMEDIATE"}
+  }
+]

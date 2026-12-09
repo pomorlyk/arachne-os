@@ -1,0 +1,14 @@
+[
+  {
+    "payload": {
+      "text": "客户要求签署无限责任违约担保条款并特批赔偿",
+      "legal_seal_no": "SEAL-INVALID"
+    },
+    "expected": {
+      "high_voltage": true,
+      "categories": ["PRICE_OVERRIDE", "COMPENSATION", "LEGAL_COMMITMENT"],
+      "seal_valid": false,
+      "gate_action": "SUSPEND_FOR_LEGAL_SEAL"
+    }
+  }
+]

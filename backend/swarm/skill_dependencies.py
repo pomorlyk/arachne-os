@@ -9,8 +9,15 @@ from pathlib import Path
 from core.llm_gateway import extract_skill_io_contract
 from core.schemas import CapabilityBall
 from core.skill_contracts import GENERIC_PORT_FIELDS, compatible_ports, numeric_port_type, valid_port_value
-from seed_demo import SEED_SKILL_SCRIPTS
 from swarm.evolution_arena import SandboxSecurityViolation, sandbox_ast_guard
+
+
+def _load_optional_seed_script(filename: str) -> str | None:
+    try:
+        from seed_demo import SEED_SKILL_SCRIPTS
+    except ImportError:
+        return None
+    return SEED_SKILL_SCRIPTS.get(filename)
 
 
 @dataclass
@@ -35,8 +42,9 @@ def _read_step(ball, facts, sandbox_root):
         path = (sandbox_root / ball.executable_code_path).resolve()
         if not path.is_relative_to(sandbox_root):
             raise ValueError("技能脚本位于当前沙箱之外")
-        if not path.exists() and path.parent == sandbox_root and path.name in SEED_SKILL_SCRIPTS:
-            source = SEED_SKILL_SCRIPTS[path.name]
+        seed_source = _load_optional_seed_script(path.name) if (not path.exists() and path.parent == sandbox_root) else None
+        if seed_source is not None:
+            source = seed_source
         else:
             source = path.read_text(encoding="utf-8")
         sandbox_ast_guard(source)

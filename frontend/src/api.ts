@@ -21,6 +21,7 @@ import {
   LLMTelemetrySnapshot,
   MissionPresetItem,
   MissionsHistoryResponse,
+  ProkaryoteStatusPayload,
   RedlinePenetrationResponse,
   RoleViewType,
   SkillStressTestResponse,
@@ -1271,6 +1272,14 @@ export async function fetchConnectorsOverview(): Promise<import("./types").Conne
     healthSummary && typeof healthSummary.healthy_count === "number"
       ? Number(healthSummary.healthy_count)
       : enabledHealthyCount;
+  const deadLettersRaw = (rawConnectors as Record<string, unknown>).dead_letters;
+  const deadLetters: import("./types").DeadLetterItem[] = Array.isArray(deadLettersRaw)
+    ? (deadLettersRaw as import("./types").DeadLetterItem[])
+    : [];
+  const adaptersRaw = (rawConnectors as Record<string, unknown>).adapters;
+  const adapters: import("./types").AdapterMetadataItem[] = Array.isArray(adaptersRaw)
+    ? (adaptersRaw as import("./types").AdapterMetadataItem[])
+    : [];
   const failedDispatches = Number(
     healthSummary?.failed_dispatches ?? healthSummary?.failed_count ?? 0
   );
@@ -1278,6 +1287,8 @@ export async function fetchConnectorsOverview(): Promise<import("./types").Conne
   return {
     connectors,
     queue,
+    dead_letters: deadLetters,
+    adapters,
     supported_types: supportedTypes,
     queue_stats: {
       queued: queue.filter((q) => q.status === "QUEUED" || q.status === "PENDING").length,
@@ -1297,6 +1308,7 @@ export async function fetchConnectorsOverview(): Promise<import("./types").Conne
         (connectors.length === 0 || healthyCount === connectors.length)
           ? "HEALTHY"
           : "DEGRADED",
+      dead_letter_count: Number(healthSummary?.dead_letter_count ?? deadLetters.filter((d) => d.status === "DEAD_LETTER").length),
     },
   };
 }
@@ -1384,6 +1396,26 @@ export async function retryConnectorDispatch(cardId: string): Promise<{ ok: bool
   return res.json();
 }
 
+/** 从持久化死信队列（DLQ）安全重放失败的外部派发 */
+export async function replayDeadLetterDispatch(dispatchId: string): Promise<{
+  replayed: boolean;
+  dispatch_id: string;
+  card_id: string;
+  dlq_status: string;
+  replayed_count: number;
+  error_sanitized?: string;
+}> {
+  const res = await authFetch(
+    `${API_BASE}/api/v1/connectors/dispatches/${encodeURIComponent(dispatchId)}/replay`,
+    { method: "POST" }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { detail?: string }).detail || "死信重放失败");
+  }
+  return res.json();
+}
+
 /** 无损探测令牌有效性，不触发 setStoredAuthToken 也不 invalidateAuthentication */
 export async function probeAccountWithToken(token: string): Promise<AccountDirectoryEntry> {
   const res = await fetch(`${API_BASE}/api/v1/auth/me`, {
@@ -1429,4 +1461,15 @@ export async function probeLLMConnection(
     body: JSON.stringify(payload),
   });
   return res.json();
+}
+
+/** 读取原核微核实时行踪（tuple 状态、唤醒队列、ATP 能量账本与质粒计数） */
+export async function fetchProkaryoteStatus(): Promise<ProkaryoteStatusPayload | null> {
+  try {
+    const res = await authFetch(`${API_BASE}/api/v1/prokaryote/status`, {}, true);
+    if (!res.ok) return null;
+    return (await res.json()) as ProkaryoteStatusPayload;
+  } catch {
+    return null;
+  }
 }

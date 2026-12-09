@@ -15,6 +15,7 @@ import {
   MemoryCandidateBallReviewSection,
 } from "./CandidateReview";
 import { ConnectorsPanel } from "./ConnectorsPanel";
+import { ExecutiveThreeCardSummary } from "./deck/ExecutiveThreeCardSummary";
 import {
   fetchAuthAccounts,
   handoverSlotOccupant,
@@ -114,6 +115,7 @@ export const ExecutiveControlDeck: React.FC<Props> = ({
   const [subTab, setSubTab] = useState<
     "board" | "slots" | "arena" | "pulse" | "connectors"
   >("board");
+  const [viewMode, setViewMode] = useState<"simple" | "expert">("expert");
   const [agendaInput, setAgendaInput] = useState(
     "评估一线业务岗位进入人机协同阶段"
   );
@@ -521,8 +523,66 @@ export const ExecutiveControlDeck: React.FC<Props> = ({
 
   return (
     <div className="flex flex-col h-full bg-[#1e1f20] border border-[#2d2e30] rounded-lg overflow-hidden">
-      {/* Studio Tab Header */}
-      <div className="flex flex-wrap items-center justify-between px-3.5 border-b border-[#2d2e30] bg-[#1e1f20]">
+      <ExecutiveThreeCardSummary
+        overview={overview}
+        custody={custody}
+        viewMode={viewMode}
+        onChangeViewMode={setViewMode}
+        onSelectTab={setSubTab}
+      />
+
+      {viewMode === "simple" ? (
+        <div className="flex-1 overflow-y-auto p-3.5 space-y-3 bg-[#131314]">
+          <div className="p-3 rounded-lg bg-[#1e1f20] border border-[#2d2e30] flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-[#e3e3e3]">
+              当前处于「简洁视图」，已隐藏专家拓扑与全量排障面板；点击上方三项决策卡或切换至「专家模式」进入完整控制台。
+            </span>
+            <button
+              type="button"
+              onClick={() => setViewMode("expert")}
+              className="px-2.5 py-1 rounded bg-[#a8c7fa] text-[#062e6f] font-medium"
+            >
+              展开专家工具
+            </button>
+          </div>
+          {resolutions
+            .filter((r) => r.status === "PENDING_BOSS")
+            .map((r) => (
+              <div
+                key={r.resolution_id}
+                className="p-3 rounded-lg bg-[#1e1f20] border border-[#2d2e30] flex flex-wrap items-center justify-between gap-2 text-xs"
+              >
+                <div>
+                  <div className="font-medium text-[#e3e3e3]">{r.agenda}</div>
+                  <div className="text-[11px] text-[#9aa0a6]">
+                    加权分 {r.weighted_score.toFixed(1)} · 建议 {r.recommended_action}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!isBoss || busyAction !== null || r.vetoed}
+                    onClick={() => onDecideResolution(r.resolution_id, true)}
+                    className="px-2.5 py-1 rounded bg-[#81c995] text-[#0b2512] font-medium disabled:opacity-40"
+                  >
+                    批准执行
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!isBoss || busyAction !== null}
+                    onClick={() => onDecideResolution(r.resolution_id, false)}
+                    className="px-2.5 py-1 rounded bg-[#282a2c] text-[#f28b82]"
+                  >
+                    驳回
+                  </button>
+                </div>
+              </div>
+            ))}
+        </div>
+      ) : (
+        <>
+          {/* Studio Tab Header */}
+          <div className="flex flex-wrap items-center justify-between px-3.5 border-b border-[#2d2e30] bg-[#1e1f20]">
         <div className="flex flex-wrap items-center gap-5">
           {tabs.map((t) => {
             const active = subTab === t.id;
@@ -1504,6 +1564,8 @@ export const ExecutiveControlDeck: React.FC<Props> = ({
           <ConnectorsPanel slots={businessSlots} departments={departmentsList} onToast={onToast} />
         )}
       </div>
+        </>
+      )}
     </div>
   );
 };

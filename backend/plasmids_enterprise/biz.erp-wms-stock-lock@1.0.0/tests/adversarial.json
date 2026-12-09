@@ -1,0 +1,12 @@
+[
+  {
+    "payload": {"sku": "VALVE-A1", "requested_qty": 18, "safety_buffer": 5},
+    "context": {"views": {"inventory_summary": [{"sku": "VALVE-A1", "stock_tons": 20}]}},
+    "expected": {"can_lock": false, "lock_qty": 0.0, "shortage_qty": 3.0, "action": "REPLENISH_HOLD"}
+  },
+  {
+    "payload": {"sku": "MISSING-SKU", "requested_qty": 5, "safety_buffer": 0},
+    "context": {"views": {"inventory_summary": [{"sku": "VALVE-A1", "stock_tons": 20}]}},
+    "expected": {"can_lock": false, "lock_qty": 0.0, "shortage_qty": 5.0, "action": "REPLENISH_HOLD"}
+  }
+]

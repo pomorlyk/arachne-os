@@ -1,0 +1,28 @@
+[
+  {
+    "payload": {
+      "clear": true,
+      "expected_rows": ["L1", "L2"],
+      "observed_rows": ["L1"],
+      "output_fields": ["row_id", "amount"],
+      "permitted_fields": ["row_id", "amount"],
+      "evidence_refs": ["S1_S2"],
+      "line_items": [
+        {"row_id": "L1", "qty": 2, "unit_price": 180, "line_amount": 360}
+      ],
+      "source_total": 660
+    },
+    "expected": {"verdict": "PENDING_AUDIT", "computed_total": 0.0}
+  },
+  {
+    "payload": {
+      "clear": true,
+      "expected_rows": ["L1"],
+      "observed_rows": ["L1"],
+      "output_fields": ["row_id", "bank_secret"],
+      "permitted_fields": ["row_id", "amount"],
+      "evidence_refs": ["S1"]
+    },
+    "expected": {"verdict": "REPROJECT_FIELDS", "computed_total": 0.0}
+  }
+]

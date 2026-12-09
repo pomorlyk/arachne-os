@@ -1,0 +1,9 @@
+{
+  "schema_version": "arachne.plasmid.v2",
+  "plasmid_id": "biz.erp-wms-stock-lock",
+  "version": "1.0.0",
+  "ball_type": "SKILL",
+  "policy_version_hash": "erp-wms-lock-v1",
+  "title": "ERP/WMS 实时库存水位核查与锁库指令组装酶",
+  "hgt_transferable": true
+}

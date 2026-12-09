@@ -116,3 +116,73 @@ input.validated-input:not(input[type="range"]):user-valid {
   button { white-space: normal; }
   pre { max-width: 100%; }
 }
+
+/* Prokaryote Bacterium Visualizer motion: compositor-only properties & reduced-motion opt-in */
+.bacterium-glide {
+  transition: transform 0.55s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes bacteriumBob {
+    0%, 100% {
+      transform: translateY(0px);
+    }
+    50% {
+      transform: translateY(-3px);
+    }
+  }
+
+  @keyframes bacteriumTailWag {
+    0%, 100% {
+      transform: rotate(-7deg);
+    }
+    50% {
+      transform: rotate(9deg);
+    }
+  }
+
+  @keyframes bacteriumNextPulse {
+    0%, 100% {
+      opacity: 0.95;
+      transform: scale(1);
+    }
+    50% {
+      opacity: 0.55;
+      transform: scale(1.06);
+    }
+  }
+
+  .bacterium-bob {
+    animation: bacteriumBob 2.4s ease-in-out infinite;
+  }
+
+  .bacterium-tail {
+    transform-origin: 18px 22px;
+    animation: bacteriumTailWag 1.4s ease-in-out infinite;
+  }
+
+  .bacterium-next-pulse {
+    animation: bacteriumNextPulse 2.2s ease-in-out infinite;
+  }
+
+  [data-paused="true"] .bacterium-bob,
+  [data-paused="true"] .bacterium-tail,
+  [data-paused="true"] .bacterium-next-pulse {
+    animation-play-state: paused;
+  }
+
+  @keyframes universeDrawerIn {
+    from {
+      opacity: 0;
+      transform: translateX(14px) scale(0.985);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(0) scale(1);
+    }
+  }
+
+  .universe-drawer-in {
+    animation: universeDrawerIn 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+}

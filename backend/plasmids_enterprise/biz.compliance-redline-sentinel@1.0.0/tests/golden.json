@@ -1,0 +1,26 @@
+[
+  {
+    "payload": {
+      "text": "标准产品目录 10 套常规询价下单",
+      "legal_seal_no": ""
+    },
+    "expected": {
+      "high_voltage": false,
+      "categories": [],
+      "seal_valid": false,
+      "gate_action": "PASS_STANDARD"
+    }
+  },
+  {
+    "payload": {
+      "text": "非标免责协议补充条款审核",
+      "legal_seal_no": "LEG-2026-009"
+    },
+    "expected": {
+      "high_voltage": true,
+      "categories": ["LEGAL_COMMITMENT"],
+      "seal_valid": true,
+      "gate_action": "ESCALATE_BLACKBOX"
+    }
+  }
+]

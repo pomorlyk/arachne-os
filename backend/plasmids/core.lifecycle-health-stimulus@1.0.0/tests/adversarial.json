@@ -1,0 +1,9 @@
+[
+  {
+    "payload": {
+      "pending_tickets": 0,
+      "skills": [{"ball_id": "SK_NEW", "idle_days": 2, "recent_calls": 0}]
+    },
+    "expected": {"allow_fission": false, "deprecation_candidates": []}
+  }
+]

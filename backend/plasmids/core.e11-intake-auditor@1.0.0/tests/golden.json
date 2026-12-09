@@ -1,0 +1,18 @@
+[
+  {
+    "payload": {
+      "clear": true,
+      "expected_rows": ["L1", "L2"],
+      "observed_rows": ["L1", "L2"],
+      "output_fields": ["row_id", "amount"],
+      "permitted_fields": ["row_id", "amount"],
+      "evidence_refs": ["S1_S2"],
+      "line_items": [
+        {"row_id": "L1", "qty": 2, "unit_price": 180, "line_amount": 360},
+        {"row_id": "L2", "qty": 3, "unit_price": 100, "line_amount": 300}
+      ],
+      "source_total": 660
+    },
+    "expected": {"verdict": "READY_FOR_ACCEPTANCE", "computed_total": 660.0}
+  }
+]

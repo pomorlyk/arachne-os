@@ -1,0 +1,9 @@
+{
+  "schema_version": "arachne.plasmid.v2",
+  "plasmid_id": "core.e11-intake-auditor",
+  "version": "1.0.0",
+  "ball_type": "SKILL",
+  "policy_version_hash": "e11-v1.5.1-sha256-001",
+  "title": "E11 接单完备性与行级算术核验酶",
+  "hgt_transferable": true
+}

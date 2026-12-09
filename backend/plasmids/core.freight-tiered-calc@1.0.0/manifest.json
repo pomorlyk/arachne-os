@@ -1,0 +1,9 @@
+{
+  "schema_version": "arachne.plasmid.v2",
+  "plasmid_id": "core.freight-tiered-calc",
+  "version": "1.0.0",
+  "ball_type": "SKILL",
+  "policy_version_hash": "freight-polarity-v1",
+  "title": "阶梯运费核算酶（正反免邮极性）",
+  "hgt_transferable": true
+}

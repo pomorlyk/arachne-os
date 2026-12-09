@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import Any, Optional
 
-from sqlalchemy import Integer, String, Text, delete, select
+from sqlalchemy import Float, Integer, String, Text, delete, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -17,6 +18,7 @@ from core.schemas import (
     UnitSlot,
     WorkTicket,
 )
+from core.state_store_backend import select_state_store_backend
 
 
 class Base(DeclarativeBase):
@@ -126,8 +128,26 @@ class ORMWorkspaceStateMeta(Base):
     payload_json: Mapped[str] = mapped_column(Text)
 
 
+class ORMProkaryoteState(Base):
+    __tablename__ = "prokaryote_state"
+
+    state_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    payload_json: Mapped[str] = mapped_column(Text)
+    updated_at: Mapped[float] = mapped_column(Float, default=0.0)
+
+
+def _capture_dirty_undo(table: str, key: str, before_row: Any) -> None:
+    from core.runtime_transactions import active_dirty_tracker
+
+    tracker = active_dirty_tracker.get()
+    if tracker is not None:
+        tracker.record_hot_undo(table, key, before_row)
+
+
 class HotStateStore:
-    def __init__(self, db_url: str) -> None:
+    def __init__(self, db_url: str, *, workspace_id: str = "default") -> None:
+        self.workspace_id = workspace_id
+        self.backend = select_state_store_backend(db_url, workspace_id=workspace_id)
         self._engine: AsyncEngine = create_async_engine(db_url, future=True)
         self._session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
             self._engine, expire_on_commit=False
@@ -137,9 +157,8 @@ class HotStateStore:
     async def init_db(self) -> None:
         async with self._engine.begin() as conn:
             if self._engine.dialect.name == "sqlite":
-                await conn.exec_driver_sql("PRAGMA journal_mode=WAL;")
-                await conn.exec_driver_sql("PRAGMA synchronous=NORMAL;")
-                await conn.exec_driver_sql("PRAGMA busy_timeout=5000;")
+                for pragma in self.backend.connection_pragmas():
+                    await conn.exec_driver_sql(pragma)
             await conn.run_sync(Base.metadata.create_all)
 
     async def close(self) -> None:
@@ -154,6 +173,8 @@ class HotStateStore:
     async def upsert_node(self, node: SpiderNode) -> None:
         async with self._write_lock:
             async with self._session_factory() as session:
+                previous = await session.get(ORMSpiderNode, node.node_id)
+                _capture_dirty_undo("nodes", node.node_id, previous.payload_json if previous else None)
                 row = ORMSpiderNode(
                     node_id=node.node_id,
                     subtree_root_id=node.subtree_root_id,
@@ -190,6 +211,11 @@ class HotStateStore:
                         if ticket.initiator_id != original.initiator_id:
                             raise ValueError("Cannot replace the requester of an execution request")
                 require_ticket_claim(ticket)
+                _capture_dirty_undo(
+                    "tickets",
+                    ticket.ticket_id,
+                    previous.payload_json if previous is not None else None,
+                )
                 row = ORMWorkTicket(
                     ticket_id=ticket.ticket_id,
                     subtree_root_id=ticket.subtree_root_id,
@@ -222,6 +248,18 @@ class HotStateStore:
         lease_key = f"{slot_id}::{lease.ball_id}"
         async with self._write_lock:
             async with self._session_factory() as session:
+                previous = await session.get(ORMBorrowedLease, lease_key)
+                _capture_dirty_undo(
+                    "leases",
+                    lease_key,
+                    {
+                        "subtree_root_id": previous.subtree_root_id,
+                        "slot_id": previous.slot_id,
+                        "payload_json": previous.payload_json,
+                    }
+                    if previous is not None
+                    else None,
+                )
                 row = ORMBorrowedLease(
                     lease_key=lease_key,
                     subtree_root_id=subtree_root_id,
@@ -235,6 +273,18 @@ class HotStateStore:
         lease_key = f"{slot_id}::{ball_id}"
         async with self._write_lock:
             async with self._session_factory() as session:
+                previous = await session.get(ORMBorrowedLease, lease_key)
+                _capture_dirty_undo(
+                    "leases",
+                    lease_key,
+                    {
+                        "subtree_root_id": previous.subtree_root_id,
+                        "slot_id": previous.slot_id,
+                        "payload_json": previous.payload_json,
+                    }
+                    if previous is not None
+                    else None,
+                )
                 await session.execute(
                     delete(ORMBorrowedLease).where(
                         ORMBorrowedLease.lease_key == lease_key
@@ -643,6 +693,18 @@ class HotStateStore:
     ) -> None:
         async with self._write_lock:
             async with self._session_factory() as session:
+                previous = await session.get(ORMWorkspaceStateMeta, "active")
+                _capture_dirty_undo(
+                    "workspace_meta",
+                    "active",
+                    {
+                        "enterprise_name": previous.enterprise_name,
+                        "mode": previous.mode,
+                        "payload_json": previous.payload_json,
+                    }
+                    if previous is not None
+                    else None,
+                )
                 await session.merge(
                     ORMWorkspaceStateMeta(
                         meta_key="active",
@@ -691,3 +753,99 @@ class HotStateStore:
             "passwords": passwords,
             "custody_requests": [json.loads(r.payload_json) for r in req_rows],
         }
+
+    async def upsert_prokaryote_state(self, payload: dict[str, Any], state_key: str = "active") -> None:
+        async with self._write_lock:
+            async with self._session_factory() as session:
+                previous = await session.get(ORMProkaryoteState, state_key)
+                _capture_dirty_undo(
+                    "prokaryote",
+                    state_key,
+                    json.loads(previous.payload_json) if previous is not None else None,
+                )
+                row = ORMProkaryoteState(
+                    state_key=state_key,
+                    payload_json=json.dumps(payload, ensure_ascii=False),
+                    updated_at=time.time(),
+                )
+                await session.merge(row)
+                await session.commit()
+
+    async def load_prokaryote_state(self, state_key: str = "active") -> Optional[dict[str, Any]]:
+        async with self._session_factory() as session:
+            row = await session.get(ORMProkaryoteState, state_key)
+            if row is None or not row.payload_json:
+                return None
+            return json.loads(row.payload_json)
+
+    async def apply_hot_undo(self, hot_undo: dict[str, dict[str, Any]]) -> None:
+        """O(|dirty|) undo of SQLite hot tables without reading or rewriting untouched rows."""
+        async with self._write_lock:
+            async with self._session_factory() as session:
+                for node_id, before_json in (hot_undo.get("nodes") or {}).items():
+                    if before_json is None:
+                        await session.execute(delete(ORMSpiderNode).where(ORMSpiderNode.node_id == node_id))
+                    else:
+                        node = SpiderNode.model_validate_json(before_json)
+                        await session.merge(
+                            ORMSpiderNode(
+                                node_id=node.node_id,
+                                subtree_root_id=node.subtree_root_id,
+                                parent_id=node.parent_id,
+                                node_type=node.node_type,
+                                status=node.status,
+                                active_load=node.active_load,
+                                payload_json=node.model_dump_json(),
+                            )
+                        )
+                for ticket_id, before_json in (hot_undo.get("tickets") or {}).items():
+                    if before_json is None:
+                        await session.execute(delete(ORMWorkTicket).where(ORMWorkTicket.ticket_id == ticket_id))
+                    else:
+                        ticket = WorkTicket.model_validate_json(before_json)
+                        await session.merge(
+                            ORMWorkTicket(
+                                ticket_id=ticket.ticket_id,
+                                subtree_root_id=ticket.subtree_root_id,
+                                node_id=ticket.node_id,
+                                slot_id=ticket.slot_id,
+                                status=ticket.status,
+                                payload_json=ticket.model_dump_json(),
+                            )
+                        )
+                for lease_key, before_obj in (hot_undo.get("leases") or {}).items():
+                    if before_obj is None:
+                        await session.execute(delete(ORMBorrowedLease).where(ORMBorrowedLease.lease_key == lease_key))
+                    else:
+                        await session.merge(
+                            ORMBorrowedLease(
+                                lease_key=lease_key,
+                                subtree_root_id=before_obj["subtree_root_id"],
+                                slot_id=before_obj["slot_id"],
+                                payload_json=before_obj["payload_json"],
+                            )
+                        )
+                for state_key, before_obj in (hot_undo.get("prokaryote") or {}).items():
+                    if before_obj is None:
+                        await session.execute(delete(ORMProkaryoteState).where(ORMProkaryoteState.state_key == state_key))
+                    else:
+                        await session.merge(
+                            ORMProkaryoteState(
+                                state_key=state_key,
+                                payload_json=json.dumps(before_obj, ensure_ascii=False),
+                                updated_at=time.time(),
+                            )
+                        )
+                for meta_key, before_obj in (hot_undo.get("workspace_meta") or {}).items():
+                    if before_obj is None:
+                        await session.execute(delete(ORMWorkspaceStateMeta).where(ORMWorkspaceStateMeta.meta_key == meta_key))
+                    else:
+                        await session.merge(
+                            ORMWorkspaceStateMeta(
+                                meta_key=meta_key,
+                                enterprise_name=before_obj["enterprise_name"],
+                                mode=before_obj["mode"],
+                                payload_json=before_obj["payload_json"],
+                            )
+                        )
+                await session.commit()

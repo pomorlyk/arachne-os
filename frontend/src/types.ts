@@ -1021,9 +1021,34 @@ export interface ConnectorDeliveryItem {
   timestamp: string;
 }
 
+export interface DeadLetterItem {
+  dispatch_id: string;
+  card_id: string;
+  ticket_id?: string;
+  slot_id: string;
+  connector_type: string;
+  status: "DEAD_LETTER" | "REPLAYED" | string;
+  attempts: number;
+  replayed_count: number;
+  error_sanitized: string;
+  created_at?: string;
+  updated_at: string;
+  last_replayed_at?: string | null;
+}
+
+export interface AdapterMetadataItem {
+  adapter_id: string;
+  display_name: string;
+  connector_type: string;
+  required_credentials: string[];
+  configured: boolean;
+}
+
 export interface ConnectorsOverviewPayload {
   connectors: ConnectorRegistrationItem[];
   queue: ConnectorDeliveryItem[];
+  dead_letters?: DeadLetterItem[];
+  adapters?: AdapterMetadataItem[];
   supported_types?: string[];
   queue_stats: {
     queued: number;
@@ -1034,6 +1059,7 @@ export interface ConnectorsOverviewPayload {
     healthy_count: number;
     total_count: number;
     status: string;
+    dead_letter_count?: number;
   };
 }
 
@@ -1076,4 +1102,42 @@ export interface LLMProbeResponse {
   latency_ms: number;
   model: string;
   message: string;
+}
+
+export interface ProkaryoteTupleSummary {
+  state: string;
+  case_epoch: number;
+  frozen: boolean;
+}
+
+export interface ProkaryoteStatusPayload {
+  tuples: Record<string, ProkaryoteTupleSummary>;
+  wakeup_queue_len: number;
+  pending_wakeups: Array<Record<string, unknown>>;
+  processed_wakeups_count: number;
+  ingested_docs_count: number;
+  ledger: {
+    limit: string;
+    used: string;
+    free: string;
+    frozen: boolean;
+  };
+  audit_counters: Record<string, number>;
+  storage_backend?: {
+    backend_name: string;
+    dialect: string;
+    workspace_id?: string;
+    supports_concurrent_writers?: boolean;
+    requires_writer_lease?: boolean;
+  };
+  plasmid_counts?: {
+    builtin: number;
+    enterprise: number;
+    total: number;
+  };
+  adapter_count?: number;
+  strangler_migration?: {
+    total_modules: number;
+    stage_counts: Record<string, number>;
+  };
 }

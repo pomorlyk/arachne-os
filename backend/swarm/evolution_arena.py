@@ -130,6 +130,29 @@ def sandbox_ast_guard(source_code: str) -> list[str]:
             if node.id.startswith("__") and node.id.endswith("__"):
                 violations.append(f"禁止引用双下划线内置标识符: '{node.id}'")
 
+        elif isinstance(node, ast.Subscript):
+            for sub in ast.walk(node.slice):
+                if (
+                    isinstance(sub, ast.Constant)
+                    and isinstance(sub.value, str)
+                    and (sub.value.startswith("__") or sub.value.endswith("__"))
+                ):
+                    violations.append(f"禁止通过下标访问双下划线键: '{sub.value}'（防沙箱逃逸拦截）")
+
+        elif isinstance(node, ast.BinOp):
+            for operand in (node.left, node.right):
+                if isinstance(operand, (ast.Compare, ast.BoolOp)) or (
+                    isinstance(operand, ast.Constant) and type(operand.value) is bool
+                ):
+                    violations.append("禁止在算术二元运算中混用布尔值或比较表达式（防隐式布尔乘数旁路）")
+
+        elif isinstance(node, ast.UnaryOp):
+            if isinstance(node.op, (ast.UAdd, ast.USub)) and (
+                isinstance(node.operand, (ast.Compare, ast.BoolOp))
+                or (isinstance(node.operand, ast.Constant) and type(node.operand.value) is bool)
+            ):
+                violations.append("禁止对布尔值或比较表达式执行一元算术运算")
+
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in FORBIDDEN_BUILTIN_CALLS:
                 violations.append(f"禁止调用高危内置函数: '{node.func.id}()'")
@@ -245,6 +268,7 @@ class NormalizedResultComparator:
 
 _SUBPROCESS_RUNNER_HARNESS = """
 import importlib.util
+import inspect
 import json
 import os
 import sys
@@ -289,17 +313,29 @@ try:
 except Exception:
     pass
 
-cases = json.loads(sys.stdin.read())
+raw_stdin = json.loads(sys.stdin.read())
+if isinstance(raw_stdin, dict) and "cases" in raw_stdin:
+    cases = raw_stdin["cases"]
+    contexts = raw_stdin.get("contexts") or [None] * len(cases)
+else:
+    cases = raw_stdin
+    contexts = [None] * len(cases)
 
 spec = importlib.util.spec_from_file_location("candidate_skill", script_path)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
+sig_params = list(inspect.signature(mod.execute_skill).parameters.values())
+takes_ctx = len(sig_params) >= 2 or any(
+    p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+    for p in sig_params
+)
 
 outputs = []
 tracemalloc.start()
-for payload in cases:
+for idx, payload in enumerate(cases):
+    ctx = contexts[idx] if idx < len(contexts) else None
     try:
-        res = mod.execute_skill(payload)
+        res = mod.execute_skill(payload, {} if ctx is None else ctx) if takes_ctx else mod.execute_skill(payload)
         _, peak_bytes = tracemalloc.get_traced_memory()
         if peak_bytes > max_mem_bytes:
             raise MemoryError(
@@ -326,6 +362,7 @@ def run_skill_in_isolated_subprocess(
     timeout_seconds: float = 3.0,
     max_memory_mb: int = 256,
     max_output_bytes: int = 65536,
+    context_snapshots: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """
     第二层安全防线：使用 python -I 隔离模式 + 净空环境变量 + OS 资源配额 (rlimit / killpg / 输出上限)
@@ -355,7 +392,12 @@ def run_skill_in_isolated_subprocess(
         env=clean_env,
         start_new_session=True,
     )
-    in_bytes = json.dumps(input_payloads, ensure_ascii=False).encode("utf-8")
+    stdin_obj = (
+        {"cases": input_payloads, "contexts": context_snapshots}
+        if context_snapshots is not None
+        else input_payloads
+    )
+    in_bytes = json.dumps(stdin_obj, ensure_ascii=False, default=str).encode("utf-8")
     try:
         stdout_bytes, stderr_bytes = proc.communicate(
             input=in_bytes, timeout=timeout_seconds
@@ -384,6 +426,230 @@ def run_skill_in_isolated_subprocess(
         )
     out_text = stdout_bytes.decode("utf-8", errors="replace")
     return list(json.loads(out_text))
+
+
+_CLEANROOM_BLIND_SECRET_KEYS = frozenset({
+    "declared_total",
+    "unit_price",
+    "expected_total",
+    "ground_truth",
+    "answer",
+    "secret",
+    "floor",
+    "threshold",
+    "baseline_total",
+    "summary_total",
+    "price_answer",
+})
+
+
+def _strip_blind_keys(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {
+            k: _strip_blind_keys(v)
+            for k, v in obj.items()
+            if str(k).strip().lower() not in _CLEANROOM_BLIND_SECRET_KEYS
+        }
+    if isinstance(obj, list):
+        return [_strip_blind_keys(v) for v in obj]
+    return obj
+
+
+def build_cleanroom_readonly_context(
+    balls: list[Any] | dict[str, Any],
+    *,
+    slot_id: str = "",
+    role_view: str = "employee",
+    native_ball_ids: set[str] | None = None,
+    borrowed_ttls: dict[str, float] | None = None,
+    requested_ids: set[str] | None = None,
+    allowed_views: set[str] | None = None,
+    blind_review: bool = False,
+    max_bytes: int = 65536,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Build a bounded (<64KB), lease/RBAC-filtered, read-only cleanroom snapshot without REDLINE or CANDIDATE balls."""
+    from time import monotonic as _monotonic
+
+    ts = _monotonic() if now is None else now
+    ball_map: dict[str, Any] = (
+        dict(balls)
+        if isinstance(balls, dict)
+        else {str(getattr(b, "ball_id", b.get("ball_id") if isinstance(b, dict) else idx)): b for idx, b in enumerate(balls)}
+    )
+    enforce_lease = native_ball_ids is not None or borrowed_ttls is not None
+    active_ttl_ids = {bid for bid, exp in (borrowed_ttls or {}).items() if exp > ts}
+    effective_ids = (set(native_ball_ids or set()) | active_ttl_ids) if enforce_lease else set(ball_map.keys())
+
+    def _ball_field(b: Any, name: str, default: Any = None) -> Any:
+        if isinstance(b, dict):
+            return b.get(name, default)
+        return getattr(b, name, default)
+
+    def _ball_type_str(b: Any) -> str:
+        raw = _ball_field(b, "ball_type", "")
+        return raw.value if hasattr(raw, "value") else str(raw)
+
+    def _is_forbidden(bid: str) -> bool:
+        b = ball_map.get(bid)
+        if b is None or bid not in effective_ids:
+            return True
+        btype = _ball_type_str(b).upper()
+        status = str(_ball_field(b, "status", "ACTIVE")).upper()
+        if status != "ACTIVE" or btype in {"REDLINE", "CANDIDATE", "ENDOSPORE"}:
+            return True
+        views = set(_ball_field(b, "role_views", None) or _ball_field(b, "domain_tags", ()) or ())
+        if allowed_views and views and not (allowed_views & views):
+            return True
+        return False
+
+    if requested_ids is not None:
+        for bid in requested_ids:
+            if _is_forbidden(bid):
+                raise PermissionError("ACCESS_DENIED")
+        selected_ids = sorted(requested_ids)
+    else:
+        selected_ids = [bid for bid in sorted(effective_ids) if not _is_forbidden(bid)]
+
+    projected: dict[str, Any] = {}
+    for bid in selected_ids:
+        b = ball_map[bid]
+        payload = _ball_field(b, "payload", None)
+        if payload is None:
+            if _ball_field(b, "content", None) is not None:
+                payload = {
+                    "title": _ball_field(b, "title", ""),
+                    "content": _ball_field(b, "content", ""),
+                    "domain_tags": list(_ball_field(b, "domain_tags", ()) or ()),
+                }
+            else:
+                payload = {}
+        if blind_review:
+            payload = _strip_blind_keys(payload)
+        projected[bid] = {
+            "ball_id": bid,
+            "ball_type": _ball_type_str(b),
+            "version": int(_ball_field(b, "version", 1) or 1),
+            "payload": payload,
+        }
+
+    ctx = {
+        "slot_id": slot_id,
+        "role_view": role_view,
+        "blind_review": blind_review,
+        "balls": projected,
+    }
+    encoded_bytes = len(json.dumps(ctx, ensure_ascii=False, default=str).encode("utf-8"))
+    if encoded_bytes > max_bytes:
+        raise ValueError("CONTEXT_BUDGET_EXCEEDED")
+    ctx["total_bytes"] = encoded_bytes
+    return ctx
+
+
+def build_runtime_skill_context(
+    particles: Any,
+    containers: Any,
+    slot_id: str,
+    *,
+    requirements: dict[str, Any] | None = None,
+    tickets: list[Any] | None = None,
+    blind_review: bool = False,
+    max_bytes: int = 65536,
+) -> dict[str, Any]:
+    """Project declarative read-only business context views into an isolated <=64KB sandbox snapshot."""
+    import csv
+    import io
+    from core.llm_gateway import ALLOWED_CLEANROOM_VIEWS
+
+    reqs = dict(requirements or {})
+    raw_views = list(reqs.get("views") or [])
+    for v in raw_views:
+        if v not in ALLOWED_CLEANROOM_VIEWS:
+            raise ValueError(f"Unsupported cleanroom data view: {v}")
+    effective_cap = min(int(reqs.get("max_bytes", max_bytes) or max_bytes), max_bytes)
+
+    slot = containers.get_slot(slot_id)
+    effective_ids = containers.get_effective_ball_ids(slot_id)
+    accessible = [
+        b for b in particles.get_accessible_balls(slot_id, effective_ids)
+        if getattr(b, "ball_type", "") != "REDLINE" and getattr(b, "status", "ACTIVE") == "ACTIVE"
+    ]
+    data_balls = [b for b in accessible if getattr(b, "ball_type", "") == "DATA"]
+
+    views_out: dict[str, Any] = {}
+    if "slot_data_balls" in raw_views:
+        views_out["slot_data_balls"] = build_cleanroom_readonly_context(
+            data_balls, slot_id=slot.slot_id, role_view="employee", blind_review=blind_review, max_bytes=effective_cap
+        )["balls"]
+
+    if "inventory_summary" in raw_views:
+        inv_rows: list[dict[str, Any]] = []
+        for b in data_balls:
+            content = str(getattr(b, "content", "") or "")
+            lines = [ln.strip() for ln in content.splitlines() if ln.strip() and "," in ln]
+            if len(lines) >= 2:
+                header_low = lines[0].lower()
+                if any(k in header_low for k in ("sku", "stock", "price", "name", "qty", "warehouse")):
+                    reader = csv.DictReader(io.StringIO("\n".join(lines)))
+                    for row in reader:
+                        cleaned: dict[str, Any] = {}
+                        for k, v in row.items():
+                            if k is None:
+                                continue
+                            ks = str(k).strip()
+                            if blind_review and ks.lower() in _CLEANROOM_BLIND_SECRET_KEYS:
+                                continue
+                            cleaned[ks] = v.strip() if isinstance(v, str) else v
+                        if cleaned:
+                            cleaned["_ball_id"] = b.ball_id
+                            inv_rows.append(cleaned)
+        views_out["inventory_summary"] = inv_rows
+
+    if "ticket_stats" in raw_views:
+        scoped = []
+        for t in (tickets or []):
+            t_slot = t.get("slot_id") if isinstance(t, dict) else getattr(t, "slot_id", None)
+            if t_slot == slot_id:
+                scoped.append(t)
+        total = len(scoped)
+        completed = 0
+        returned = 0
+        for t in scoped:
+            st = str(t.get("status", "") if isinstance(t, dict) else getattr(t, "status", "")).upper()
+            pl = (t.get("sanitized_payload", {}) if isinstance(t, dict) else getattr(t, "sanitized_payload", {})) or {}
+            if st == "COMPLETED":
+                completed += 1
+            if st in {"ROLLED_BACK", "RETURNED", "REFUNDED"} or bool(pl.get("returned")):
+                returned += 1
+        views_out["ticket_stats"] = {
+            "total_tickets": total,
+            "completed_tickets": completed,
+            "open_tickets": max(0, total - completed - returned),
+            "returned_tickets": returned,
+            "return_rate": round(returned / total, 4) if total else 0.0,
+        }
+
+    if "public_catalog" in raw_views:
+        views_out["public_catalog"] = [
+            {
+                "ball_id": b.ball_id,
+                "title": b.title,
+                "domain_tags": list(getattr(b, "domain_tags", ()) or ()),
+                "version": int(getattr(b, "version", 1) or 1),
+            }
+            for b in data_balls
+        ]
+
+    ctx: dict[str, Any] = {
+        "slot_id": slot.slot_id,
+        "blind_review": blind_review,
+        "views": views_out,
+    }
+    encoded_bytes = len(json.dumps(ctx, ensure_ascii=False, default=str).encode("utf-8"))
+    if encoded_bytes > effective_cap:
+        raise ValueError("CONTEXT_BUDGET_EXCEEDED")
+    ctx["total_bytes"] = encoded_bytes
+    return ctx
 
 
 class EvolutionArena:
@@ -739,6 +1005,11 @@ class EvolutionArena:
             for name, spec in extract_skill_io_contract(code)["outputs"].items()
             if name not in GENERIC_PORT_FIELDS and numeric_port_type(spec)
         }
+        ctx_snaps = (
+            [s.get("context") for s in independent_samples]
+            if any(isinstance(s.get("context"), dict) for s in independent_samples)
+            else None
+        )
         outputs = await asyncio.to_thread(
             run_skill_in_isolated_subprocess,
             script_path=path,
@@ -747,6 +1018,7 @@ class EvolutionArena:
             timeout_seconds=self._settings.sandbox_timeout_seconds,
             max_memory_mb=self._settings.sandbox_max_memory_mb,
             max_output_bytes=self._settings.sandbox_max_output_bytes,
+            context_snapshots=ctx_snaps,
         )
         evidence = []
         for idx, sample in enumerate(independent_samples):
